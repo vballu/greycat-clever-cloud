@@ -1,0 +1,83 @@
+/// Tests of the sensors module. Each test uses sensor names of its own.
+
+fn moment(seconds: int): time {
+    return time::new(1700000000 + seconds, DurationUnit::seconds);
+}
+
+/// What adding a reading answers: its count, or the error.
+fn outcome(sensor: String, unit: String): String {
+    try {
+        return "${Sensors::add(sensor, unit, moment(0), 1.0)}";
+    } catch (ex) {
+        return ex.message ?? "error";
+    }
+}
+
+/// What summarising answers: its count, or the error.
+fn summary_outcome(sensor: String): String {
+    try {
+        return "${Sensors::summarise(sensor).count}";
+    } catch (ex) {
+        return ex.message ?? "error";
+    }
+}
+
+@test
+fn test_readings_are_summarised() {
+    Sensors::add("test-summary", "C", moment(0), 20.0);
+    Sensors::add("test-summary", "C", moment(60), 23.0);
+    Assert::equals(Sensors::add("test-summary", "C", moment(120), 21.5), 3);
+    var s = Sensors::summarise("test-summary");
+    Assert::equals(s.count, 3);
+    Assert::equals(s.unit, "C");
+    Assert::equals(s.min!!, 20.0);
+    Assert::equals(s.max!!, 23.0);
+    Assert::equals(s.mean!!, 21.5);
+    Assert::equals(s.last!!, 21.5);
+    Assert::equals(s.last_time!!, moment(120));
+}
+
+@test
+fn test_a_reading_at_the_same_time_replaces_the_previous_one() {
+    Sensors::add("test-replace", "C", moment(0), 20.0);
+    Assert::equals(Sensors::add("test-replace", "C", moment(0), 25.0), 1);
+    Assert::equals(Sensors::summarise("test-replace").last!!, 25.0);
+}
+
+@test
+fn test_another_unit_is_refused() {
+    Assert::equals(outcome("test-unit", "C"), "1");
+    Assert::equals(outcome("test-unit", "F"), "sensor test-unit records in C, not in F");
+    Assert::equals(summary_outcome("test-unit"), "1");
+}
+
+@test
+fn test_bad_names_and_units_are_refused() {
+    Assert::equals(outcome("", "C"), "sensor is a name of 1 to 64 characters");
+    Assert::equals(outcome("test-bad-unit", ""), "unit is 1 to 16 characters");
+    Assert::equals(summary_outcome("test-bad-unit"), "unknown sensor: test-bad-unit");
+}
+
+@test
+fn test_an_unknown_sensor_is_an_error() {
+    Assert::equals(summary_outcome("test-never-recorded"), "unknown sensor: test-never-recorded");
+}
+
+/// What checking a value answers: "ok", or the error.
+fn value_outcome(value: float, max: int?): String {
+    try {
+        Sensors::check_value(value, max);
+        return "ok";
+    } catch (ex) {
+        return ex.message ?? "error";
+    }
+}
+
+@test
+fn test_a_reading_beyond_the_maximum_is_refused() {
+    Assert::equals(value_outcome(100.0, 100), "ok");
+    Assert::equals(value_outcome(-100.0, 100), "ok");
+    Assert::equals(value_outcome(100.5, 100), "a reading is at most 100 in absolute value (SENSORS_VALUE_MAX)");
+    Assert::equals(value_outcome(-101.0, 100), "a reading is at most 100 in absolute value (SENSORS_VALUE_MAX)");
+    Assert::equals(value_outcome(1000000.0, null), "ok");
+}

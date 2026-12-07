@@ -1,0 +1,223 @@
+/// Writes on a subject with very many literals, and more ways to write on a held graph. An add under a predicate
+/// the subject does not use yet reads its literals once per operation, literals that differ by little are each stored
+/// once, and a reading stopped by its deadline gives nothing.
+
+fn ls_one(line: String): Array<String> {
+    var all = Array<String> {};
+    all.add(line);
+    return all;
+}
+
+/// What a call said: "" when it went through.
+fn ls_sparql(text: String): String {
+    try {
+        update(text, false, "gs", null, null);
+    } catch (ex) {
+        return ex.message ?? "error";
+    }
+    return "";
+}
+
+/// A subject `<e:hub>` with `count` literals under `<e:v>`, in a graph of its own.
+fn ls_hub(graph: String, count: int): Graph {
+    drop_graph(graph);
+    var g = Graph::get_or_create(graph, 0, 256, null, 2000000).resolve();
+    for (var i = 0; i < count; i++) {
+        g.add("<e:hub>", "<e:v>", "\"v${i}\"");
+    }
+    return g;
+}
+
+/// Adding to a subject with very many literals does not read its lists for each triple, also when the predicate of
+/// the new literal is one the subject does not use yet, or uses only in its last literals. `Resource.uses(predicate)`
+/// reads the literals of the subject until it meets the predicate: called for each add, it would read them all each
+/// time. Each literal added goes to the end of the list:
+/// 400 adds would read the whole list 400 times.
+/// The test compares two times of the same run on the same subject (a ratio, not a duration): 200 literals under
+/// the predicate of the first literals, 200 under a predicate the subject did not use.
+/// Every write of the server gives `add_within` a cache: the loads, `apply`, and the SPARQL engine. The predicates of
+/// the subject are read once per operation, then each add is one lookup. The test therefore adds as the server does,
+/// with a cache. `Graph.add` alone, without a cache, reads the literals of the subject once per call when the
+/// predicate is new: it serves a single triple, and the tests.
+@test
+fn test_adding_under_a_predicate_the_subject_does_not_use_yet_does_not_read_all_its_literals() {
+    var graph = "ls_hub_predicate";
+    var g = ls_hub(graph, 60000);
+    var cache = SubjectCache::new();
+    var t0 = time::now();
+    for (var i = 0; i < 200; i++) {
+        Assert::isTrue(g.add_within("<e:hub>", "<e:v>", "\"n${i}\"", cache, null));
+    }
+    var known = (time::now() - t0).to(DurationUnit::microseconds);
+    cache = SubjectCache::new();
+    t0 = time::now();
+    for (var i = 0; i < 200; i++) {
+        Assert::isTrue(g.add_within("<e:hub>", "<e:other>", "\"n${i}\"", cache, null));
+    }
+    var fresh = (time::now() - t0).to(DurationUnit::microseconds);
+    println("new predicate, subject of 60 000 literals, 200 literals added: ${known} us under the predicate of its first literals, ${fresh} us under a predicate it did not use (${fresh / (known + 1)} times)");
+    Assert::equals(g.values, 60400);
+    drop_graph(graph);
+    Assert::isTrue(fresh < known * 20);
+}
+
+/// The same for a removal from a subject with many literals: each literal held is removed, a literal it does not hold
+/// is not, and the durations are printed without a bound.
+@test
+fn test_removing_from_a_subject_with_many_literals_removes_only_what_it_holds() {
+    var graph = "ls_hub_removal";
+    var g = ls_hub(graph, 60000);
+    var t0 = time::now();
+    for (var i = 0; i < 200; i++) {
+        Assert::isTrue(g.remove("<e:hub>", "<e:v>", "\"v${59999 - i}\""));
+    }
+    println("removal, subject of 60 000 literals, 200 literals removed from the end of its list: ${time::now() - t0}");
+    t0 = time::now();
+    for (var i = 0; i < 200; i++) {
+        Assert::isFalse(g.remove("<e:hub>", "<e:v>", "\"absent${i}\""));
+    }
+    println("removal, the same subject, 200 removals of literals it does not hold: ${time::now() - t0}");
+    Assert::equals(g.values, 59800);
+    drop_graph(graph);
+}
+
+/// The duplicate is looked for through the value index on a large subject. Literals that differ only by
+/// their language, their type, their case, their Unicode form or their last character after 300 others are
+/// different triples, each stored once, found once by its value, on a subject large enough for the index to be
+/// asked (64 literals or more), through adds, removals (ghosts) and adds again.
+@test
+fn test_literals_that_differ_by_little_are_each_stored_once_on_a_large_subject() {
+    var graph = "ls_variants";
+    var g = ls_hub(graph, 200);
+    var long = "";
+    for (var i = 0; i < 30; i++) {
+        long = "${long}0123456789";
+    }
+    var e_acute = Json<String>::parse("\"\\u00e9\"");
+    var e_combined = Json<String>::parse("\"e\\u0301\"");
+    var variants = ["\"a\"", "\"A\"", "\"a\"@fr", "\"a\"@en", "\"a\"^^<e:t>", "\"a\"^^<e:T>", "\"a \"", "\" a\"",
+        "\"${e_acute}\"", "\"${e_combined}\"", "\"${long}x\"", "\"${long}y\"", "\"${long}x\"@fr", "\"${long}x\"^^<e:t>", "\"v7\"@fr", "\"V7\""];
+    for (var round = 0; round < 3; round++) {
+        for (_, v in variants) {
+            Assert::isTrue(g.add("<e:hub>", "<e:v>", v));
+        }
+        Assert::equals(g.values, 200 + variants.size());
+        for (_, v in variants) {
+            Assert::isFalse(g.add("<e:hub>", "<e:v>", v));
+            Assert::equals(match(graph, null, "<e:v>", v, 0, 10).rows.size(), 1);
+            Assert::equals(match(graph, "<e:hub>", "<e:v>", v, 0, 10).rows.size(), 1);
+        }
+        Assert::equals(g.values, 200 + variants.size());
+        for (_, v in variants) {
+            Assert::isTrue(g.remove("<e:hub>", "<e:v>", v));
+            Assert::isFalse(g.remove("<e:hub>", "<e:v>", v));
+            Assert::equals(match(graph, null, "<e:v>", v, 0, 10).rows.size(), 0);
+        }
+        Assert::equals(g.values, 200);
+        Assert::equals(match(graph, null, "<e:v>", "\"v7\"", 0, 10).rows.size(), 1);
+    }
+    Assert::equals(match(graph, "<e:hub>", null, null, 0, 100000).rows.size(), 200);
+    drop_graph(graph);
+}
+
+/// The hold, ways that `hold_large_subjects_test` does not try: the default graph, a graph named with and without its
+/// brackets, CREATE, a renaming onto the name of a held graph, a MOVE out of it, a request of several operations whose
+/// last one meets the held graph.
+@test
+fn test_more_ways_to_write_are_refused_on_a_held_graph() {
+    var graph = "ls_held";
+    var iri = "<urn:graph:${graph}>";
+    drop_graph(graph);
+    drop_graph("ls_other");
+    drop_graph("ls_target");
+    ingest(graph, ["<e:a> <e:p> \"alpha\" .", "<e:a> <e:q> <e:b> ."]);
+    ingest("ls_other", ["<e:x> <e:p> \"gamma\" ."]);
+    // held under its IRI, written under its plain name, and the other way round
+    Assert::isTrue(bulk_hold(iri, 77, 7, 60, false));
+    Assert::equals(stats(graph)!!.closed, 77);
+    var texts = ["CREATE GRAPH ${iri}", "DROP SILENT ALL", "CLEAR SILENT NAMED",
+        "MOVE ${iri} TO <urn:graph:ls_target>", "MOVE SILENT ${iri} TO <urn:graph:ls_target>",
+        "INSERT DATA { GRAPH <urn:graph:ls_other> { <e:y> <e:p> \"delta\" } } ; DELETE DATA { GRAPH ${iri} { <e:a> <e:p> \"alpha\" } }",
+        "DELETE { GRAPH ${iri} { ?s ?p ?o } } INSERT { GRAPH <urn:graph:ls_other> { ?s ?p ?o } } WHERE { GRAPH ${iri} { ?s ?p ?o } }",
+        "INSERT { GRAPH ${iri} { ?s ?p ?o } } WHERE { GRAPH <urn:graph:ls_other> { ?s ?p ?o } }"];
+    for (_, text in texts) {
+        // (a test has no transaction of its own: what a refused request did before its refusal is not undone here,
+        // as it is on the server. The other graphs are put back before each try; the server is tried in
+        // tools/test_integration_concurrent_actions.py)
+        drop_graph("ls_other");
+        drop_graph("ls_target");
+        ingest("ls_other", ["<e:x> <e:p> \"gamma\" ."]);
+        var said = ls_sparql(text);
+        if (text.startsWith("CREATE")) {
+            Assert::isTrue(said.contains("already exists"));
+        } else if (!said.contains("closed to writes")) {
+            throw "${text} on a held graph: ${said}";
+        }
+        Assert::equals(stats(graph)!!.triples, 2);
+        Assert::equals(stats(graph)!!.closed, 77);
+    }
+    drop_graph("ls_other");
+    ingest("ls_other", ["<e:x> <e:p> \"gamma\" ."]);
+    var said = "";
+    try {
+        rename_graph("ls_other", graph);
+    } catch (ex) {
+        said = ex.message ?? "error";
+    }
+    Assert::isTrue(said.contains("already exists"));
+    Assert::equals(stats(graph)!!.triples, 2);
+    Assert::isTrue(bulk_release(graph, 77, 7));
+    // the default graph, held
+    Assert::isTrue(create_graph("default", 0, 256, null, null).closed == 0);
+    var held = stats("default")!!.triples;
+    Assert::isTrue(bulk_hold("default", 78, 8, 60, false));
+    for (_, text in ["INSERT DATA { <e:n> <e:p> \"neuf\" }", "CLEAR DEFAULT", "DROP DEFAULT", "DROP ALL", "COPY ${iri} TO DEFAULT", "ADD ${iri} TO DEFAULT"]) {
+        ingest(graph, ["<e:a> <e:p> \"alpha\" .", "<e:a> <e:q> <e:b> ."]);
+        var refused = ls_sparql(text);
+        if (!refused.contains("closed to writes")) {
+            throw "${text} on the held default graph: ${refused}";
+        }
+        Assert::equals(stats("default")!!.triples, held);
+        Assert::equals(stats("default")!!.closed, 78);
+    }
+    Assert::isTrue(bulk_release("default", 78, 8));
+    drop_graph(graph);
+    drop_graph("ls_other");
+}
+
+/// A reading stopped by its deadline gives nothing, and writes nothing: the same reading without a deadline, as the
+/// loader and the proof read, gives everything.
+@test
+fn test_a_reading_stopped_by_its_deadline_gives_nothing_and_the_same_without_deadline_gives_all() {
+    var graph = "ls_read";
+    var g = ls_hub(graph, 20000);
+    var before = stats(graph)!!;
+    var late = MatchCollector::new(graph, 0, 100000);
+    late.clock = Clock::until(time::now() - 1s);
+    var said = "";
+    try {
+        g.match(null, null, null, late);
+    } catch (ex) {
+        said = ex.message ?? "error";
+    }
+    Assert::isTrue(said.contains("deadline exceeded"));
+    var skipping = MatchCollector::new(graph, 15000, 10);
+    skipping.clock = Clock::until(time::now() - 1s);
+    said = "";
+    try {
+        g.match("<e:hub>", null, null, skipping);
+    } catch (ex) {
+        said = ex.message ?? "error";
+    }
+    Assert::isTrue(said.contains("deadline exceeded"));
+    var all = MatchCollector::new(graph, 0, 100000);
+    Assert::isTrue(g.match(null, null, null, all));
+    Assert::equals(all.rows.size(), 20000);
+    var by_subject = MatchCollector::new(graph, 19990, 100);
+    Assert::isTrue(g.match("<e:hub>", "<e:v>", null, by_subject));
+    Assert::equals(by_subject.rows.size(), 10);
+    var after = stats(graph)!!;
+    Assert::equals(after.triples, before.triples);
+    Assert::equals(after.ghosts, before.ghosts);
+    drop_graph(graph);
+}

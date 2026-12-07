@@ -1,0 +1,711 @@
+/// Closing the perimeter: from input to output, the same work counter and the same budget cover the parsing of the
+/// text, its description, the evaluation, the writing of the response in each of the seven formats, the application of
+/// every kind of update, and the inside of regular expressions.
+///
+/// `test_the_perimeter_is_closed_from_the_text_to_the_response` takes a list of adversarial checks, one per stage, and
+/// runs each in one go: it hands control back in under 2 s under a 1 s deadline; the most it holds stays under the
+/// budget; the stage counts its work (clock steps) and its memory (bytes held), in proportion to what it reads or
+/// writes; an update applied to its end reads its clock, in all, at least once per 4,096 steps of the work it must
+/// count (a total of readings, not their moment: `test_an_update_counts_each_write_at_the_write` pins where
+/// the writes are counted). A stage that counts nothing shows up: its check fails.
+
+fn cov_seq(n: int): String {
+    var b = Buffer {};
+    for (var i = 0; i < n; i++) {
+        b.add("${i} ");
+    }
+    return b.toString();
+}
+
+fn cov_rep(text: String, times: int): String {
+    var b = Buffer {};
+    for (var i = 0; i < times; i++) {
+        b.add(text);
+    }
+    return b.toString();
+}
+
+fn cov_dbl(c: String, n: int): String {
+    var b = Buffer {};
+    b.add("BIND(\"${c}\" AS ?t0) ");
+    for (var i = 1; i <= n; i++) {
+        b.add("BIND(CONCAT(?t${i - 1}, ?t${i - 1}) AS ?t${i}) ");
+    }
+    return b.toString();
+}
+
+fn cov_short(text: String): String {
+    if (text.size() > 70) {
+        return text.slice(0, 70).replace("\n", " | ");
+    }
+    return text.replace("\n", " | ");
+}
+
+fn cov_clean() {
+    for (_, name in graphs()) {
+        if (name == "default" || name.startsWith("<f:")) {
+            drop_graph(name);
+        }
+    }
+}
+
+/// A graph of `n` triples, for the updates that read or copy.
+fn cov_data(name: String, n: int) {
+    var lines = Array<String> {};
+    for (var i = 0; i < n; i++) {
+        lines.add("<f:s${i}> <f:p> \"${i}\" .");
+    }
+    ingest(name, lines);
+}
+
+/// A check: what is asked, and the least the stage must have counted.
+@volatile
+type CoverageCheck {
+    label: String;
+    /// "query", "update" or "described"
+    kind: String;
+    text: String;
+    /// the format wanted for results, and for a graph
+    results: String;
+    graph: String;
+    /// the fewest clock steps and bytes held that the stage must have counted
+    work_min: int;
+    held_min: int;
+    /// The same query for a single row, when the check writes a large repeated value; "" otherwise. Its writing gives
+    /// the unit in which the check's silence is judged (`cov_unit`, `cov_closed`).
+    unit: String;
+}
+
+fn cov_check(label: String, kind: String, text: String, results: String, graph: String, work_min: int, held_min: int): CoverageCheck {
+    return CoverageCheck { label: label, kind: kind, text: text, results: results, graph: graph, work_min: work_min, held_min: held_min, unit: "" };
+}
+
+/// What writing one row of the check costs on this machine, right now: its duration in milliseconds, and how many
+/// rows pass between two readings of the clock. The single-row query is written in the check's format, with no
+/// deadline to cut it. Only the writing is measured, not the computation of the answer.
+///
+/// The number of rows between two readings comes from the size of the text written for one row, which the check
+/// reads itself, and from the announced rule (`cov_clock_bytes`), never from the engine's count (`limits.ticks`): a
+/// writer that did not count what it writes would raise its own tolerance, and the check would stay green however
+/// long the writer went without reading the clock.
+/// A row of 262,144 tabs weighs 262 KB: five rows between two readings in CSV, one in XML.
+fn cov_unit(check: CoverageCheck): Array<int> {
+    var limits = SpLimits::of(600, 0);
+    var head = "";
+    if (check.graph == SpWriter::NTRIPLES || check.graph == SpWriter::TURTLE) {
+        head = "${check.graph}\n";
+    }
+    var answer = SpEngine::answer_headed(check.unit, false, null, null, limits, head);
+    var t0 = time::now().to(DurationUnit::milliseconds);
+    var text = SpWriter::write_within(answer, check.results, check.graph, limits);
+    var spent = time::now().to(DurationUnit::milliseconds) - t0;
+    var out = Array<int> {};
+    out.add(spent);
+    out.add(1 + cov_clock_bytes(check) / (1 + text.size()));
+    return out;
+}
+
+/// The writer's announced rule: the clock is read at least once per megabyte written (`SpLimits::BYTES_PER_STEP`
+/// bytes per step, one reading every 4,096 steps). In XML and RDF/XML, formatting a text also counts eight times its
+/// size (`SpWriter::xml_counted`): one reading at least every 1,048,576 / 9 bytes written.
+/// Spelt out here: the check does not read it back from the engine.
+fn cov_clock_bytes(check: CoverageCheck): int {
+    if (check.results == SpWriter::XML || check.graph == SpWriter::RDFXML) {
+        return 1048576 / 9;
+    }
+    return 1048576;
+}
+
+/// How many times this time is tolerated: the margin for a machine whose load changes between the measurement and the
+/// check. Without a clock reading during the writing (what the check guards against), the silence is worth the
+/// check's 400 rows, a hundred times more.
+fn cov_unit_margin(): int {
+    return 3;
+}
+
+/// The deadline of each check, in seconds.
+fn cov_deadline_s(): int {
+    return 1;
+}
+
+/// How many times at most a read is measured when only its silence exceeds the threshold (`cov_closed`).
+fn cov_silence_tries(): int {
+    return 3;
+}
+
+/// The engine's announced rule: `SpLimits.work` reads the clock when the steps counted pass a multiple of 4,096, at
+/// most once per call. Work counted in calls of fewer steps (32 for a write) reads it once per 4,096 steps at least.
+/// Spelt out here: the check does not read it back from the engine.
+fn cov_steps_per_reading(): int {
+    return 4096;
+}
+
+/// Runs a check under a one-second deadline and the default budget. Returns "" when the criteria hold.
+///
+/// A silence is measured by the clock: a machine whose load changes during the check can only lengthen it, never
+/// shorten it. Under bursts of load, the CSV writer can go a few milliseconds past the tolerated silence: its unit
+/// measured at a quiet moment, the check at a busy one. A read (query or description, with no
+/// effect on the storage) whose silence alone exceeds is therefore measured again, `cov_silence_tries` times in all at
+/// most, and judged on its last measurement. A writer that does not read the clock exceeds at every measurement: a
+/// hundred times the threshold. An update is not replayed: it changes the storage that the next check reads. One
+/// applied to its end is also judged by its readings of the clock in all, which do not depend on the load
+/// (`cov_closed_once`).
+fn cov_closed(check: CoverageCheck): String {
+    var verdict = cov_closed_once(check);
+    var tries = 1;
+    while (check.kind != "update" && verdict.contains(" without reading the clock, ") && tries < cov_silence_tries()) {
+        println("coverage, ${check.label}: measured again, the machine's load may have changed during the check: ${verdict}");
+        verdict = cov_closed_once(check);
+        tries = tries + 1;
+    }
+    return verdict;
+}
+
+/// One measurement of the check (`cov_closed`).
+fn cov_closed_once(check: CoverageCheck): String {
+    // The check's unit is measured just before and just after it, on the same machine under the same load. A writer's
+    // silence is the time to write a few large values: it follows the speed of the machine and its load. Judged in
+    // milliseconds alone, the check would fail under load with nothing changed.
+    var row_ms = 0;
+    var rows = 1;
+    if (check.unit != "") {
+        var before = cov_unit(check);
+        row_ms = before[0];
+        rows = before[1];
+    }
+    // the readings of the clock while the text of an update is parsed, set apart from those of its writes: the text is
+    // parsed once, under the check's limits, as `SpUpdater::run_counted` does
+    var parsing = 0;
+    var limits = SpLimits::of(cov_deadline_s(), 0);
+    limits.read_share = 0; // what the query builds, not what it reads (TRIPLESTORE_READ_WEIGHT_PERCENT)
+    var budget = limits.made_max;
+    var t0 = time::now().to(DurationUnit::milliseconds);
+    var answer = "";
+    try {
+        if (check.kind == "update") {
+            limits.mark = SpLimits::marked("f");
+            var ops = SpParser::parse_update_within(check.text, limits);
+            parsing = limits.timer().reads ?? 0;
+            SpUpdater::apply_counted(ops, false, null, null, limits, null);
+            answer = "applied";
+        } else if (check.kind == "described") {
+            answer = SpParser::described_within(check.text, false, limits);
+        } else {
+            var head = "";
+            if (check.graph == SpWriter::NTRIPLES || check.graph == SpWriter::TURTLE) {
+                head = "${check.graph}\n";
+            }
+            answer = SpWriter::write_within(SpEngine::answer_headed(check.text, false, null, null, limits, head), check.results, check.graph, limits);
+        }
+    } catch (e) {
+        answer = "ERR ${e.message}";
+    }
+    var spent = time::now().to(DurationUnit::milliseconds) - t0;
+    var silence = limits.silence();
+    if (check.unit != "") {
+        var after = cov_unit(check);
+        if (after[0] > row_ms) {
+            row_ms = after[0];
+        }
+    }
+    // the writing time expected between two readings of the clock
+    var unit = row_ms * rows;
+    // the readings of the clock, beyond those of the parsing of its text for an update
+    var readings = (limits.timer().reads ?? 0) - parsing;
+    println("coverage, ${check.label}: ${spent} ms, ${silence} ms at most without reading the clock, ${readings} readings of the clock (after the parsing, for an update), ${limits.ticks} steps, ${limits.peak} bytes held at most, ${unit} ms of writing between two readings of the clock: ${cov_short(answer)}");
+    // The duration criterion does not depend on the speed of the machine. It is not the total duration (which grows under
+    // load), but the longest time spent without reading the clock: how far a query can overrun its deadline,
+    // wherever the deadline falls.
+    // The threshold follows the check's deadline. A fixed threshold of 1,000 ms would let through a query that
+    // doubles its deadline: the tolerated silence is half the deadline (500 ms for 1 s).
+    // For a check that writes a large repeated value, the tolerated silence is also `cov_unit_margin` times the
+    // writing time expected between two readings of the clock on this machine, when that exceeds half the deadline.
+    // The criterion then says the same thing on a slow or loaded machine: the clock is read at the pace at which the
+    // writer counts what it writes.
+    var tolerated = cov_deadline_s() * 1000 / 2;
+    if (unit * cov_unit_margin() > tolerated) {
+        tolerated = unit * cov_unit_margin();
+    }
+    if (silence > tolerated) {
+        return "${check.label}: ${silence} ms without reading the clock, ${tolerated} tolerated, ${unit} ms of writing expected between two readings (${spent} ms in all under a deadline of ${cov_deadline_s()} s)";
+    }
+    // An update applied to its end also reads its clock, in all, once at least per 4,096 steps of `work_min`, beyond the
+    // readings of the parsing of its text: a total, not the moment of the readings. The count does not depend on the
+    // load, and it catches a write loop that counts nothing, which a quiet machine leaves under the tolerated silence:
+    // without the counting of its writes, INSERT DATA at the text ceiling reads the clock 4 times after the parsing
+    // for 70 expected; counted at each write, 75 times. Where the writes are counted is pinned apart, without a clock
+    // (`test_an_update_counts_each_write_at_the_write`).
+    if (check.kind == "update" && answer == "applied" && readings < check.work_min / cov_steps_per_reading()) {
+        return "${check.label}: ${readings} readings of the clock after the parsing, at least ${check.work_min / cov_steps_per_reading()} expected (${silence} ms without reading the clock, ${spent} ms in all)";
+    }
+    if (answer.startsWith("ERR") && !answer.startsWith("ERR execution: ")) {
+        return "${check.label}: refused without \"execution: \": ${answer.slice(0, 120)}";
+    }
+    // what is held does not exceed the budget by more than one value (the refusal falls on the addition that exceeds it)
+    if (limits.peak > budget + limits.value_max * 4) {
+        return "${check.label}: ${limits.peak} bytes held, the budget is ${budget}";
+    }
+    // (a stage stopped by the deadline has read the clock: the expected count applies to one that runs to the end)
+    if (!answer.startsWith("ERR execution: deadline exceeded") && limits.ticks < check.work_min) {
+        return "${check.label}: the stage only counted ${limits.ticks} steps, at least ${check.work_min} expected";
+    }
+    // the expected count is that of three rows written before the stop. When the deadline cuts a check on a machine
+    // that does not write three rows in half the deadline, it is brought down to the rows it writes in that time:
+    // under a load of 30, the XML writer writes two.
+    var held_min = check.held_min;
+    if (row_ms > 0 && answer.startsWith("ERR execution: deadline exceeded")) {
+        var fit = cov_deadline_s() * 1000 / 2 / row_ms;
+        if (fit < 3) {
+            held_min = held_min * fit / 3;
+        }
+    }
+    if (limits.peak < held_min) {
+        return "${check.label}: the stage only counted ${limits.peak} bytes, at least ${held_min} expected";
+    }
+    return "";
+}
+
+@test
+fn test_the_perimeter_is_closed_from_the_text_to_the_response() {
+    cov_clean();
+    cov_data("<f:g>", 60000);
+    var checks = Array<CoverageCheck> {};
+    var J = SpWriter::JSON;
+    // ---- parsing the text, at its size ceiling: 65,000 values, then 9,000 triples, then 9,000 BIND
+    var values = "SELECT * { VALUES ?x { ${cov_seq(88000)} } } LIMIT 0";
+    Assert::isTrue(values.size() > 500000 && values.size() <= 524288);
+    checks.add(cov_check("text at the ceiling, VALUES", "query", values, J, "", 85000, 85000 * SpLimits::TOKEN));
+    var wide = Buffer {};
+    wide.add("SELECT * { ");
+    for (var i = 0; i < 4500; i++) {
+        wide.add("BIND(${i} AS ?v${i}) ");
+    }
+    wide.add("} LIMIT 0");
+    checks.add(cov_check("text of 4,500 BIND, read again at every BIND", "query", wide.toString(), J, "", 1000000, 4500 * 5 * SpLimits::TOKEN));
+    var projected = Buffer {};
+    projected.add("SELECT ");
+    for (var i = 0; i < 9000; i++) {
+        projected.add("(${i} AS ?p${i}) ");
+    }
+    projected.add("{ ?s ?p ?o ");
+    for (var i = 0; i < 9000; i++) {
+        projected.add(". ?s ?p ?w${i} ");
+    }
+    projected.add("} LIMIT 0");
+    checks.add(cov_check("text of 9,000 names projected over 9,000 variables", "query", projected.toString(), J, "", 9000 * 9000, 9000 * 8 * SpLimits::TOKEN));
+    // ---- the description of the same text
+    checks.add(cov_check("description of a text at the ceiling", "described", values, "", "", 85000, 85000 * SpLimits::TOKEN));
+    // ---- writing the response, in each of the seven formats: a large value full of tabs, repeated
+    var tabs = "SELECT ?t18 ?i { ${cov_dbl("\\t", 18)} VALUES ?i { ${cov_seq(400)} } }";
+    for (_, format in [SpWriter::JSON, SpWriter::XML, SpWriter::CSV, SpWriter::TSV]) {
+        // at least three rows written before the stop: 262,144 tabs each, escaped in two bytes
+        var written = cov_check("response written in ${format}", "query", tabs, format, "", 3 * 262144 / SpLimits::BYTES_PER_STEP, 3 * 262144 * SpLimits::WRITTEN);
+        written.unit = "SELECT ?t18 ?i { ${cov_dbl("\\t", 18)} VALUES ?i { 0 } }";
+        checks.add(written);
+    }
+    var built = "CONSTRUCT { ?s <http://example.org/p> ?o } WHERE { ${cov_dbl("\\t", 17)} VALUES ?i { ${cov_seq(400)} } BIND(IRI(CONCAT(\"http://example.org/s\", STR(?i))) AS ?s) BIND(CONCAT(?t17, STR(?i)) AS ?o) }";
+    for (_, format in [SpWriter::NTRIPLES, SpWriter::TURTLE, SpWriter::RDFXML]) {
+        var drawn = cov_check("graph written in ${format}", "query", built, "", format, 3 * 131072 / SpLimits::BYTES_PER_STEP, 3 * 131072 * SpLimits::WRITTEN);
+        drawn.unit = "CONSTRUCT { ?s <http://example.org/p> ?o } WHERE { ${cov_dbl("\\t", 17)} VALUES ?i { 0 } BIND(IRI(CONCAT(\"http://example.org/s\", STR(?i))) AS ?s) BIND(CONCAT(?t17, STR(?i)) AS ?o) }";
+        checks.add(drawn);
+    }
+    // ---- the inside of a regular expression: the class, the greedy match, the pattern itself
+    checks.add(cov_check("class of 5,001 ranges", "query", "SELECT (REGEX(?t15, \"^[${cov_rep("b", 5000)}a]*$\") AS ?m) { ${cov_dbl("a", 15)} }", J, "", 5000, 60000));
+    var scattered = Buffer {};
+    for (var i = 0; i < 3000; i++) {
+        scattered.add("\\u${NTriples::hex4(4096 + 2 * i)}");
+    }
+    checks.add(cov_check("class of 3,000 disjoint ranges, 2,000 rows", "query", "SELECT (COUNT(*) AS ?c) { ${cov_dbl("a", 15)} VALUES ?i { ${cov_seq(2000)} } FILTER(!REGEX(CONCAT(?t15, STR(?i)), \"^[${scattered.toString()}]*$\")) }", J, "", 3000, 60000));
+    checks.add(cov_check("greedy match restarted at every position", "query", "SELECT (REGEX(?t15, \"[ab]*x\") AS ?m) { ${cov_dbl("a", 15)} }", J, "", 100, 60000));
+    checks.add(cov_check("pattern of 100,000 elements, 2,000 rows", "query", "SELECT (COUNT(*) AS ?c) { VALUES ?i { ${cov_seq(2000)} } FILTER(REGEX(STR(?i), \"${cov_rep("a?", 50000)}\")) }", J, "", 50000, 100000));
+    for (i, check in checks) {
+        Assert::equals(cov_closed(check), "");
+    }
+    // ---- applying an update, of every kind. Between two checks the state is reset: in the test thread, nothing
+    // rolls back what a stopped request has already written (the server rolls back the whole request).
+    var pairs = "VALUES ?x { ${cov_rep("<f:a> <f:b> <f:c> <f:d> ", 100)} } VALUES ?b { ${cov_seq(500)} }";
+    var many = Buffer {};
+    for (var i = 0; i < 9000; i++) {
+        many.add("<f:s${i}> <f:p> \"${i}\" . ");
+    }
+    var subjects = Buffer {};
+    for (var i = 0; i < 90; i++) {
+        subjects.add("<f:x${i}> ");
+    }
+    var updates = Array<CoverageCheck> {};
+    updates.add(cov_check("INSERT … WHERE of 200,000 triples", "update", "INSERT { GRAPH <f:w> { ?x <f:q> ?b . ?b <f:r> ?x . <f:s> ?x ?b . <f:t> <f:u> ?b } } WHERE { ${pairs} }", "", "", 1000 * SpUpdater::WRITE, 200000 * SpLimits::ROW / 2));
+    // small enough to be applied to its end under the deadline: the steps its writes count (`work_min`) and its readings
+    // of the clock are judged
+    updates.add(cov_check("INSERT … WHERE of 9,000 triples", "update", "INSERT { GRAPH <f:w> { ?x <f:q> ?b } } WHERE { VALUES ?x { ${subjects.toString()} } VALUES ?b { ${cov_seq(100)} } }", "", "", 9000 * SpUpdater::WRITE, 9000 * SpLimits::ROW / 2));
+    updates.add(cov_check("DELETE WHERE of 60,000 triples", "update", "DELETE WHERE { GRAPH <f:g> { ?s ?p ?o } }", "", "", 1000 * SpUpdater::WRITE, 60000 * SpLimits::ROW));
+    updates.add(cov_check("DELETE and INSERT of 60,000 triples", "update", "DELETE { GRAPH <f:g> { ?s ?p ?o } } INSERT { GRAPH <f:w> { ?s ?p ?o } } WHERE { GRAPH <f:g> { ?s ?p ?o } }", "", "", 1000 * SpUpdater::WRITE, 120000 * SpLimits::ROW));
+    updates.add(cov_check("INSERT DATA at the text ceiling", "update", "INSERT DATA { GRAPH <f:w> { ${many.toString()} } }", "", "", 9000 * SpUpdater::WRITE, 9000 * 4 * SpLimits::TOKEN));
+    updates.add(cov_check("DELETE DATA at the text ceiling", "update", "DELETE DATA { GRAPH <f:g> { ${many.toString()} } }", "", "", 9000 * SpUpdater::WRITE, 9000 * 4 * SpLimits::TOKEN));
+    // one step count per write, 60,000 writes: a copy run to its end without counting them fails on its steps
+    updates.add(cov_check("ADD of a graph of 60,000 triples", "update", "ADD <f:g> TO <f:w>", "", "", 60000 * SpUpdater::WRITE, 60000 * SpLimits::ROW));
+    updates.add(cov_check("COPY of a graph of 60,000 triples", "update", "COPY <f:g> TO <f:w>", "", "", 60000 * SpUpdater::WRITE, 60000 * SpLimits::ROW));
+    updates.add(cov_check("MOVE of a graph of 60,000 triples", "update", "MOVE <f:g> TO <f:w>", "", "", 60000 * SpUpdater::WRITE, 60000 * SpLimits::ROW));
+    updates.add(cov_check("CLEAR of a graph of 60,000 triples", "update", "CLEAR GRAPH <f:g>", "", "", 0, 0));
+    updates.add(cov_check("DROP of a graph of 60,000 triples", "update", "DROP GRAPH <f:g>", "", "", 0, 0));
+    updates.add(cov_check("CREATE, then a LOAD the engine cannot run", "update", "CREATE GRAPH <f:n> ; LOAD <http://example.org/doc> INTO GRAPH <f:n>", "", "", 0, 0));
+    for (_, check in updates) {
+        if (count("<f:g>") != 60000) {
+            cov_clean();
+            cov_data("<f:g>", 60000);
+        } else {
+            drop_graph("<f:w>");
+            drop_graph("<f:n>");
+        }
+        Assert::equals(cov_closed(check), "");
+    }
+    cov_clean();
+}
+
+@test
+fn test_an_update_counts_each_write_at_the_write() {
+    // Each write and each removal counts its steps just before it (`SpUpdater::written`), so that the clock is read
+    // about every 128 of them. Counted beforehand, while the rows are built, 9,000 writes would run without reading it,
+    // and the silence of the coverage check shows it only under load. Here no clock and no load, two refusals of the same
+    // update:
+    // - by its write quota (`SpWrites`, nothing permitted), after its rows are built and counted, before its first
+    //   write. The steps counted until then, beyond those of the parsing of its text, stay well under those of its
+    //   writes: 9,000 x `WRITE` (288,000). Counted at each write: 18,002 for INSERT DATA and DELETE DATA, 63,657 for
+    //   the INSERT … WHERE; counted beforehand: 297,002 for INSERT DATA.
+    // - at its first write or removal, which the graph refuses: a bulk load holds it (`Graph.closed`). The steps
+    //   counted until then are those of the first refusal plus `WRITE`, the steps of that one write of a short value.
+    //   Counted after the write, out of the loop of the writes, or all at once before it, they differ. This pins the
+    //   writes of INSERT DATA and `modify`, the removals of DELETE DATA and `modify`, and the copy loop that ADD, COPY
+    //   and MOVE share.
+    cov_clean();
+    cov_data("<f:g>", 9000);
+    cov_data("<f:w>", 1);
+    var many = Buffer {};
+    for (var i = 0; i < 9000; i++) {
+        many.add("<f:s${i}> <f:p> \"${i}\" . ");
+    }
+    var subjects = Buffer {};
+    for (var i = 0; i < 90; i++) {
+        subjects.add("<f:x${i}> ");
+    }
+    // the update, the graph it writes to, and whether it builds 9,000 rows from its text and template
+    for (_, item in [["INSERT DATA { GRAPH <f:w> { ${many.toString()} } }", "<f:w>", "built"],
+                     ["DELETE DATA { GRAPH <f:g> { ${many.toString()} } }", "<f:g>", "built"],
+                     ["INSERT { GRAPH <f:w> { ?x <f:q> ?b } } WHERE { VALUES ?x { ${subjects.toString()} } VALUES ?b { ${cov_seq(100)} } }", "<f:w>", "built"],
+                     ["DELETE WHERE { GRAPH <f:g> { ?s ?p ?o } }", "<f:g>", "read"],
+                     ["ADD <f:g> TO <f:w>", "<f:w>", "read"]]) {
+        var text = item[0];
+        var quota = SpLimits::of(600, 0);
+        var ops = SpParser::parse_update_within(text, quota);
+        var parsed = quota.ticks;
+        var spent = "";
+        try {
+            SpUpdater::apply_counted(ops, false, null, null, quota, SpWrites { most: 0, written: 0, follows: null });
+        } catch (e) {
+            spent = e.message ?? "";
+        }
+        var held = Graph::held(item[1])!!.resolve();
+        held.closed = 1;
+        var limits = SpLimits::of(600, 0);
+        var refused = "";
+        try {
+            SpUpdater::run_within(text, false, "f", null, null, limits);
+        } catch (e) {
+            refused = e.message ?? "";
+        }
+        held.closed = null;
+        var before = quota.ticks - parsed;
+        println("counted before the writes: ${before} steps after the parsing, ${9000 * SpUpdater::WRITE} for the writes; then ${limits.ticks - quota.ticks} for the first write, ${SpUpdater::WRITE} expected: ${cov_short(spent)} / ${cov_short(refused)} (${cov_short(text)})");
+        Assert::isTrue(spent.contains(SpWrites::SPENT));
+        Assert::isTrue(refused.contains("is held by a bulk load"));
+        Assert::equals(limits.ticks - quota.ticks, SpUpdater::WRITE);
+        if (item[2] == "built") {
+            Assert::isTrue(before < 9000 * SpUpdater::WRITE);
+        }
+    }
+    Assert::equals(count("<f:g>"), 9000);
+    Assert::equals(count("<f:w>"), 1);
+    cov_clean();
+}
+
+@test
+fn test_the_entry_point_refuses_a_text_over_its_ceiling_before_reading_it() {
+    // every exposed function that receives a SPARQL text goes through the same entry point
+    var long = "SELECT * { VALUES ?x { ${cov_seq(120000)} } } LIMIT 0";
+    var long_update = "INSERT DATA { ${cov_rep("<f:a> <f:b> <f:c> . ", 40000)} }";
+    Assert::isTrue(long.size() > 524288 && long_update.size() > 524288);
+    var told = Array<String> {};
+    var t0 = time::now().to(DurationUnit::milliseconds);
+    try { query(long, false, null, null); told.add("passed"); } catch (e) { told.add(e.message ?? ""); }
+    try { query_within(long, false, null, null, null, null, null, null, 0, 0, false); told.add("passed"); } catch (e) { told.add(e.message ?? ""); }
+    try { query_as(long, false, null, null, null, null, null, null, 0, 0, false, SpWriter::JSON, ""); told.add("passed"); } catch (e) { told.add(e.message ?? ""); }
+    try { update(long_update, false, "f", null, null); told.add("passed"); } catch (e) { told.add(e.message ?? ""); }
+    try { update_within(long_update, false, "f", null, null, null, null, null, null, null, 0, 0, false); told.add("passed"); } catch (e) { told.add(e.message ?? ""); }
+    try { described(long, false); told.add("passed"); } catch (e) { told.add(e.message ?? ""); }
+    try { described(long_update, true); told.add("passed"); } catch (e) { told.add(e.message ?? ""); }
+    var spent = time::now().to(DurationUnit::milliseconds) - t0;
+    Assert::equals(told.size(), 7);
+    for (_, message in told) {
+        Assert::isTrue(message.startsWith("execution: limit exceeded: the SPARQL text is") && message.contains("TRIPLESTORE_QUERY_TEXT_MAX_KIB"));
+    }
+    // refused before being parsed: seven refusals of one-megabyte texts do not take the time of a parse
+    Assert::isTrue(spent < 200);
+    Assert::equals(count("default"), 0);
+    // under the ceiling, the text is parsed under the clock: a deadline already passed stops it from the tokenising on
+    var late = SpLimits::of(60, 0);
+    late.deadline = time::now() - duration::new(1, DurationUnit::seconds);
+    var stopped = "";
+    try {
+        SpParser::parse_within("SELECT * { VALUES ?x { ${cov_seq(50000)} } }", late);
+    } catch (e) {
+        stopped = e.message ?? "";
+    }
+    Assert::isTrue(stopped.startsWith("execution: deadline exceeded"));
+    // and within the budget: a text of 50,000 words is not parsed under a 1 MB budget
+    var tight = SpLimits::of(60, 0);
+    tight.made_max = 1048576;
+    tight.read_share = 0; // what the query builds, not what it reads (TRIPLESTORE_READ_WEIGHT_PERCENT)
+    var over = "";
+    try {
+        SpParser::described_within("SELECT * { VALUES ?x { ${cov_seq(50000)} } }", false, tight);
+    } catch (e) {
+        over = e.message ?? "";
+    }
+    Assert::isTrue(over.startsWith("execution: limit exceeded") && over.contains("TRIPLESTORE_QUERY_MEMORY_MAX_MIB"));
+    // an ordinary text counts little: a few hundred bytes per word
+    var small = SpLimits::of(60, 0);
+    SpParser::parse_within("SELECT ?s { ?s ?p ?o } LIMIT 10", small);
+    Assert::isTrue(small.made >= 9 * SpLimits::TOKEN && small.made < 30 * (SpLimits::TOKEN + 10));
+}
+
+@test
+fn test_an_answer_is_held_once_and_capped() {
+    // a single buffer from the writer to the caller, content type first; the size is capped
+    var limits = SpLimits::of(60, 0);
+    var answer = SpEngine::answer_within("SELECT ?a ?b { VALUES ?a { ${cov_seq(100)} } VALUES ?b { ${cov_seq(100)} } }", false, null, null, limits);
+    for (_, format in [SpWriter::JSON, SpWriter::XML, SpWriter::CSV, SpWriter::TSV]) {
+        var before = limits.made;
+        var written = SpWriter::write_within(answer, format, "", limits);
+        Assert::isTrue(written.startsWith("${format}\n"));
+        // counted as many times as it is held
+        Assert::isTrue(limits.made - before >= (written.size() - 100) * SpLimits::WRITTEN);
+        Assert::isTrue(limits.made - before <= written.size() * SpLimits::WRITTEN);
+    }
+    // a graph in N-Triples or Turtle is built with its first line, and returned as it is
+    var rights = SpRights::of(null, null, null, null, false);
+    var built = "CONSTRUCT { <http://example.org/s> <http://example.org/p> ?a } WHERE { VALUES ?a { 1 2 } }";
+    var lines = "<http://example.org/s> <http://example.org/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://example.org/s> <http://example.org/p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n";
+    Assert::equals(SpEngine::written_for(built, false, null, null, rights, 0, 0, "", SpWriter::NTRIPLES), "${SpWriter::NTRIPLES}\n${lines}");
+    Assert::equals(SpEngine::written_for(built, false, null, null, rights, 0, 0, "", SpWriter::TURTLE), "${SpWriter::TURTLE}\n${lines}");
+    Assert::isTrue(SpEngine::written_for(built, false, null, null, rights, 0, 0, "", SpWriter::RDFXML).startsWith("${SpWriter::RDFXML}\n<?xml"));
+    Assert::equals(SpWriter::write(SpEngine::answer_within(built, false, null, null, SpLimits::of(60, 0)), "", SpWriter::NTRIPLES), "${SpWriter::NTRIPLES}\n${lines}");
+    // the ceiling of a response, checked during the writing, in every format
+    var rows = "SELECT ?a ?b { VALUES ?a { ${cov_seq(100)} } VALUES ?b { ${cov_seq(100)} } }";
+    var graph = "CONSTRUCT { ?a <http://example.org/p> ?b } WHERE { VALUES ?a { ${cov_rep("<http://example.org/a> <http://example.org/b> ", 50)} } VALUES ?b { ${cov_seq(2000)} } }";
+    for (_, pair in [[rows, SpWriter::JSON, ""], [rows, SpWriter::XML, ""], [rows, SpWriter::CSV, ""], [rows, SpWriter::TSV, ""], [graph, "", SpWriter::NTRIPLES], [graph, "", SpWriter::TURTLE], [graph, "", SpWriter::RDFXML]]) {
+        var capped = SpLimits::of(60, 0);
+        capped.answer_max = 20000;
+        var told = "";
+        try {
+            var head = "";
+            if (pair[2] == SpWriter::NTRIPLES || pair[2] == SpWriter::TURTLE) {
+                head = "${pair[2]}\n";
+            }
+            SpWriter::write_within(SpEngine::answer_headed(pair[0], false, null, null, capped, head), pair[1], pair[2], capped);
+        } catch (e) {
+            told = e.message ?? "";
+        }
+        Assert::isTrue(told.startsWith("execution: limit exceeded: the response is larger than 20000 bytes") && told.contains("TRIPLESTORE_RESPONSE_MAX_MIB"));
+    }
+    // the resource table of a DESCRIBE is counted
+    cov_clean();
+    cov_data("<f:g>", 2000);
+    var described = SpLimits::of(60, 0);
+    SpEngine::answer_within("DESCRIBE ?o { GRAPH <f:g> { ?s <f:p> ?o } }", false, null, null, described);
+    var none = SpLimits::of(60, 0);
+    SpEngine::answer_within("DESCRIBE ?absent { GRAPH <f:g> { ?s <f:p> ?o } }", false, null, null, none);
+    cov_clean();
+    Assert::isTrue(described.made >= none.made + 2000 * SpLimits::KEY);
+}
+
+@test
+fn test_a_class_is_tried_whatever_its_size() {
+    // a class is sorted when the pattern is parsed; testing a character searches by halves
+    Assert::isTrue(Regex::compile("^[${cov_rep("b", 5000)}a]*$", "").found(cov_rep("ab", 5000)));
+    Assert::isFalse(Regex::compile("^[${cov_rep("b", 5000)}a]*$", "").found("abc"));
+    // ranges that overlap or touch are merged: the class matches what it matched before
+    Assert::isTrue(Regex::compile("^[m-pa-cb-eo-zf]+$", "").found("abcdefmnopqrstuvwxyz"));
+    Assert::isFalse(Regex::compile("^[m-pa-cb-eo-zf]+$", "").found("g"));
+    Assert::isFalse(Regex::compile("^[m-pa-cb-eo-zf]+$", "").found("l"));
+    Assert::isTrue(Regex::compile("^[^m-pa-cb-eo-zf]+$", "").found("ghijkl"));
+    Assert::isFalse(Regex::compile("^[^m-pa-cb-eo-zf]+$", "").found("a"));
+    Assert::isTrue(Regex::compile("^[\\w.-]+$", "").found("a_b-c.d9é"));
+    Assert::isFalse(Regex::compile("^[\\w.-]+$", "").found("a b"));
+    Assert::isTrue(Regex::compile("^\\w+\\s\\d+$", "").found("été 2026"));
+    Assert::isTrue(Regex::compile("^[\\d\\s]+$", "").found("1 2\t3\n4"));
+    Assert::isTrue(Regex::compile("^[a-z-[aeiou]]+$", "").found("bcd"));
+    Assert::isFalse(Regex::compile("^[a-z-[aeiou]]+$", "").found("bad"));
+    // case-insensitive: in both directions
+    Assert::isTrue(Regex::compile("^[a-c]+$", "i").found("AbC"));
+    Assert::isTrue(Regex::compile("^[A-C]+$", "i").found("aBc"));
+    Assert::isFalse(Regex::compile("^[a-c]+$", "i").found("D"));
+    Assert::isTrue(Regex::compile("^[é-ï]+$", "i").found("ÉÎ"));
+    // 3,000 disjoint ranges: every other character
+    var odd = Buffer {};
+    for (var i = 0; i < 3000; i++) {
+        odd.add(NTriples::unescape("\\u${NTriples::hex4(4096 + 2 * i)}", true));
+    }
+    var scattered = Regex::compile("^[${odd.toString()}]$", "");
+    Assert::isTrue(scattered.found(NTriples::unescape("\\u1000", true)));
+    Assert::isTrue(scattered.found(NTriples::unescape("\\u${NTriples::hex4(4096 + 5998)}", true)));
+    Assert::isFalse(scattered.found(NTriples::unescape("\\u1001", true)));
+    Assert::isFalse(scattered.found(NTriples::unescape("\\u${NTriples::hex4(4096 + 6000)}", true)));
+    // the greedy match counts its steps. Restarted at every position of a long text, it answers through the search
+    // without backtracking, in a bounded number of steps
+    var greedy = Regex::compile("[ab]*x", "");
+    Assert::isFalse(greedy.found(cov_rep("a", 30000)));
+    Assert::isTrue(greedy.steps < 30000 * 16 + 30000 * 2 * greedy.prog_op.size() + 1000);
+    // a class repeated over a long text, parsed once, answers
+    Assert::isTrue(Regex::compile("^[ab]*$", "").found(cov_rep("ab", 200000)));
+}
+
+@test
+fn test_instants_compare_exactly() {
+    // instants compare exactly: fractions of a second of any length, distant years, sorting, MIN and MAX, dates
+    var T = "^^<http://www.w3.org/2001/XMLSchema#dateTime>";
+    var D = "^^<http://www.w3.org/2001/XMLSchema#date>";
+    var cases = [
+        ["\"2020-01-01T00:00:00.0000001Z\"${T} > \"2020-01-01T00:00:00Z\"${T}", "true"],
+        ["\"2020-01-01T00:00:00.0000001Z\"${T} = \"2020-01-01T00:00:00Z\"${T}", "false"],
+        ["\"2020-01-01T00:00:00.000000000000000000000001Z\"${T} > \"2020-01-01T00:00:00.0Z\"${T}", "true"],
+        ["\"2020-01-01T00:00:00.5Z\"${T} > \"2020-01-01T00:00:00.25Z\"${T}", "true"],
+        ["\"2020-01-01T00:00:00.50Z\"${T} = \"2020-01-01T00:00:00.5Z\"${T}", "true"],
+        ["\"2020-01-01T00:00:00.000Z\"${T} = \"2020-01-01T00:00:00Z\"${T}", "true"],
+        ["\"2020-01-01T00:00:59.999999999999999999999Z\"${T} < \"2020-01-01T00:01:00Z\"${T}", "true"],
+        ["\"1000000000-01-01T00:00:01Z\"${T} = \"1000000000-01-01T00:00:00Z\"${T}", "false"],
+        ["\"1000000000-01-01T00:00:01Z\"${T} > \"1000000000-01-01T00:00:00Z\"${T}", "true"],
+        ["\"-1000000000-01-01T00:00:00Z\"${T} < \"-999999999-12-31T23:59:59Z\"${T}", "true"],
+        ["\"2020-01-01T00:00:00.1+01:00\"${T} < \"2020-01-01T00:00:00.1Z\"${T}", "true"],
+        ["\"2020-01-01T01:00:00.123456789+01:00\"${T} = \"2020-01-01T00:00:00.123456789Z\"${T}", "true"],
+        ["\"2020-01-01T24:00:00Z\"${T} = \"2020-01-02T00:00:00Z\"${T}", "true"],
+        ["\"2020-01-01+01:00\"${D} < \"2020-01-01Z\"${D}", "true"],
+        ["\"1000000000-01-02\"${D} > \"1000000000-01-01\"${D}", "true"],
+    ];
+    for (_, pair in cases) {
+        var json = SpEngine::json("SELECT (${pair[0]} AS ?x) {}", false, null, null);
+        if (!json.contains("\"value\":\"${pair[1]}\"")) {
+            println("instants: ${pair[0]} should have returned ${pair[1]}: ${json}");
+        }
+        Assert::isTrue(json.contains("\"value\":\"${pair[1]}\""));
+    }
+    Assert::equals(column("SELECT ?t { VALUES ?t { \"2020-01-01T00:00:00.0000002Z\"${T} \"2020-01-01T00:00:00Z\"${T} \"2020-01-01T00:00:00.0000001Z\"${T} \"1000000000-01-01T00:00:01Z\"${T} \"1000000000-01-01T00:00:00Z\"${T} } } ORDER BY ?t", "t", false),
+        ["2020-01-01T00:00:00Z", "2020-01-01T00:00:00.0000001Z", "2020-01-01T00:00:00.0000002Z", "1000000000-01-01T00:00:00Z", "1000000000-01-01T00:00:01Z"]);
+    Assert::equals(column("SELECT (MAX(?t) AS ?m) { VALUES ?t { \"2020-01-01T00:00:00.0000002Z\"${T} \"2020-01-01T00:00:00Z\"${T} \"2020-01-01T00:00:00.0000001Z\"${T} } }", "m", false), ["2020-01-01T00:00:00.0000002Z"]);
+    Assert::equals(column("SELECT (MIN(?t) AS ?m) { VALUES ?t { \"2020-01-01T00:00:00.0000002Z\"${T} \"2020-01-01T00:00:00.0000001Z\"${T} } }", "m", false), ["2020-01-01T00:00:00.0000001Z"]);
+    Assert::equals(column("SELECT DISTINCT ?t { VALUES ?t { \"2020-01-01T00:00:00.5Z\"${T} \"2020-01-01T00:00:00.5Z\"${T} } }", "t", false).size(), 1);
+}
+
+@test
+fn test_the_perimeter_is_closed_for_every_bound_of_time_or_memory() {
+    // One check per bound of time or memory, at the size of its worst case. The criteria are those of
+    // `cov_closed`: the clock is read during the work (never more than a second without it), what is held stays under
+    // the budget, and a refusal starts with "execution: ".
+    cov_clean();
+    for (var i = 0; i < 300; i++) {
+        ingest("<f:m${i}>", ["<f:s> <f:p> \"${i}\" ."]);
+    }
+    for (var k = 0; k < 4; k++) {
+        var lines = Array<String> {};
+        for (var i = k * 5000; i < (k + 1) * 5000; i++) {
+            lines.add("<f:w${i}> <f:l> \"alpha x${i}\" .");
+            lines.add("<f:w${i}> <f:m> \"beta y${i}\" .");
+        }
+        ingest("default", lines);
+    }
+    var J = SpWriter::JSON;
+    var many = "VALUES ?x { ${cov_seq(1000)} } VALUES ?y { ${cov_seq(100)} }";
+    var names = Buffer {};
+    for (var i = 0; i < 9000; i++) {
+        names.add("?u${i} ");
+    }
+    var questions = Buffer {};
+    for (var i = 0; i < 25; i++) {
+        questions.add("\"alpha beta q${i}\" \"alpha beta\" ");
+    }
+    var page = cov_rep("lorem ipsum dolor sit amet ", 160);
+    var checks = Array<CoverageCheck> {};
+    checks.add(cov_check("CONTAINS of 384 KB in 768 KB", "query", "SELECT (CONTAINS(CONCAT(?t19, ?t18), CONCAT(?t18, ?t17, \"b\")) AS ?x) { ${cov_dbl("a", 19)} }", J, "", 1000000, 0));
+    checks.add(cov_check("STRAFTER of 384 KB in 768 KB", "query", "SELECT (STRLEN(STRAFTER(CONCAT(?t19, ?t18), CONCAT(?t18, ?t17, \"b\"))) AS ?x) { ${cov_dbl("a", 19)} }", J, "", 1000000, 0));
+    checks.add(cov_check("GRAPH of a missing graph, 100,000 solutions, 300 graphs", "query", "SELECT (COUNT(*) AS ?c) { ${many} GRAPH <f:none> { ?s ?p ?o } }", J, "", 100000, 0));
+    checks.add(cov_check("GRAPH ?g already bound, 100,000 solutions, 300 graphs", "query", "SELECT (COUNT(*) AS ?c) { ${many} BIND(<f:none> AS ?g) GRAPH ?g { ?s ?p ?o } }", J, "", 100000, 0));
+    checks.add(cov_check("BNODE of a 512 KiB text, 3,000 solutions", "query", "SELECT (COUNT(?b) AS ?c) { ${cov_dbl("a", 19)} VALUES ?i { ${cov_seq(3000)} } BIND(BNODE(?t19) AS ?b) }", J, "", 3000, 3000 * 98));
+    checks.add(cov_check("50 word questions, 20,000 candidate subjects", "query", "SELECT (COUNT(*) AS ?c) { VALUES ?q { ${questions.toString()} } ?s <urn:greycat:words> ?q }", J, "", 50, 0));
+    checks.add(cov_check("SELECT of 9,000 names, 100,000 solutions, LIMIT 1", "query", "SELECT ${names.toString()} { ${many} } LIMIT 1", J, "", 100000, 0));
+    checks.add(cov_check("DESCRIBE of 9,000 names, 100,000 solutions", "query", "DESCRIBE ${names.toString()} { ${many} }", "", SpWriter::NTRIPLES, 100000, 0));
+    checks.add(cov_check("HAVING of 9,000 conditions, 100,000 groups", "query", "SELECT ?x ?y { ${many} } GROUP BY ?x ?y HAVING (false) ${cov_rep("(true) ", 9000)}", J, "", 100000, 0));
+    checks.add(cov_check("ordinary pattern over 4 KB, 2,000 rows", "query", "SELECT (COUNT(*) AS ?c) { VALUES ?i { ${cov_seq(2000)} } FILTER(REGEX(CONCAT(\"${page}\", STR(?i)), \".*berlin\")) }", J, "", 2000, 0));
+    for (_, check in checks) {
+        Assert::equals(cov_closed(check), "");
+    }
+    // the updates: a template that writes nothing, operations that empty every graph
+    var template = Buffer {};
+    for (var i = 0; i < 9000; i++) {
+        template.add("?u${i} <f:p> ${i} . ");
+    }
+    var sols = "VALUES ?x { ${cov_seq(200)} } VALUES ?y { ${cov_seq(100)} }";
+    var updates = Array<CoverageCheck> {};
+    updates.add(cov_check("INSERT of a template of 9,000 never-bound triples, 20,000 solutions", "update", "INSERT { ${template.toString()} } WHERE { ${sols} }", "", "", 20000, 0));
+    updates.add(cov_check("DELETE of a template of 9,000 never-bound triples, 20,000 solutions", "update", "DELETE { ${template.toString()} } WHERE { ${sols} }", "", "", 20000, 0));
+    updates.add(cov_check("9,000 CLEAR NAMED over 300 graphs", "update", cov_rep("CLEAR NAMED ; ", 9000), "", "", 9000 * 300, 0));
+    updates.add(cov_check("9,000 DROP SILENT ALL over 300 graphs", "update", cov_rep("CLEAR SILENT ALL ; ", 9000), "", "", 9000 * 300, 0));
+    for (_, check in updates) {
+        Assert::equals(cov_closed(check), "");
+    }
+    cov_clean();
+}
+
+@test
+fn test_the_lists_and_the_mark_of_the_caller_have_a_ceiling() {
+    // the mark of an update and the caller's lists (graphs read, closed, writable, predicates, protocol graphs) are
+    // refused above a ceiling, before any work.
+    cov_clean();
+    var long_mark = cov_rep("m", SpLimits::MARK_MAX + 1);
+    var many = Array<String> {};
+    for (var i = 0; i < SpLimits::NAMES_MAX + 1; i++) {
+        many.add("f:g${i}");
+    }
+    var heavy = Array<String> {};
+    heavy.add(cov_rep("f", SpLimits::NAMES_BYTES_MAX + 1));
+    var told = Array<String> {};
+    try { update("INSERT DATA { <f:a> <f:b> <f:c> }", false, long_mark, null, null); told.add("passed"); } catch (e) { told.add(e.message ?? ""); }
+    try { update_within("INSERT DATA { <f:a> <f:b> <f:c> }", false, long_mark, null, null, null, null, null, null, null, 0, 0, false); told.add("passed"); } catch (e) { told.add(e.message ?? ""); }
+    for (_, list in [many, heavy]) {
+        try { update("INSERT { <f:a> <f:b> ?o } WHERE { ?s ?p ?o }", false, "f", list, null); told.add("passed"); } catch (e) { told.add(e.message ?? ""); }
+        try { update("INSERT { <f:a> <f:b> ?o } WHERE { ?s ?p ?o }", false, "f", null, list); told.add("passed"); } catch (e) { told.add(e.message ?? ""); }
+        try { update_within("INSERT DATA { <f:a> <f:b> <f:c> }", false, "f", null, null, list, null, null, null, null, 0, 0, false); told.add("passed"); } catch (e) { told.add(e.message ?? ""); }
+        try { update_within("INSERT DATA { <f:a> <f:b> <f:c> }", false, "f", null, null, null, list, null, null, null, 0, 0, false); told.add("passed"); } catch (e) { told.add(e.message ?? ""); }
+        try { update_within("INSERT DATA { <f:a> <f:b> <f:c> }", false, "f", null, null, null, null, list, null, null, 0, 0, false); told.add("passed"); } catch (e) { told.add(e.message ?? ""); }
+        try { update_within("INSERT DATA { <f:a> <f:b> <f:c> }", false, "f", null, null, null, null, null, list, null, 0, 0, false); told.add("passed"); } catch (e) { told.add(e.message ?? ""); }
+        try { update_within("INSERT DATA { <f:a> <f:b> <f:c> }", false, "f", null, null, null, null, null, null, list, 0, 0, false); told.add("passed"); } catch (e) { told.add(e.message ?? ""); }
+        try { query("SELECT * { ?s ?p ?o }", false, list, null); told.add("passed"); } catch (e) { told.add(e.message ?? ""); }
+        try { query("SELECT * { ?s ?p ?o }", false, null, list); told.add("passed"); } catch (e) { told.add(e.message ?? ""); }
+        try { query_within("SELECT * { ?s ?p ?o }", false, null, null, list, null, null, null, 0, 0, false); told.add("passed"); } catch (e) { told.add(e.message ?? ""); }
+        try { query_within("SELECT * { ?s ?p ?o }", false, null, null, null, list, null, null, 0, 0, false); told.add("passed"); } catch (e) { told.add(e.message ?? ""); }
+        try { query_as("SELECT * { ?s ?p ?o }", false, null, null, null, null, list, null, 0, 0, false, SpWriter::JSON, ""); told.add("passed"); } catch (e) { told.add(e.message ?? ""); }
+        try { query_as("SELECT * { ?s ?p ?o }", false, null, null, null, null, null, list, 0, 0, false, SpWriter::JSON, ""); told.add("passed"); } catch (e) { told.add(e.message ?? ""); }
+    }
+    for (i, said in told) {
+        if (!said.startsWith("execution: limit exceeded: ")) {
+            println("list ceiling, call ${i}: ${cov_short(said)}");
+        }
+        Assert::isTrue(said.startsWith("execution: limit exceeded: "));
+    }
+    Assert::equals(told.size(), 28);
+    Assert::equals(count("default"), 0);
+    // at the ceiling, everything passes
+    var full = Array<String> {};
+    for (var i = 0; i < SpLimits::NAMES_MAX; i++) {
+        full.add("f:g${i}");
+    }
+    Assert::isTrue(update_within("INSERT DATA { <f:a> <f:b> <f:c> }", false, cov_rep("m", SpLimits::MARK_MAX), null, null, null, full, null, null, null, 0, 0, false));
+    cov_clean();
+}

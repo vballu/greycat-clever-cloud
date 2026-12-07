@@ -1,0 +1,11 @@
+# The packages of the loader application, at pinned versions. uv.lock carries their SHA-256 hashes, checked at each
+# installation: start.sh runs the tasks with `uv run --locked`. The application runs with the secrets of the installation.
+# To change a version: change it here, run `uv lock` in this folder, then the tests.
+[project]
+name = "metrics-loader"
+version = "0"
+requires-python = ">=3.13"
+dependencies = ["boto3==1.44.9"]
+
+[tool.uv]
+package = false

@@ -1,0 +1,26 @@
+/// Tests of the diagnostic functions.
+
+@test
+fn test_wait_for_returns_the_requested_seconds() {
+    Assert::equals(wait_for(0), 0);
+    Assert::equals(wait_for(1), 1);
+}
+
+@test
+fn test_wait_for_refuses_a_wait_out_of_bounds() {
+    for (_, seconds in [-1, 7201, 1000000]) {
+        var said = "";
+        try {
+            wait_for(seconds);
+        } catch (ex) {
+            said = ex.message ?? "";
+        }
+        Assert::equals(said, "wait_for: seconds goes from 0 to 7200, got ${seconds}");
+    }
+}
+
+@test
+fn test_compact_runs_on_a_store_with_data() {
+    Metrics::import_file("test/sample.ndjson");
+    compact();
+}

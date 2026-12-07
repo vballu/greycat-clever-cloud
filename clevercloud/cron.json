@@ -1,0 +1,3 @@
+[
+  "*/10 * * * * /usr/bin/flock -n /tmp/greycat-cron.lock $ROOT/deploy/linux/clevercloud/cron.sh"
+]

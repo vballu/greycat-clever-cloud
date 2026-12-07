@@ -1,0 +1,229 @@
+/// The hold of a graph by its loader, and the links whose incoming side is still queued: removing them, the word
+/// search of a graph bound on trust then written one by one, the count the tidying writes.
+
+/// Adds `n` links whose incoming sides stay queued (nothing is tidied), then removes them. Returns the time of the removal.
+/// The links waiting are read by `waiting()`: `pending_count` counts the links queued since the graph exists. The
+/// queue is checked to be read once: after the first removal nothing waits, so that no later removal reads a queue.
+/// That says "linear" without a clock.
+fn held_graph_remove_queued(graph: String, n: int): duration {
+    drop_graph(graph);
+    var g = Graph::get_or_create(graph, 0, 256, null, 2000000).resolve();
+    for (var i = 0; i < n; i++) {
+        g.add("<e:a${i}>", "<e:p>", "<e:b${i}>");
+    }
+    Assert::equals(g.waiting(), n);
+    var t0 = time::now();
+    for (var i = 0; i < n; i++) {
+        Assert::isTrue(g.remove("<e:a${i}>", "<e:p>", "<e:b${i}>"));
+        Assert::equals(g.waiting(), 0);
+        Assert::equals(g.tidied, n - i - 1);
+    }
+    var took = time::now() - t0;
+    Assert::equals(g.waiting(), 0);
+    Assert::equals(g.links, 0);
+    drop_graph(graph);
+    return took;
+}
+
+/// Removing links whose incoming side is still queued takes a time that grows like their number. The risk: a removal
+/// that reads the queue of its district from the start (`Graph.remove_unmarked`) for each link. A request that removes
+/// links added a moment before (the tidying runs every 5 s, one district at a time, and a district is 2 000 000
+/// resources) would then take a time that grows like the square of their number: through HTTP, 40 000 queued links
+/// would take seconds where tidied ones take a fraction of one. Four times as many links should take about four times as long.
+@test
+fn test_removing_queued_links_takes_a_time_that_grows_like_their_number() {
+    var small = held_graph_remove_queued("fg_queue_4000", 4000);
+    var large = held_graph_remove_queued("fg_queue_16000", 16000);
+    println("removal of 4000 queued links: ${small}, of 16000: ${large}");
+    // The comparison of the two durations is only printed: on a loaded machine it fails or passes by chance, and a
+    // test must not depend on the speed of the machine. `held_graph_remove_queued` checks the cause instead.
+}
+
+/// A graph that holds nothing takes the number of a sorted set on trust (`bulk_stamp`), and loses this binding at its
+/// first triple written one by one. In between, the loader asked to load the word index
+/// again (RELOAD_WORDS on a new graph, or on a wrong graph name) empties it: `bulk_reset_words` accepts an empty
+/// graph bound on trust, and marks its word index "not written". The loader is cut there, a triple comes one by
+/// one. The graph is then bound to nothing, so nothing can declare its index complete again (`bulk_words_finish`
+/// refuses), and no proof can pass (it holds what no sorted set gave). Yet the index lists every value as it comes.
+/// A graph written one by one only must answer a word search, as before the loader touched it.
+@test
+fn test_an_empty_graph_bound_on_trust_then_written_one_by_one_still_answers_a_word_search() {
+    var graph = "fg_trust";
+    drop_graph(graph);
+    bulk_stamp(graph, 61);
+    var emptied = true;
+    try {
+        bulk_reset_words(graph, 61);
+    } catch {
+        // refusing to empty the index of a graph that holds nothing would be a right response too
+        emptied = false;
+    }
+    var g = Graph::by_name(graph)!!.resolve();
+    Assert::isTrue(g.add("<e:s>", "<e:p>", "\"alpha beta\""));
+    // the binding goes with the first triple
+    Assert::isFalse(bulk_progress(graph).stamped);
+    var finished = true;
+    try {
+        bulk_words_finish(graph, 61);
+    } catch {
+        finished = false;
+    }
+    println("emptied on trust: ${emptied}, declared complete afterwards: ${finished}, words_done: ${g.words_done}");
+    var found = 0;
+    try {
+        found = g.search("\"alpha\"", 10).size();
+    } catch (ex) {
+        println("word search: ${ex.message}");
+    }
+    drop_graph(graph);
+    Assert::equals(found, 1);
+}
+
+/// The other side of the removal of queued links: a link removed while its incoming side is queued leaves nothing behind. The links of the
+/// same district that were queued with it are written, and read from their object.
+@test
+fn test_a_queued_link_removed_leaves_its_neighbours_filed_and_itself_nowhere() {
+    var graph = "fg_queue_neighbours";
+    drop_graph(graph);
+    var g = Graph::get_or_create(graph, 0, 256, null, 2000000).resolve();
+    g.add("<e:a>", "<e:p>", "<e:o>");
+    g.add("<e:b>", "<e:p>", "<e:o>");
+    g.add("<e:c>", "<e:q>", "<e:o>");
+    Assert::equals(g.waiting(), 3);
+    Assert::isTrue(g.remove("<e:b>", "<e:p>", "<e:o>"));
+    Assert::equals(g.waiting(), 0);
+    Assert::equals(g.tidied, 2);
+    Assert::equals(g.links, 2);
+    Assert::equals(g.lookup("<e:o>")!!.n.resolve().in_count(), 2);
+    Assert::equals(match(graph, null, null, "<e:o>", 0, 10).rows.size(), 2);
+    Assert::equals(match(graph, null, "<e:p>", "<e:o>", 0, 10).rows.size(), 1);
+    Assert::isFalse(g.remove("<e:b>", "<e:p>", "<e:o>"));
+    Assert::isTrue(g.remove("<e:a>", "<e:p>", "<e:o>"));
+    Assert::isTrue(g.remove("<e:c>", "<e:q>", "<e:o>"));
+    Assert::equals(g.tidied, 0);
+    Assert::equals(g.lookup("<e:o>")!!.n.resolve().in_count(), 0);
+    drop_graph(graph);
+}
+
+/// The tidying of the queued links does not write the count every write of a link writes: GreyCat has no field to
+/// refuse a long write of links for, when the background tidying runs meanwhile. (The refusal itself
+/// needs two transactions at once: test_integration_index_reload.py, against a real server.)
+@test
+fn test_the_tidying_does_not_write_the_count_of_queued_links() {
+    var graph = "fg_tidying";
+    drop_graph(graph);
+    ingest(graph, ["<e:a> <e:p> <e:b> .", "<e:c> <e:p> <e:d> ."]);
+    var g = Graph::by_name(graph)!!.resolve();
+    Assert::equals(g.pending_count, 2);
+    Assert::equals(stats(graph)!!.pending, 2);
+    Assert::equals(tidy(graph), 2);
+    Assert::equals(g.pending_count, 2);
+    Assert::equals(g.filed, 2);
+    Assert::equals(stats(graph)!!.pending, 0);
+    Assert::equals(stats(graph)!!.tidied, 2);
+    Assert::equals(tidy(graph), 0);
+    ingest(graph, ["<e:e> <e:p> <e:b> ."]);
+    Assert::equals(stats(graph)!!.pending, 1);
+    Assert::equals(match(graph, null, "<e:p>", "<e:b>", 0, 10).rows.size(), 2);
+    Assert::equals(tidy(graph), 1);
+    Assert::equals(stats(graph)!!.pending, 0);
+    Assert::equals(match(graph, null, "<e:p>", "<e:b>", 0, 10).rows.size(), 2);
+    drop_graph(graph);
+}
+
+fn held_graph_refused(graph: String, kind: String): String {
+    try {
+        if (kind == "ingest") {
+            ingest(graph, ["<e:x> <e:p> \"v\" ."]);
+        } else if (kind == "remove") {
+            remove_triples(graph, ["<e:a> <e:p> \"alpha\" ."]);
+        } else if (kind == "model") {
+            Graph::by_name(graph)!!.resolve().add("<e:x>", "<e:p>", "\"v\"");
+        } else {
+            var kinds = Array<String> {};
+            kinds.add(kind);
+            var graphs = Array<String> {};
+            graphs.add(graph);
+            var texts = Array<String> {};
+            texts.add("<e:a> <e:p> \"alpha\" .");
+            apply(kinds, graphs, texts);
+        }
+    } catch (ex) {
+        return ex.message ?? "error";
+    }
+    return "";
+}
+
+/// The loader holds the graph, closed to one-by-one writes, for the time it needs. Every
+/// way to write is refused whole, with the reason and the way out; reads go on; the graph opens again.
+@test
+fn test_a_held_graph_refuses_every_write_one_by_one_and_says_why() {
+    var graph = "fg_held";
+    drop_graph(graph);
+    Assert::isFalse(bulk_hold(graph, 77, 7, 60, false));
+    ingest(graph, ["<e:a> <e:p> \"alpha\" ."]);
+    Assert::equals(stats(graph)!!.closed, 0);
+    Assert::isTrue(bulk_hold(graph, 77, 7, 60, false));
+    Assert::equals(stats(graph)!!.closed, 77);
+    for (_, kind in ["ingest", "remove", "model", "add", "remove", "clear", "drop"]) {
+        var said = held_graph_refused(graph, kind);
+        Assert::isTrue(said.contains("closed to writes") && said.contains("sorted set 77") && said.contains("bulk_open"));
+    }
+    Assert::equals(stats(graph)!!.triples, 1);
+    Assert::equals(match(graph, "<e:a>", null, null, 0, 10).rows.size(), 1);
+    // the same launch holds it again; by hand, the graph opens whoever holds it
+    Assert::isTrue(bulk_hold(graph, 77, 7, 60, false));
+    Assert::equals(stats(graph)!!.closed, 77);
+    Assert::isTrue(bulk_open(graph));
+    Assert::isFalse(bulk_open(graph));
+    Assert::equals(stats(graph)!!.closed, 0);
+    Assert::equals(held_graph_refused(graph, "ingest"), "");
+    Assert::equals(stats(graph)!!.triples, 2);
+    Assert::isTrue(stats(graph)!!.edited);
+    drop_graph(graph);
+}
+
+/// The hold does not cancel a proof under way (a loader that stopped, then is launched again, goes on from the
+/// slice it had reached), and a write refused by the hold does not cancel it either.
+@test
+fn test_a_hold_keeps_the_proof_under_way() {
+    var graph = "fg_held_proof";
+    drop_graph(graph);
+    bulk_nantes(graph);
+    // the proof of another sorted set of the same data
+    bulk_adopt_terms(graph, put("fg_terms", nantes_terms()), 0, 999);
+    Assert::equals(bulk_progress(graph).adopting, 999);
+    Assert::isTrue(bulk_hold(graph, 999, 7, 60, false));
+    Assert::equals(bulk_progress(graph).adopting, 999);
+    Assert::isTrue(held_graph_refused(graph, "ingest").contains("closed to writes"));
+    Assert::equals(bulk_progress(graph).adopting, 999);
+    Assert::isTrue(bulk_open(graph));
+    Assert::equals(bulk_progress(graph).adopting, 999);
+    // an accepted write still cancels it
+    Assert::equals(held_graph_refused(graph, "ingest"), "");
+    Assert::equals(bulk_progress(graph).adopting, 0);
+    drop_graph(graph);
+}
+
+/// A graph removed or emptied writes the number every one-by-one write writes (`Graph.guard`): GreyCat then
+/// refuses whichever of a CLEAR and an INSERT of the same graph ends second, instead of acknowledging both and
+/// losing the INSERT. (The refusal itself needs two transactions at once: test_integration_index_reload.py.)
+@test
+fn test_a_graph_dropped_or_cleared_writes_the_number_of_the_writes() {
+    var graph = "fg_erased";
+    drop_graph(graph);
+    ingest(graph, ["<e:a> <e:p> \"alpha\" ."]);
+    var n = Graph::by_name(graph)!!;
+    var before = n.resolve().guard;
+    Assert::isTrue(before != null);
+    Assert::isTrue(Graph::clear(graph));
+    var cleared = n.resolve().guard;
+    Assert::isTrue(cleared != null && cleared != before);
+    Assert::isTrue(Graph::by_name(graph)!! != n);
+    ingest(graph, ["<e:a> <e:p> \"alpha\" ."]);
+    var again = Graph::by_name(graph)!!;
+    var held = again.resolve().guard;
+    Assert::isTrue(Graph::drop(graph));
+    Assert::isTrue(again.resolve().guard != held);
+    Assert::isFalse(Graph::drop(graph));
+}

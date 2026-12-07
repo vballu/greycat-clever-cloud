@@ -1,0 +1,263 @@
+/// Scheduled backup: a full backup (`Runtime::backup_full`) every `METRICS_BACKUP_HOURS` hours. Off by default.
+///
+/// GreyCat writes the archive in its backups folder, which the launcher always sets to `GC_STORE_DIR/backups`, and
+/// keeps only `GC_BACKUPS_MAX` of them (3 by default). The archives stay on the volume of the store: GreyCat has no
+/// access to Cellar, and only the backups of deploy/linux send archives off it, those they ask for themselves (the
+/// example refuses both at once). An archive enters the manifest (`manifest.json`, in the backups folder) once
+/// `backup_full` has returned, with its size and its SHA-256 checksum.
+///
+/// No incremental backup here: `Runtime::backup_delta` of GreyCat 8.4.666 throws "not implemented yet".
+///
+/// `METRICS_BACKUP_HOURS` is a whole number of hours from 1 to 8,760; the launcher checks that range and stops the
+/// start outside it. Absent, the scheduled backup is off: the deployment sends no setting when it is off. Wrong, nothing
+/// is scheduled, the error goes to the log, and the start check (`backup_registrations`) names it.
+/// The scheduler only lives in memory: a round every 10 minutes compares the time of the last successful backup, kept
+/// in the store, with the interval. A restart therefore does not push the next backup back.
+
+/// End time of the last successful full backup, null before the first.
+var backup_last: node<time?>;
+/// The archives made by this store, the most recent last, `Backup::KEPT` at most.
+var backup_archives: node<Array<BackupArchive>?>;
+
+/// An archive made by `backup_full`.
+type BackupArchive {
+    /// the name of the file, in the backups folder
+    name: String;
+    bytes: int;
+    sha256: String;
+    /// start and end of the backup, in microseconds since 1970
+    start_us: int;
+    end_us: int;
+}
+
+/// The METRICS_BACKUP_HOURS setting as read: `hours` (0: off), or `error` when it is wrong.
+type BackupSetting {
+    hours: int;
+    error: String?;
+}
+
+type Backup {
+    static NAME: String = "METRICS_BACKUP_HOURS";
+    static HOURS_MAX: int = 8760;
+    /// the archives kept in the list of the manifest
+    static KEPT: int = 100;
+
+    /// The setting read from a text: absent, off; else a whole number written in digits, without a leading zero or
+    /// blank, from 0 to 8,760.
+    static fn parse(text: String?): BackupSetting {
+        if (text == null) {
+            return BackupSetting { hours: 0, error: null };
+        }
+        var wrong = BackupSetting { hours: 0, error: "${Backup::NAME} is a whole number of hours from 1 to ${Backup::HOURS_MAX} written in digits, or 0 to turn the scheduled backup off" };
+        if (text.size() == 0 || text.size() > 4) {
+            return wrong;
+        }
+        var value = 0;
+        try {
+            value = int::parse(text);
+        } catch {
+            return wrong;
+        }
+        if ("${value}" != text || value < 0 || value > Backup::HOURS_MAX) {
+            return wrong;
+        }
+        return BackupSetting { hours: value, error: null };
+    }
+
+    /// The setting of the environment.
+    static fn setting(): BackupSetting {
+        return Backup::parse(System::getEnv(Backup::NAME));
+    }
+
+    /// A backup is due when none has succeeded, or when the last one ended `hours` hours ago or more.
+    static fn due(last: time?, now: time, hours: int): bool {
+        if (hours <= 0) {
+            return false;
+        }
+        if (last == null) {
+            return true;
+        }
+        return now.to(DurationUnit::microseconds) - last.to(DurationUnit::microseconds) >= hours * 3600 * 1000000;
+    }
+
+    /// The folder of an archive path, final slash included.
+    static fn folder(path: String): String {
+        return path.slice(0, path.lastIndexOf('/') + 1);
+    }
+
+    /// The file name of an archive path.
+    static fn file_name(path: String): String {
+        return path.slice(path.lastIndexOf('/') + 1, path.size());
+    }
+
+    /// The backups folder that the launcher sets: `GC_STORE_DIR/backups/`, `store` when GC_STORE_DIR is not set.
+    static fn launcher_folder(store: String?): String {
+        var s = store;
+        if (s == null || s == "") {
+            s = "store";
+        }
+        if (s!!.endsWith("/")) {
+            return "${s}backups/";
+        }
+        return "${s}/backups/";
+    }
+
+    /// The text of the manifest: the interval set (0: off), the time it was written, and the archives made.
+    /// Archive names come from GreyCat (digits and `.gcbkp`): they are written as they are in JSON.
+    static fn manifest(hours: int, now: time, archives: Array<BackupArchive>?): String {
+        var b = Buffer {};
+        b.add("{\"format\":1,\"full_hours\":${hours},\"written_us\":${now.to(DurationUnit::microseconds)},\"archives\":[");
+        if (archives != null) {
+            for (i, a in archives) {
+                if (i > 0) {
+                    b.add(",");
+                }
+                b.add("{\"name\":\"${a.name}\",\"bytes\":${a.bytes},\"sha256\":\"${a.sha256}\",\"start_us\":${a.start_us},\"end_us\":${a.end_us}}");
+            }
+        }
+        b.add("]}\n");
+        return b.toString();
+    }
+
+    /// Writes the manifest in `folder`, first under a temporary name then renamed: a reader never sees a half-written
+    /// manifest.
+    static fn write_manifest(folder: String, text: String) {
+        var temporary = "${folder}manifest.json.part";
+        var w = TextWriter<String> { path: temporary };
+        w.write(text);
+        w.flush();
+        if (!File::rename(temporary, "${folder}manifest.json")) {
+            throw "backup: the manifest ${folder}manifest.json could not be written";
+        }
+    }
+
+    /// The list of archives with `a` added, the oldest removed beyond `KEPT`.
+    /// A new list, of copied archives: an object read from a node stays attached to it, and GreyCat refuses to store
+    /// it in another ("object is already attached to another node", from the second backup on).
+    static fn appended(archives: Array<BackupArchive>?, a: BackupArchive): Array<BackupArchive> {
+        var out = Array<BackupArchive> {};
+        if (archives != null) {
+            var first = archives.size() + 1 - Backup::KEPT;
+            for (i, x in archives) {
+                if (i >= first) {
+                    out.add(BackupArchive { name: x.name, bytes: x.bytes, sha256: x.sha256, start_us: x.start_us, end_us: x.end_us });
+                }
+            }
+        }
+        out.add(a);
+        return out;
+    }
+
+    /// Is another backup task running? A backup of a large store can last longer than the interval of the rounds:
+    /// the next round does not start a second backup beside it.
+    static fn other_running(): bool {
+        var me = Task::id();
+        for (_, t in Task::running()) {
+            if (t.task_id != me && t.mod == "backup" && (t.fun == "backup_round" || t.fun == "backup_now")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// A full backup, then its entry in the manifest. Returns the archive.
+    static fn make(hours: int): BackupArchive {
+        var start = time::now();
+        info("backup: full backup started");
+        var path = Runtime::backup_full();
+        var file = File::open(path);
+        if (file == null) {
+            throw "backup: the archive ${path} returned by GreyCat cannot be found";
+        }
+        var checksum = file.sha256();
+        if (checksum == null || file.size == null) {
+            throw "backup: the archive ${path} is not a file";
+        }
+        var end = time::now();
+        var a = BackupArchive { name: Backup::file_name(path), bytes: file.size!!, sha256: checksum!!, start_us: start.to(DurationUnit::microseconds), end_us: end.to(DurationUnit::microseconds) };
+        var archives = Backup::appended(backup_archives.resolve(), a);
+        backup_archives.set(archives);
+        backup_last.set(end);
+        Backup::write_manifest(Backup::folder(path), Backup::manifest(hours, end, archives));
+        info("backup: archive ${a.name} done, ${a.bytes} bytes, in ${(a.end_us - a.start_us) / 1000000} s, sha256 ${a.sha256}");
+        return a;
+    }
+}
+
+/// A round of the scheduled backup, every 10 minutes: a full backup when it is due.
+fn backup_round() {
+    var setting = Backup::setting();
+    if (setting.error != null || setting.hours == 0) {
+        return;
+    }
+    if (!Backup::due(backup_last.resolve(), time::now(), setting.hours)) {
+        return;
+    }
+    if (Backup::other_running()) {
+        info("backup: a backup is already running, this round starts no other");
+        return;
+    }
+    try {
+        Backup::make(setting.hours);
+    } catch (ex) {
+        error("backup: full backup failed, made again at the next round: ${ex.message}");
+    }
+}
+
+/// A full backup now, entered in the manifest like the scheduled ones, whatever the setting.
+/// For the operator, on the instance, with the root token: `bin/greycat call backup::backup_now`.
+@expose
+@permission("admin")
+fn backup_now(): BackupArchive {
+    if (Backup::other_running()) {
+        throw "backup: a backup is already running";
+    }
+    return Backup::make(Backup::setting().hours);
+}
+
+/// At start (`main`): reads the setting, writes its state to the log and to the manifest, and registers the round of
+/// the backup when it is on. A wrong setting registers nothing and is logged as an error.
+fn backup_start() {
+    var setting = Backup::setting();
+    if (setting.error != null) {
+        error("start-up: scheduled backup not registered: ${setting.error}");
+        return;
+    }
+    if (setting.hours == 0) {
+        info("start-up: scheduled full backup off (${Backup::NAME} absent or 0)");
+    } else {
+        Scheduler::add(backup_round, FixedPeriodicity { every: 10min }, PeriodicOptions { immediate: false });
+        info("start-up: scheduled full backup every ${setting.hours} h (${Backup::NAME})");
+    }
+    // The manifest gives the state of the scheduled backup, even off. The launcher makes the folder before the start.
+    var folder = Backup::launcher_folder(System::getEnv("GC_STORE_DIR"));
+    try {
+        Backup::write_manifest(folder, Backup::manifest(setting.hours, time::now(), backup_archives.resolve()));
+    } catch (ex) {
+        error("start-up: manifest of the backups not written in ${folder}: ${ex.message}");
+    }
+}
+
+/// What is missing of the scheduled backup, null if nothing.
+fn backup_missing(): String? {
+    var setting = Backup::setting();
+    if (setting.error != null) {
+        return "scheduled backup: ${setting.error}";
+    }
+    if (setting.hours > 0 && Scheduler::find(backup_round)?.is_active != true) {
+        return "scheduled backup (backup_round)";
+    }
+    return null;
+}
+
+/// The start check of the program (`start_check` of the deployment, `PROJECT_START_CHECK` of the launcher):
+/// "registrations: complete", or what is missing.
+@expose
+@permission("admin")
+fn backup_registrations(): String {
+    var missing = backup_missing();
+    if (missing == null) {
+        return "registrations: complete";
+    }
+    return "registrations missing: ${missing}";
+}

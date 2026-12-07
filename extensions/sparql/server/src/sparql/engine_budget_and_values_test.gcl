@@ -1,0 +1,388 @@
+// Memory budget and deadline of the SPARQL engine in GCL, then values read as the standard says: keys of DISTINCT and
+// GROUP BY and kept solutions counted in the budget, REPLACE under the ceiling of a value, costly functions under the
+// deadline, escapes, truth value of a language-tagged text, unary plus, dates, conversions to double, reserved XML
+// prefixes and hidden predicates written without angle brackets.
+// Each test of the "held resources", "correctness" and "rights" parts asserts what is expected (limits held, SPARQL
+// 1.1, XML) in one case. Each test prints what it observes first.
+
+fn budget_limits(megabytes: int): SpLimits {
+    var limits = SpLimits::of(120, 0);
+    limits.made_max = megabytes * 1024 * 1024;
+    limits.read_share = 0; // what the query builds, not what it reads (TRIPLESTORE_READ_WEIGHT_PERCENT)
+    return limits;
+}
+
+// ------------------------------------------------------------------ held resources
+
+// (A key does not copy a large value, it keeps its hash: the 200 keys make 30 KB and not 105 MB, and the query answers
+// under the 16 MB budget. What is asserted: it answers correctly, its keys are counted, and a budget that the keys and
+// the solutions really exceed refuses it.)
+@test
+fn test_the_keys_of_distinct_and_group_by_are_counted_in_the_budget() {
+    var d = budget_limits(16);
+    var distinct = budget_within("SELECT (COUNT(*) AS ?c) { { SELECT DISTINCT ?t19 ?i { ${budget_doubling("a", 19)} VALUES ?i { ${budget_values(200)} } } } }", false, d);
+    var g = budget_limits(16);
+    var grouped = budget_within("SELECT (COUNT(*) AS ?c) { { SELECT ?i (COUNT(*) AS ?k) { ${budget_doubling("a", 19)} VALUES ?i { ${budget_values(200)} } } GROUP BY ?t19 ?i } }", false, g);
+    println("keys: DISTINCT, 200 keys under a budget of 16 MB, ${d.made} bytes counted: ${budget_short(distinct)}");
+    println("keys: GROUP BY, 200 keys under a budget of 16 MB, ${g.made} bytes counted: ${budget_short(grouped)}");
+    Assert::isTrue(distinct.contains("\"value\":\"200\""));
+    Assert::isTrue(grouped.contains("\"value\":\"200\""));
+    // the keys are counted: 200 keys of at least 64 bytes, on top of the megabyte of computed values
+    Assert::isTrue(d.made > 1048576 + 200 * 64 && d.made < 2 * 1048576);
+    Assert::isTrue(g.made > 1048576 + 200 * 64 && g.made < 2 * 1048576);
+    // short keys, hence kept as they are, in a number large enough to exceed the budget: refused
+    var many = budget_within("SELECT (COUNT(*) AS ?c) { { SELECT DISTINCT ?a ?b { VALUES ?a { ${budget_values(200)} } VALUES ?b { ${budget_values(200)} } } } }", false, budget_limits(16));
+    var keyed = budget_within("SELECT ?a ?b (COUNT(*) AS ?k) { VALUES ?a { ${budget_values(200)} } VALUES ?b { ${budget_values(200)} } } GROUP BY ?a ?b", false, budget_limits(16));
+    Assert::isTrue(many.startsWith("ERR execution: limit exceeded") && many.contains("TRIPLESTORE_QUERY_MEMORY_MAX_MIB"));
+    Assert::isTrue(keyed.startsWith("ERR execution: limit exceeded") && keyed.contains("TRIPLESTORE_QUERY_MEMORY_MAX_MIB"));
+}
+
+@test
+fn test_replace_of_one_long_match_stops_at_the_ceiling_of_a_value() {
+    // the pattern `a+` takes the 512 KiB in a single match, and the 20 `$0` of the replacement would write 10 MiB:
+    // the size is checked while the replacement is written
+    var t0 = budget_ms();
+    var answer = budget_within("SELECT (STRLEN(REPLACE(?t19, \"a+\", \"${budget_rep("$0", 20)}\")) AS ?n) { ${budget_doubling("a", 19)} }", false, SpLimits::of(1, 0));
+    println("REPLACE of a long match: ${budget_ms() - t0} ms: ${budget_short(answer)}");
+    Assert::isTrue(answer.startsWith("ERR"));
+    // the value must not have been built ten times above the 1 MB ceiling before the refusal
+    Assert::isFalse(answer.contains("10485760"));
+}
+
+@test
+fn test_min_over_large_values_stops_at_the_deadline() {
+    // MIN and MAX compare their values under the clock: 500 rows, a value of 512 KiB
+    var t0 = budget_ms();
+    var answer = budget_within("SELECT (STRLEN(MIN(?t19)) AS ?m) { ${budget_doubling("a", 19)} VALUES ?i { ${budget_values(5)} } VALUES ?j { ${budget_values(100)} } }", false, SpLimits::of(1, 0));
+    var spent = budget_ms() - t0;
+    println("deadline: MIN, ${spent} ms under a deadline of 1 s: ${budget_short(answer)}");
+    Assert::isTrue(spent < 1500);
+}
+
+@test
+fn test_count_distinct_star_stops_at_the_deadline() {
+    // each COUNT(DISTINCT *) reads the whole group again (100,000 solutions) and counts what it reads
+    var b = Buffer {};
+    for (var i = 0; i < 60; i++) {
+        b.add("(COUNT(DISTINCT *) AS ?c${i}) ");
+    }
+    var t0 = budget_ms();
+    var answer = budget_within("SELECT ${b.toString()} { VALUES ?a { ${budget_values(1000)} } VALUES ?b { ${budget_values(100)} } }", false, SpLimits::of(1, 0));
+    var spent = budget_ms() - t0;
+    println("deadline: 60 COUNT(DISTINCT *) over 100,000 solutions, ${spent} ms under a deadline of 1 s: ${budget_short(answer).slice(0, 80)}");
+    Assert::isTrue(spent < 1500);
+}
+
+@test
+fn test_the_words_function_stops_at_the_deadline() {
+    // 40,000 distinct words in the value and in the question, looked up under the clock
+    var t0 = budget_ms();
+    var answer = budget_within("SELECT (<urn:greycat:contains>(?v, ?v) AS ?r) { { SELECT (GROUP_CONCAT(CONCAT(STR(?a), \"x\", STR(?b)); separator=\" \") AS ?v) { VALUES ?a { ${budget_values(200)} } VALUES ?b { ${budget_values(200)} } } } }", false, SpLimits::of(1, 0));
+    var spent = budget_ms() - t0;
+    println("deadline: contains() over 40,000 words, ${spent} ms under a deadline of 1 s: ${budget_short(answer)}");
+    Assert::isTrue(spent < 1500);
+}
+
+@test
+fn test_a_costly_function_counts_its_work_on_the_clock() {
+    // 30 rows, four SUBSTR of a 512 KiB value per row: each computation counts the size it reads
+    var t0 = budget_ms();
+    var answer = budget_within("SELECT (COUNT(*) AS ?c) { ${budget_doubling("a", 19)} VALUES ?i { ${budget_values(30)} } FILTER(STRLEN(SUBSTR(SUBSTR(SUBSTR(SUBSTR(?t19, 2),2),2),2)) > 0) }", false, SpLimits::of(1, 0));
+    var spent = budget_ms() - t0;
+    println("deadline: SUBSTR, ${spent} ms under a deadline of 1 s: ${budget_short(answer)}");
+    Assert::isTrue(spent < 1500);
+}
+
+@test
+fn test_the_solutions_a_query_holds_are_counted_in_the_budget() {
+    // 200,000 solutions held in memory under a budget of 1 MB
+    var limits = budget_limits(1);
+    var answer = budget_within("SELECT (COUNT(*) AS ?c) { VALUES ?a { ${budget_values(200)} } VALUES ?b { ${budget_values(1000)} } }", false, limits);
+    println("held solutions: 200,000 solutions under a budget of 1 MB, ${limits.made} bytes counted: ${budget_short(answer)}");
+    Assert::isTrue(answer.startsWith("ERR"));
+}
+
+// ------------------------------------------------------------------ correctness
+
+@test
+fn test_a_backslash_before_a_unicode_escape_is_kept() {
+    // the six-character text `\u001f` (a backslash, then u001f) is not the character U+001F: `NTriples::escape` puts
+    // a `\u00xx` escape in upper case, never the same letters after an escaped backslash
+    var json = budget_answer("SELECT (\"x\\\\u001fy\" AS ?v) (sameTerm(\"\\\\u001f\", \"\\\\u001F\") AS ?same) (STRLEN(\"\\\\u001f\") AS ?n) {}", false);
+    println("backslash: ${json}");
+    Assert::isTrue(json.contains("x\\\\u001fy"));
+    Assert::isTrue(json.contains("\"same\":{\"type\":\"literal\",\"value\":\"false\""));
+}
+
+@test
+fn test_the_boolean_value_of_a_text_with_a_language() {
+    // SPARQL 1.1, 17.2.2: a simple literal, with or without a language, is true when it is not empty
+    var full = budget_value("IF(\"abc\"@en, 1, 0)");
+    var empty = budget_value("IF(\"\"@en, 1, 0)");
+    println("truth value: IF(\"abc\"@en, 1, 0) = ${full}; IF(\"\"@en, 1, 0) = ${empty}");
+    Assert::isTrue(full.contains("\"value\":\"1\""));
+    Assert::isTrue(empty.contains("\"value\":\"0\""));
+}
+
+@test
+fn test_a_unary_plus_takes_only_a_number() {
+    // SPARQL 1.1, 17.3: `+A` is defined only for a number; on a text it is an error, and IF of an error is an error
+    var v = budget_value("+\"x\"");
+    var f = budget_value("IF(+\"x\" = \"x\", \"yes\", \"no\")");
+    println("unary plus: +\"x\" = ${v}; IF(+\"x\" = \"x\", …) = ${f}");
+    Assert::equals(v, "UNBOUND");
+    Assert::equals(f, "UNBOUND");
+}
+
+@test
+fn test_rdfxml_refuses_a_prefix_bound_to_the_xmlns_namespace() {
+    // Namespaces in XML 1.0, 3: no prefix may be bound to http://www.w3.org/2000/xmlns/. An RDF/XML reader refuses
+    // such a document (oxigraph: "the namespace prefix "p" cannot be bound to …"): the writer refuses to write it.
+    var doc = budget_written("CONSTRUCT { <http://example.org/s> <http://www.w3.org/2000/xmlns/foo> \"v\" } WHERE { }", "", "application/rdf+xml");
+    println("xmlns prefix: ${budget_short(doc)}");
+    Assert::isTrue(doc.startsWith("ERR format:"));
+}
+
+@test
+fn test_dates_with_a_time_zone_or_a_long_year_compare() {
+    // XPath op:date-less-than: two dates with their time zone compare. A five-digit year is valid.
+    var zoned = budget_value("\"2020-01-01Z\"^^xsd:date < \"2020-01-02Z\"^^xsd:date");
+    var far = budget_value("\"12020-01-01T00:00:00Z\"^^xsd:dateTime > \"2020-01-01T00:00:00Z\"^^xsd:dateTime");
+    println("dates: dates with a time zone ${zoned}; year 12020 ${far}");
+    Assert::isTrue(zoned.contains("true"));
+    Assert::isTrue(far.contains("true"));
+}
+
+@test
+fn test_a_text_that_is_not_a_double_is_not_cast() {
+    // `1e+` is not the form of an xsd:double: the conversion is an error
+    var v = budget_value("xsd:double(\"1e+\")");
+    println("conversion to double: xsd:double(\"1e+\") = ${v}");
+    Assert::equals(v, "UNBOUND");
+}
+
+// ------------------------------------------------------------------ rights
+
+@test
+fn test_a_hidden_predicate_written_without_brackets_stays_hidden() {
+    // the graphs and the predicates of a token are put in canonical form and refused when malformed: compared as
+    // they are, malformed predicates would hide nothing and no error would report it
+    ingest("<a:hid>", ["<e:Nantes> <e:pop> \"325000\"^^<http://www.w3.org/2001/XMLSchema#integer> ."]);
+    var answer = "";
+    try {
+        answer = query_within("SELECT * { GRAPH <a:hid> { ?s <e:pop> ?o } }", true, null, null, null, null, null, ["e:pop"], 0, 0, false);
+    } catch (e) {
+        answer = "ERR ${e.message}";
+    }
+    drop_graph("<a:hid>");
+    println("hidden predicate: hidden = [\"e:pop\"]: ${budget_short(answer)}");
+    Assert::isFalse(answer.contains("325000"));
+}
+
+// ------------------------------------------------------------------ helpers
+
+fn budget_within(query: String, union: bool, limits: SpLimits): String {
+    try {
+        return SpEngine::json_within(query, union, null, null, limits);
+    } catch (e) {
+        return "ERR ${e.message}";
+    }
+}
+fn budget_answer(query: String, union: bool): String {
+    return budget_within(query, union, SpLimits::read());
+}
+fn budget_value(expr: String): String {
+    var json = budget_answer("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT (${expr} AS ?x) {}", false);
+    if (json.startsWith("ERR")) {
+        return json;
+    }
+    var i = json.indexOfString("\"x\":{");
+    if (i < 0) {
+        return "UNBOUND";
+    }
+    return json.slice(i + 4, json.indexOfFrom('}', i) + 1);
+}
+fn budget_rep(text: String, times: int): String {
+    var b = Buffer {};
+    for (var i = 0; i < times; i++) {
+        b.add(text);
+    }
+    return b.toString();
+}
+fn budget_ms(): int {
+    return time::now().to(DurationUnit::milliseconds);
+}
+fn budget_short(text: String): String {
+    if (text.size() > 300) {
+        return "${text.slice(0, 300)}... (${text.size()} bytes)";
+    }
+    return text;
+}
+fn budget_doubling(c: String, n: int): String {
+    var b = Buffer {};
+    b.add("BIND(\"${c}\" AS ?t0) ");
+    for (var i = 1; i <= n; i++) {
+        b.add("BIND(CONCAT(?t${i - 1}, ?t${i - 1}) AS ?t${i}) ");
+    }
+    return b.toString();
+}
+fn budget_values(n: int): String {
+    var b = Buffer {};
+    for (var i = 0; i < n; i++) {
+        b.add("${i} ");
+    }
+    return b.toString();
+}
+fn budget_written(query: String, results: String, graph: String): String {
+    try {
+        return SpEngine::written_for(query, false, null, null, SpRights::of(null, null, null, null, false), 0, 0, results, graph);
+    } catch (e) {
+        return "ERR ${e.message}";
+    }
+}
+
+// ------------------------------------------------------------------ families of the correctness rules
+
+fn budget_refused(query: String, hidden: Array<String>?, visible: Array<String>?): String {
+    try {
+        return query_within(query, true, null, null, null, null, visible, hidden, 0, 0, false);
+    } catch (e) {
+        return "ERR ${e.message}";
+    }
+}
+
+@test
+fn test_only_a_real_escape_is_rewritten() {
+    // the family of `test_a_backslash_before_a_unicode_escape_is_kept`: every text that carries a written
+    // backslash before what looks like an escape
+    Assert::equals(NTriples::escape(NTriples::unescape("x\\\\u001fy", true)), "x\\\\u001fy");
+    Assert::equals(NTriples::escape(NTriples::unescape("x\\u001fy", true)), "x\\u001Fy");
+    Assert::equals(NTriples::escape(NTriples::unescape("\\\\\\u001f", true)), "\\\\\\u001F");
+    Assert::equals(NTriples::escape(NTriples::unescape("\\\\\\\\u000b", true)), "\\\\\\\\u000b");
+    Assert::equals(NTriples::escape(NTriples::unescape("a\\u000bb\\u001ac\\\\u00ffd\\\"\\\\u000e", true)), "a\\u000Bb\\u001Ac\\\\u00ffd\\\"\\\\u000e");
+    Assert::equals(NTriples::term("\"x\\\\u001fy\""), "\"x\\\\u001fy\"");
+    Assert::equals(NTriples::term("\"x\\u001fy\""), "\"x\\u001Fy\"");
+    Assert::equals(budget_value("STRLEN(\"\\\\u001f\")"), "{\"type\":\"literal\",\"value\":\"6\",\"datatype\":\"http://www.w3.org/2001/XMLSchema#integer\"}");
+    Assert::isTrue(budget_value("sameTerm(\"\\u001f\", \"\\u001F\")").contains("\"value\":\"true\""));
+    Assert::isTrue(budget_value("\"\\\\u001f\" = \"\\\\u001F\"").contains("\"value\":\"false\""));
+    Assert::isTrue(budget_value("UCASE(\"\\\\u001f\") = \"\\\\U001F\"").contains("\"value\":\"true\""));
+    // what is stored keeps its backslash too
+    update_reset();
+    up("INSERT DATA { <u:s> <u:p> \"x\\\\u001fy\" , \"x\\u001fz\" }");
+    var stored = all_of("default");
+    update_reset();
+    Assert::equals(stored, ["<u:s> <u:p> \"x\\\\u001fy\"", "<u:s> <u:p> \"x\\u001Fz\""]);
+}
+
+@test
+fn test_values_read_as_the_standard_says() {
+    // the family of `test_the_boolean_value_of_a_text_with_a_language`: the truth value of a language-tagged text,
+    // wherever a test is made
+    Assert::isTrue(budget_value("\"abc\"@en && true").contains("\"value\":\"true\""));
+    Assert::isTrue(budget_value("\"\"@fr || false").contains("\"value\":\"false\""));
+    Assert::isTrue(budget_value("!\"abc\"@en").contains("\"value\":\"false\""));
+    Assert::isTrue(budget_answer("SELECT ?x { VALUES ?x { \"\"@en \"a\"@en \"\" \"b\" } FILTER(?x) }", false).contains("\"value\":\"a\"") );
+    Assert::equals(budget_value("IF(\"abc\"^^<e:type>, 1, 0)"), "UNBOUND");
+    Assert::equals(budget_value("IF(<e:x>, 1, 0)"), "UNBOUND");
+    // the family of `test_a_unary_plus_takes_only_a_number`: the unary plus on every kind of term
+    // (`+1` written together is the term `+1`; with a space, it is the unary plus)
+    Assert::isTrue(budget_value("+1").contains("\"value\":\"+1\""));
+    Assert::isTrue(budget_value("+ 1").contains("\"value\":\"1\""));
+    Assert::isTrue(budget_value("+1.5").contains("\"value\":\"+1.5\"") && budget_value("+1.5").contains("decimal"));
+    Assert::isTrue(budget_value("+ 1.50").contains("\"value\":\"1.5\"") && budget_value("+ 1.50").contains("decimal"));
+    Assert::isTrue(budget_value("+1.0e0").contains("double"));
+    Assert::isTrue(budget_value("+ +2").contains("\"value\":\"2\""));
+    Assert::isTrue(budget_value("- +2").contains("\"value\":\"-2\""));
+    Assert::isTrue(budget_value("3 + +2").contains("\"value\":\"5\""));
+    Assert::equals(budget_value("+true"), "UNBOUND");
+    Assert::equals(budget_value("+<e:x>"), "UNBOUND");
+    Assert::equals(budget_value("+\"1\""), "UNBOUND");
+    Assert::equals(budget_value("+\"abc\"^^xsd:integer"), "UNBOUND");
+    Assert::equals(budget_value("-\"x\""), "UNBOUND");
+    // the family of `test_a_text_that_is_not_a_double_is_not_cast`: the form of a number, for each conversion
+    for (_, text in ["1e+", "1e", "e5", ".e5", "1.2.3", "--1", "1e5e5", "1 2", "", "+", ".", "1e-", "0x10", "1,5"]) {
+        Assert::equals(budget_value("xsd:double(\"${text}\")"), "UNBOUND");
+        Assert::equals(budget_value("xsd:decimal(\"${text}\")"), "UNBOUND");
+        Assert::equals(budget_value("xsd:integer(\"${text}\")"), "UNBOUND");
+        Assert::equals(budget_value("xsd:float(\"${text}\")"), "UNBOUND");
+    }
+    for (_, text in ["1e5", "1E-5", "+.5e+3", "5.", ".5", "-0.0", "INF", "-INF", "NaN"]) {
+        Assert::isTrue(budget_value("xsd:double(\"${text}\")").contains("double"));
+    }
+    Assert::isTrue(budget_value("xsd:decimal(\"-12.50\")").contains("decimal"));
+    Assert::equals(budget_value("xsd:decimal(\"1e5\")"), "UNBOUND");
+    Assert::isTrue(budget_value("xsd:integer(\"-12\")").contains("\"value\":\"-12\""));
+    // an endless division keeps eighteen digits after the point, the last one rounded and not truncated
+    Assert::isTrue(budget_value("10 / 3").contains("\"value\":\"3.333333333333333333\""));
+    Assert::isTrue(budget_value("2 / 3").contains("\"value\":\"0.666666666666666667\""));
+    Assert::isTrue(budget_value("-1 / 3").contains("\"value\":\"-0.333333333333333333\""));
+    Assert::isTrue(budget_value("1.0 / 7").contains("\"value\":\"0.142857142857142857\""));
+    Assert::isTrue(budget_answer("SELECT (AVG(?x) AS ?a) { VALUES ?x { 1 1 2 } }", false).contains("\"value\":\"1.333333333333333333\""));
+    Assert::isTrue(budget_value("1.0e0 / 3").contains("double"));
+}
+
+@test
+fn test_dates_compare_by_their_instant() {
+    // the family of `test_dates_with_a_time_zone_or_a_long_year_compare`: dates and date-times, with or without a time zone, long or
+    // negative years
+    Assert::isTrue(budget_value("\"2020-01-01\"^^xsd:date < \"2020-01-02\"^^xsd:date").contains("true"));
+    Assert::isTrue(budget_value("\"2020-01-01+02:00\"^^xsd:date < \"2020-01-01Z\"^^xsd:date").contains("true"));
+    Assert::isTrue(budget_value("\"2020-01-01Z\"^^xsd:date = \"2020-01-01+00:00\"^^xsd:date").contains("true"));
+    Assert::isTrue(budget_value("\"12020-01-01\"^^xsd:date > \"2020-12-31\"^^xsd:date").contains("true"));
+    Assert::isTrue(budget_value("\"-0044-03-15\"^^xsd:date < \"0001-01-01\"^^xsd:date").contains("true"));
+    Assert::isTrue(budget_value("\"2020-03-01\"^^xsd:date > \"2020-02-29\"^^xsd:date").contains("true"));
+    // only one of the two gives its time zone, less than fourteen hours apart: the order is not known
+    Assert::equals(budget_value("\"2020-01-01\"^^xsd:date < \"2020-01-01Z\"^^xsd:date"), "UNBOUND");
+    Assert::isTrue(budget_value("\"2020-01-01\"^^xsd:date < \"2020-01-03Z\"^^xsd:date").contains("true"));
+    // a date that does not exist does not compare
+    Assert::equals(budget_value("\"2020-02-30\"^^xsd:date < \"2020-03-01\"^^xsd:date"), "UNBOUND");
+    Assert::equals(budget_value("\"2020-1-1\"^^xsd:date < \"2020-03-01\"^^xsd:date"), "UNBOUND");
+    Assert::isTrue(budget_value("\"-0010-01-01T00:00:00Z\"^^xsd:dateTime < \"0010-01-01T00:00:00Z\"^^xsd:dateTime").contains("true"));
+    Assert::isTrue(budget_value("\"123456-01-01T00:00:00Z\"^^xsd:dateTime > \"99999-12-31T23:59:59Z\"^^xsd:dateTime").contains("true"));
+    Assert::isTrue(budget_value("\"2020-01-01T12:00:00+02:00\"^^xsd:dateTime = \"2020-01-01T10:00:00Z\"^^xsd:dateTime").contains("true"));
+    Assert::isTrue(budget_value("\"2020-01-01T24:00:00Z\"^^xsd:dateTime = \"2020-01-02T00:00:00Z\"^^xsd:dateTime").contains("true"));
+    Assert::isTrue(budget_value("\"2020-01-01T00:00:00.5Z\"^^xsd:dateTime > \"2020-01-01T00:00:00.25Z\"^^xsd:dateTime").contains("true"));
+    Assert::isTrue(budget_value("\"1969-12-31T23:59:59Z\"^^xsd:dateTime < \"1970-01-01T00:00:00Z\"^^xsd:dateTime").contains("true"));
+    // the ordering follows the instant, not the text
+    Assert::equals(column("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT ?d { VALUES ?d { \"12020-01-01\"^^xsd:date \"2020-06-01\"^^xsd:date \"-0044-03-15\"^^xsd:date \"2020-01-01Z\"^^xsd:date \"2020-02-30\"^^xsd:date } } ORDER BY ?d", "d", false),
+        ["-0044-03-15", "2020-01-01Z", "2020-06-01", "12020-01-01", "2020-02-30"]);
+    Assert::equals(column("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT (MAX(?d) AS ?m) { VALUES ?d { \"99999-01-01T00:00:00Z\"^^xsd:dateTime \"2020-06-01T00:00:00Z\"^^xsd:dateTime \"-0044-03-15T00:00:00Z\"^^xsd:dateTime } }", "m", false), ["99999-01-01T00:00:00Z"]);
+}
+
+@test
+fn test_names_that_xml_and_rights_refuse() {
+    // the family of `test_rdfxml_refuses_a_prefix_bound_to_the_xmlns_namespace`: the namespaces no prefix may carry
+    for (_, predicate in ["http://www.w3.org/2000/xmlns/foo", "http://www.w3.org/2000/xmlns/p", "http://www.w3.org/XML/1998/namespace#lang", "http://www.w3.org/XML/1998/namespacelang"]) {
+        var doc = budget_written("CONSTRUCT { <http://example.org/s> <${predicate}> \"v\" } WHERE { }", "", "application/rdf+xml");
+        if (predicate.contains("/XML/1998/")) {
+            // the split then gives `…/namespace#` or `…/1998/` as the namespace: neither is reserved
+            Assert::isTrue(doc.startsWith("application/rdf+xml"));
+        } else {
+            Assert::isTrue(doc.startsWith("ERR format:"));
+        }
+        Assert::isTrue(budget_written("CONSTRUCT { <http://example.org/s> <${predicate}> \"v\" } WHERE { }", "", "text/turtle").startsWith("text/turtle"));
+    }
+    Assert::isTrue(budget_written("CONSTRUCT { <http://example.org/s> <http://www.w3.org/2000/xmlnsx/foo> \"v\" } WHERE { }", "", "application/rdf+xml").startsWith("application/rdf+xml"));
+    // the family of `test_a_hidden_predicate_written_without_brackets_stays_hidden`: every predicate list of a token,
+    // every spelling
+    ingest("<a:hid>", ["<e:Nantes> <e:pop> \"325000\"^^<http://www.w3.org/2001/XMLSchema#integer> .", "<e:Nantes> <e:label> \"Nantes\" ."]);
+    var Q = "SELECT * { GRAPH <a:hid> { ?s ?p ?o } }";
+    var bare_hidden = budget_refused(Q, ["e:pop"], null);
+    var bare_visible = budget_refused(Q, null, ["e:label"]);
+    var literal = budget_refused(Q, ["\"e:pop\""], null);
+    var blank = budget_refused(Q, ["_:pop"], null);
+    var open = budget_refused(Q, ["<e:pop"], null);
+    var empty = budget_refused(Q, [""], null);
+    var hidden = budget_refused(Q, ["<e:pop>"], null);
+    var escaped = budget_refused(Q, ["<e:po\\u0070>"], null);
+    var visible = budget_refused(Q, null, ["<e:labe\\u006C>"]);
+    var none = budget_refused(Q, Array<String> {}, null);
+    drop_graph("<a:hid>");
+    for (_, answer in [bare_hidden, bare_visible, literal, blank, open, empty]) {
+        Assert::isTrue(answer.startsWith("ERR execution: malformed right"));
+    }
+    for (_, answer in [hidden, escaped, visible]) {
+        Assert::isTrue(answer.contains("Nantes") && !answer.contains("325000") && !answer.startsWith("ERR"));
+    }
+    Assert::isTrue(none.contains("325000"));
+}

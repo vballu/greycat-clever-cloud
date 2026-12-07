@@ -1,0 +1,208 @@
+// Cutting a text into words reads the request's clock, on addition, on removal and on search; the background tidying
+// takes the graphs in turn, without starting again from the first. The tests measure no duration: a clock whose
+// deadline has already passed must stop the work at its first reading, and the tidying is counted in turns.
+// Each test prints what it observes first.
+
+/// A text of `n` characters U+FDFA (3 bytes, 18 code points after decomposition).
+fn ligature_text(n: int): String {
+    var b = Buffer {};
+    for (var i = 0; i < n; i++) {
+        b.add("\u{FDFA}");
+    }
+    return b.toString();
+}
+
+/// A clock whose deadline has already passed: its first reading stops the request.
+fn ligature_past_clock(): Clock {
+    return Clock::until_saying(time::now() - 1s, Loader::LATE);
+}
+
+/// `Words::fold` reads the clock while it walks the code points of a text. A text of 2,000 U+FDFA, 36,000 code points,
+/// stops at the first reading; a short text does not read it, and cutting without a clock returns the same words.
+@test
+fn test_cutting_a_long_text_reads_the_clock() {
+    var long = "\"${ligature_text(2000)}\"";
+    var told = "passed";
+    try {
+        Words::of_until(long, ligature_past_clock());
+    } catch (ex) {
+        told = ex.message ?? "";
+    }
+    var short = "passed";
+    try {
+        Words::of_until("\"a short text\"", ligature_past_clock());
+    } catch (ex) {
+        short = ex.message ?? "";
+    }
+    println("word clock: cutting 2,000 U+FDFA, deadline passed: ${told}; short text: ${short}");
+    Assert::equals(told, Loader::LATE);
+    Assert::equals(short, "passed");
+    Assert::equals(Words::of_until(long, null), Words::of(long));
+    Assert::isTrue(Words::of(long).size() > 0);
+}
+
+/// A single literal is cut on addition under the clock (`add_unmarked`). Adding a literal of 20,000 U+FDFA under a
+/// passed deadline stops, and the graph does not hold the literal: the cutting happens before any write.
+@test
+fn test_adding_one_long_literal_reads_the_clock() {
+    var name = "mhr_addition";
+    var g = Loader::written(name);
+    var literal = "\"${ligature_text(20000)}\"";
+    var told = "passed";
+    try {
+        g.add_within("<e:s>", "<e:p>", literal, null, ligature_past_clock());
+    } catch (ex) {
+        told = ex.message ?? "";
+    }
+    var held = Graph::by_name(name)!!.resolve().triples;
+    println("word clock: adding a literal of 20,000 U+FDFA, deadline passed: ${told}; triples of the graph: ${held}");
+    Assert::equals(told, Loader::LATE);
+    Assert::equals(held, 0);
+    // without a deadline the same literal is added and found by its words
+    Assert::isTrue(Graph::by_name(name)!!.resolve().add_within("<e:s>", "<e:p>", literal, null, null));
+    Assert::equals(Graph::by_name(name)!!.resolve().search("\"${ligature_text(1)}\"", 10).size(), 1);
+    drop_graph(name);
+}
+
+/// The loop over the values removed from a subject (`remove_group`) cuts each value under the clock. 40 values of
+/// 600 U+FDFA, removed under a passed deadline: the loop that finds the values reads the clock only every 16,384, the
+/// cutting loop reads it.
+@test
+fn test_removing_texts_reads_the_clock() {
+    var name = "mhr_removal";
+    var n = 40;
+    var lines = Array<String> {};
+    var rows = Array<TripleRow> {};
+    for (var i = 0; i < n; i++) {
+        var literal = "\"${i} ${ligature_text(600)}\"";
+        lines.add("<e:S> <e:p> ${literal} .");
+        rows.add(TripleRow { g: name, s: "<e:S>", p: "<e:p>", o: literal });
+    }
+    Assert::equals(ingest(name, lines).added, n);
+    var g = Graph::by_name(name)!!.resolve();
+    Assert::isTrue(g.words_done == true);
+    var told = "passed";
+    try {
+        g.remove_group("<e:S>", rows, ligature_past_clock(), null);
+    } catch (ex) {
+        told = ex.message ?? "";
+    }
+    println("word clock: removal of ${n} values of 600 U+FDFA, deadline passed: ${told}");
+    Assert::equals(told, Loader::LATE);
+    drop_graph(name);
+    // without a deadline the same values are removed
+    Assert::equals(ingest(name, lines).added, n);
+    Assert::equals(Graph::by_name(name)!!.resolve().remove_group("<e:S>", rows, null, null), n);
+    Assert::equals(Graph::by_name(name)!!.resolve().triples, 0);
+    drop_graph(name);
+}
+
+/// The word search reads every value of a subject found again and cuts it under the clock, beyond what its size in
+/// bytes counts. A value of 10,000 U+FDFA (30 KB, under the threshold at which its size makes the clock be read) stops
+/// the search, through the index as for a known subject, under a passed deadline.
+@test
+fn test_the_word_search_reads_the_clock_while_it_cuts_a_value() {
+    var name = "mhr_search";
+    var lines = Array<String> {};
+    lines.add("<e:S> <e:p> \"${ligature_text(10000)}\" .");
+    Assert::equals(ingest(name, lines).added, 1);
+    var g = Graph::by_name(name)!!.resolve();
+    // the value is read through the index: what waits in its queue is listed first
+    words_list_queue(g);
+    var question = "\"${ligature_text(1)}\"";
+    var by_index = "passed";
+    try {
+        g.search_until(question, 10, ligature_past_clock());
+    } catch (ex) {
+        by_index = ex.message ?? "";
+    }
+    var by_subject = "passed";
+    try {
+        g.subject_holds("<e:S>", Words::asked(question), "", ligature_past_clock());
+    } catch (ex) {
+        by_subject = ex.message ?? "";
+    }
+    println("word clock: search in a value of 10,000 U+FDFA, deadline passed: through the index ${by_index}; known subject ${by_subject}");
+    Assert::equals(by_index, Loader::LATE);
+    Assert::equals(by_subject, Loader::LATE);
+    // without a deadline the value is found
+    Assert::equals(g.search_until(question, 10, null).size(), 1);
+    Assert::isTrue(g.subject_holds("<e:S>", Words::asked(question), "", null));
+    drop_graph(name);
+}
+
+/// Tidies everything that waits in every graph: the test starts from a known state, whatever the others left behind.
+fn ligature_tidy_all() {
+    for (_, n in Graph::every()) {
+        var g = n.resolve();
+        while (g.must_settle()) {
+            g.settle(Graph::SETTLE_SLICE);
+        }
+        while (!g.loading && g.waiting() > 0) {
+            g.tidy_next();
+        }
+    }
+}
+
+/// Each turn of the background tidying starts after the graph of the previous turn, in the order of the table of the
+/// graphs with queued links or waiting terms. Otherwise an account that writes a link into each of its graphs at every
+/// turn keeps ahead, and the 100 queued links of another account's graph are never tidied. 41 graphs are created; the
+/// last one in the tidying order (`settle_work`) is the other account's, and the first 40 receive at every turn a link
+/// to a new term. The other account's graph is tidied, links and terms, within 41 turns at most.
+@test
+fn test_the_tidying_takes_the_graphs_in_turn() {
+    var crowd = 40;
+    var names = Map<String, bool> {};
+    for (var k = 0; k <= crowd; k++) {
+        var first = Array<String> {};
+        first.add("<e:d> <e:u> <e:o> .");
+        Assert::equals(ingest("mhr_g${k}", first).added, 1);
+        names.set(Graph::canonical_name("mhr_g${k}"), true);
+    }
+    // the graph of the other account: the last of them in the order the tidying follows (its table, `settle_work`)
+    var last: String? = null;
+    for (n, _ in settle_work) {
+        var name = n.resolve().name;
+        if (names.get(name) != null) {
+            last = name;
+        }
+    }
+    var other = Graph::held(last!!)!!;
+    var others = Array<String> {};
+    for (name, _ in names) {
+        if (name != last) {
+            others.add(name);
+        }
+    }
+    Assert::equals(others.size(), crowd);
+    ligature_tidy_all();
+    var lines = Array<String> {};
+    for (var i = 0; i < 100; i++) {
+        lines.add("<e:c${i}> <e:u> <e:O> .");
+    }
+    Assert::equals(ingest(last!!, lines).added, 100);
+    Assert::equals(other.resolve().waiting(), 100);
+    Assert::isTrue(other.resolve().must_settle());
+    var links = -1;
+    var terms = -1;
+    for (var turn = 0; turn <= crowd; turn++) {
+        for (_, name in others) {
+            var one = Array<String> {};
+            one.add("<e:t${turn}> <e:u> <e:o${turn}> .");
+            Assert::equals(ingest(name, one).added, 1);
+        }
+        tidy_step();
+        if (links < 0 && other.resolve().waiting() == 0) {
+            links = turn + 1;
+        }
+        if (terms < 0 && !other.resolve().must_settle()) {
+            terms = turn + 1;
+        }
+    }
+    println("word tidying: ${crowd} graphs written at every turn; links of the other graph tidied at turn ${links}, terms at turn ${terms} (-1: never)");
+    Assert::isTrue(links > 0);
+    Assert::isTrue(terms > 0);
+    for (name, _ in names) {
+        drop_graph(name);
+    }
+}

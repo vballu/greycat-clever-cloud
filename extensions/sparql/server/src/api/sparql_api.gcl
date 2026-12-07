@@ -1,0 +1,464 @@
+/// Triple pattern access for a SPARQL engine that runs outside GreyCat, such as the bridge (bridge/).
+/// Each graph is exposed as a named graph; a null graph means every graph. A graph is named
+/// `default` or by an IRI; a plain name `x` stands for `<urn:graph:x>`.
+/// Terms use the canonical N-Triples form written by the importer.
+///
+/// Cost of a pattern: with a subject, or with an object that is a resource, the triples are read
+/// from that resource. With a literal, from the subjects listed under its key; with a predicate
+/// alone, from the subjects that use it. With no term at all, every resource of the graph is read.
+/// A pattern read from its object also reads the incoming links still queued: the answer is complete.
+
+@volatile
+type TriplePage {
+    rows: Array<TripleRow>;
+    /// offset of the next page, null when every match has been returned
+    next: int?;
+}
+
+/// Every graph: one node read per graph, under the deadline of a request. The number of graphs has a bound
+/// (`TRIPLESTORE_GRAPHS_MAX`).
+@expose
+@permission("read")
+fn graphs(): Array<String> {
+    BridgeTasks::refuse();
+    var names = Array<String> {};
+    var limits = SpLimits::read();
+    for (_, n in graph_keys) {
+        limits.work(1);
+        names.add(n.resolve().name);
+    }
+    for (_, n in Graph::others()) {
+        limits.work(1);
+        names.add(n.resolve().name);
+    }
+    return names;
+}
+
+/// The graphs whose resources are kept under a key that is not their exact term (`host_lowercase`, `folded`).
+/// The bridge refuses a token that hides predicates and may read one of them: there,
+/// another writing of a hidden predicate is the same resource. Read from their own table (`loose_keys`), whatever the
+/// number of other graphs.
+@expose
+@permission("read")
+fn loose_graphs(): Array<String> {
+    BridgeTasks::refuse();
+    return SpRights::loose(SpLimits::read());
+}
+
+abstract type Pattern {
+    /// The number of triples one call gives: what is asked for, within TRIPLESTORE_PAGE_MAX
+    /// (100 000 by default). A caller that wants more reads the next page.
+    static fn page(limit: int): int {
+        var most = SpLimits::setting("TRIPLESTORE_PAGE_MAX", 100000);
+        if (limit < 1) {
+            return 1;
+        }
+        if (most > 0 && limit > most) {
+            return most;
+        }
+        return limit;
+    }
+
+    /// Canonical form of a term of a pattern, by the code that stores triples. Throws on a term that
+    /// could never match: malformed, a literal as subject, anything but an IRI as predicate.
+    static fn term(position: String, text: String?): String? {
+        if (text == null) {
+            return null;
+        }
+        var t = "";
+        try {
+            t = NTriples::search_term(text);
+        } catch (ex) {
+            // (the message alone: `${ex}` would also carry the call stack)
+            throw "invalid ${position} ${text}: ${ex.message}";
+        }
+        if (position == "subject" && t.startsWith("\"")) {
+            throw "invalid subject ${text}: a subject is an IRI or a blank node";
+        }
+        if (position == "predicate" && !t.startsWith("<")) {
+            throw "invalid predicate ${text}: a predicate is an IRI";
+        }
+        return t;
+    }
+
+    /// `match` under the limits given: a test counts their work. A graph named, or the default one, is found by the hash
+    /// of its name: the other graphs are not read, however many they are. Reading the node of every graph for each
+    /// pattern would make a read of one triple cost as much as the number of graphs. A null graph reads them all.
+    static fn matched(graph: String?, s: String?, p: String?, o: String?, offset: int, limit: int, limits: SpLimits): TriplePage {
+        s = Pattern::term("subject", s);
+        p = Pattern::term("predicate", p);
+        o = Pattern::term("object", o);
+        var c = MatchCollector::new("", offset, Pattern::page(limit));
+        // the offset is walked under the deadline of a query
+        c.clock = limits.timer();
+        if (graph != null) {
+            // a read: a graph stored under a name longer than the IRI length ceiling stays readable
+            var name = Graph::stored_name(graph);
+            var n = Graph::held(name);
+            if (n != null && !Pattern::walk_in(n, true, s, p, o, c, 0, 0)) {
+                // the next page starts after the rows returned, not after the limit asked for: above the ceiling
+                // of a page (`TRIPLESTORE_PAGE_MAX`), a caller following `next` would skip rows
+                return TriplePage { rows: c.rows, next: offset + c.rows.size() };
+            }
+            return TriplePage { rows: c.rows, next: null };
+        }
+        for (_, n in graph_keys) {
+            limits.work(1);
+            if (!Pattern::walk_in(n, false, s, p, o, c, 0, 0)) {
+                return TriplePage { rows: c.rows, next: offset + c.rows.size() };
+            }
+        }
+        for (_, n in Graph::others()) {
+            limits.work(1);
+            if (!Pattern::walk_in(n, false, s, p, o, c, 0, 0)) {
+                return TriplePage { rows: c.rows, next: offset + c.rows.size() };
+            }
+        }
+        return TriplePage { rows: c.rows, next: null };
+    }
+
+    /// Walks the graph of node `n` from `phase` and `pos`. False when the page is full. A graph in the middle of a sorted
+    /// bulk load has no index yet: it is left out of a search over every graph, and refused when asked for by name.
+    static fn walk_in(n: node<Graph>, named: bool, s: String?, p: String?, o: String?, c: MatchCollector, phase: int, pos: int): bool {
+        var g = n.resolve();
+        if (g.bulk_loading()) {
+            if (named) {
+                throw "graph ${g.name} is being loaded: it can be searched once its load is finished";
+            }
+            return true;
+        }
+        c.graph = g.name;
+        return g.walk(s, p, o, c, phase, pos);
+    }
+
+    /// The word search in the graph of node `n`, added to `rows`. A graph whose word index is not complete is left out
+    /// of a search over every graph.
+    static fn words_in(n: node<Graph>, named: bool, s: String?, o: String, limit: int, rows: Array<TripleRow>, limits: SpLimits) {
+        var g = n.resolve();
+        if (g.bulk_loading() || (!named && g.words_done != true)) {
+            return;
+        }
+        var name = g.name;
+        if (s != null) {
+            // the subject is known: its values are read, the index is not walked
+            if (SpEngine::words_of(g, s, o, limits)) {
+                rows.add(TripleRow { g: name, s: s, p: Words::PREDICATE, o: o });
+            }
+            return;
+        }
+        for (_, found in SpEngine::words_read(g, o, limit, limits)) {
+            limits.work(1);
+            rows.add(TripleRow { g: name, s: found.resolve().term(), p: Words::PREDICATE, o: o });
+        }
+    }
+
+    /// `scan` under the limits given: a test counts their work. A graph named, or the default one, is found by the hash of
+    /// its name, as in `matched`. Over every graph, the graphs before the cursor's graph are passed over by their key,
+    /// without reading their node.
+    static fn scanned(graph: String?, s: String?, p: String?, o: String?, cursor: String?, limit: int, limits: SpLimits): ScanPage {
+        s = Pattern::term("subject", s);
+        p = Pattern::term("predicate", p);
+        o = Pattern::term("object", o);
+        var name: String? = null;
+        if (graph != null) {
+            // a read: a graph stored under a name longer than the IRI length ceiling stays readable
+            name = Graph::stored_name(graph);
+        }
+        // one call never gives more than the page of production: the cursor gives the rest
+        limit = Pattern::page(limit);
+        var phase = 0;
+        var pos = 0;
+        var inner = 0;
+        var resume: String? = null;
+        if (cursor != null) {
+            var parts = Cursor::read(cursor);
+            phase = int::parse(parts[0]);
+            pos = int::parse(parts[1]);
+            inner = int::parse(parts[2]);
+            resume = parts[3];
+        }
+        if (p == Words::PREDICATE) {
+            // the word search: the object is the question; everything comes in one page
+            if (o == null || !o.startsWith("\"")) {
+                throw "${Words::PREDICATE} needs the words asked for as its object";
+            }
+            var rows = Array<TripleRow> {};
+            if (cursor == null) {
+                if (name != null) {
+                    var held = Graph::held(name);
+                    if (held != null) {
+                        Pattern::words_in(held, true, s, o, limit, rows, limits);
+                    }
+                } else {
+                    for (_, n in graph_keys) {
+                        limits.work(1);
+                        Pattern::words_in(n, false, s, o, limit, rows, limits);
+                    }
+                    for (_, n in Graph::others()) {
+                        limits.work(1);
+                        Pattern::words_in(n, false, s, o, limit, rows, limits);
+                    }
+                }
+            }
+            return ScanPage { rows: rows, next: null };
+        }
+        var c = MatchCollector::new("", inner, limit);
+        // the read runs under the deadline of a query
+        c.clock = limits.timer();
+        if (name != null) {
+            var held = Graph::held(name);
+            // a cursor of another graph gives nothing, as when no graph bears its name
+            if (held != null && (resume == null || resume == name)) {
+                if (!Pattern::walk_in(held, true, s, p, o, c, phase, pos)) {
+                    return ScanPage { rows: c.rows, next: Cursor::write(c) };
+                }
+            }
+            return ScanPage { rows: c.rows, next: null };
+        }
+        var resume_key = 0;
+        if (resume != null) {
+            resume_key = Graph::name_hash(resume);
+        }
+        for (k, n in graph_keys) {
+            limits.work(1);
+            if (resume != null) {
+                // graphs already read are passed over by their key, up to the one the cursor is in
+                if (k != resume_key || n.resolve().name != resume) {
+                    continue;
+                }
+                resume = null;
+            } else {
+                phase = 0;
+                pos = 0;
+            }
+            if (!Pattern::walk_in(n, false, s, p, o, c, phase, pos)) {
+                return ScanPage { rows: c.rows, next: Cursor::write(c) };
+            }
+        }
+        for (_, n in Graph::others()) {
+            limits.work(1);
+            if (resume != null) {
+                if (n.resolve().name != resume) {
+                    continue;
+                }
+                resume = null;
+            } else {
+                phase = 0;
+                pos = 0;
+            }
+            if (!Pattern::walk_in(n, false, s, p, o, c, phase, pos)) {
+                return ScanPage { rows: c.rows, next: Cursor::write(c) };
+            }
+        }
+        return ScanPage { rows: c.rows, next: null };
+    }
+
+    /// The most triples `triples_held` answers for in one call: the batch of the bridge (`overlay::HELD_ROWS`).
+    static HELD_MAX: int = 10000;
+
+    /// `triples_held` under the limits given: for each triple, `scanned` asked for one row. Four lists of the same size,
+    /// `HELD_MAX` triples at most, or the call is refused whole.
+    static fn held_all(graphs: Array<String>, s: Array<String>, p: Array<String>, o: Array<String>, limits: SpLimits): Array<bool> {
+        var count = graphs.size();
+        if (s.size() != count || p.size() != count || o.size() != count) {
+            throw "triples_held: the four lists must have the same size: ${count} graphs, ${s.size()} subjects, ${p.size()} predicates, ${o.size()} objects";
+        }
+        if (count > Pattern::HELD_MAX) {
+            throw "triples_held: ${count} triples asked in one call, the ceiling is ${Pattern::HELD_MAX}";
+        }
+        var found = Array<bool> {};
+        // bounded: `HELD_MAX` triples at most, checked just above; the request's clock is read along the way
+        for (var i = 0; i < count; i++) {
+            limits.work(1);
+            found.add(Pattern::scanned(graphs[i], s[i], p[i], o[i], null, 1, limits).rows.size() > 0);
+        }
+        return found;
+    }
+}
+
+/// Triples matching a pattern. Each term is written as in N-Triples (<iri>, _:label, "text"@lang…)
+/// or null to match anything. Terms are put in canonical form here: "chat"@FR finds "chat"@fr.
+/// A malformed term is refused with an error, rather than answered with no result.
+/// A graph in the middle of a bulk load is left out, or refused when asked for by name.
+@expose
+@permission("read")
+fn match(graph: String?, s: String?, p: String?, o: String?, offset: int, limit: int): TriplePage {
+    BridgeTasks::refuse();
+    return Pattern::matched(graph, s, p, o, offset, limit, SpLimits::read());
+}
+
+@volatile
+type ScanPage {
+    rows: Array<TripleRow>;
+    /// where the next page starts, null when every match has been returned
+    next: String?;
+}
+
+abstract type Cursor {
+    /// A cursor is `phase:position:inner:graph`: the place in the walk of that graph where the
+    /// next page starts, and how many matches of that place were already given.
+    static fn write(c: MatchCollector): String {
+        return "${c.next_phase}:${c.next_pos}:${c.next_inner}:${c.graph}";
+    }
+
+    /// The four parts of a cursor: three numbers as text, then the graph name.
+    static fn read(cursor: String): Array<String> {
+        var first = cursor.indexOf(':');
+        var second = cursor.indexOfFrom(':', first + 1);
+        var third = cursor.indexOfFrom(':', second + 1);
+        if (first < 1 || second < 0 || third < 0) {
+            throw "invalid cursor ${cursor}";
+        }
+        var parts = Array<String> {};
+        parts.add(cursor.slice(0, first));
+        parts.add(cursor.slice(first + 1, second));
+        parts.add(cursor.slice(second + 1, third));
+        parts.add(cursor.slice(third + 1, cursor.size()));
+        return parts;
+    }
+}
+
+/// Same as `match`, page by page with a cursor: give `next` of a page to get the following one,
+/// null for the first. A page costs what it reads: the walk starts again where it stopped,
+/// instead of reading again from the start as an offset does.
+@expose
+@permission("read")
+fn scan(graph: String?, s: String?, p: String?, o: String?, cursor: String?, limit: int): ScanPage {
+    BridgeTasks::refuse();
+    // the read and the word search run under the deadline of a query
+    return Pattern::scanned(graph, s, p, o, cursor, limit, SpLimits::read());
+}
+
+/// Whether each triple is held, for the bridge, which asks it before adding triples (`overlay::Overlay::add_all`).
+/// Response `i` is what `scan(graphs[i], s[i], p[i], o[i], null, 1)` says: a row found or not, by the same reading, terms
+/// put in canonical form the same way. One call answers for up to `Pattern::HELD_MAX` triples: an `INSERT DATA` of
+/// 10 000 triples is one call instead of 10 000, made one after the other under the lock of the writes of the bridge.
+@expose
+@permission("read")
+fn triples_held(graphs: Array<String>, s: Array<String>, p: Array<String>, o: Array<String>): Array<bool> {
+    BridgeTasks::refuse();
+    // the read runs under the deadline of a query, for the whole batch
+    return Pattern::held_all(graphs, s, p, o, SpLimits::read());
+}
+
+/// Whether a text value holds every word of a question, both given as literals: the function
+/// `<urn:greycat:contains>` of a query, for an engine that runs outside GreyCat.
+@expose
+@permission("read")
+fn words_hold(value: String, question: String): bool {
+    BridgeTasks::refuse();
+    // under the limits of a query: ceiling and deadline
+    return SpEngine::words_held(value, question, SpLimits::read());
+}
+
+/// Runs a SPARQL query with the engine written in GCL (src/sparql) and returns its response in the
+/// SPARQL 1.1 Query Results JSON Format: the GreyCat-native architecture, where the query is read and evaluated
+/// inside GreyCat, next to the data.
+/// `union_default`: outside GRAPH, the query reads every graph instead of the graph `default`.
+/// A malformed query, or one that uses what the engine does not support, fails with an error.
+@expose
+@permission("read")
+fn query(text: String, union_default: bool, defaults: Array<String>?, named: Array<String>?): String {
+    BridgeTasks::refuse();
+    return SpEngine::json(text, union_default, defaults, named);
+}
+
+/// The same query, for the holder of a token the bridge has checked: `readable` and `closed` are the
+/// graphs it may and may not read (`default`, or a bare IRI; null `readable` for all of them), `visible`
+/// and `hidden` the predicates, in canonical form. `seconds` and `rows` lower the limits of the server;
+/// 0 leaves them. The rights are applied where the engine reads: see `SpRights`.
+/// `no_words`: a rule of the token forbids word search.
+@expose
+@permission("read")
+fn query_within(text: String, union_default: bool, defaults: Array<String>?, named: Array<String>?, readable: Array<String>?, closed: Array<String>?, visible: Array<String>?, hidden: Array<String>?, seconds: int, rows: int, no_words: bool): String {
+    BridgeTasks::refuse();
+    return SpEngine::json_for(text, union_default, defaults, named, SpRights::of(readable, closed, visible, hidden, no_words), seconds, rows);
+}
+
+/// The same query, with its response written by GreyCat in the format the client asked for: the bridge only passes
+/// it on. `results` is the content type wanted for the results of a SELECT or an ASK, `graph` the one wanted for
+/// the graph of a CONSTRUCT or a DESCRIBE; "" when the client accepts none the engine writes.
+/// The response is the content type on a first line, then the text. An error that starts with "format: " tells
+/// that the client accepts no format for this form of query.
+@expose
+@permission("read")
+fn query_as(text: String, union_default: bool, defaults: Array<String>?, named: Array<String>?, readable: Array<String>?, closed: Array<String>?, visible: Array<String>?, hidden: Array<String>?, seconds: int, rows: int, no_words: bool, results: String, graph: String): String {
+    BridgeTasks::refuse();
+    return SpEngine::written_for(text, union_default, defaults, named, SpRights::of(readable, closed, visible, hidden, no_words), seconds, rows, results, graph);
+}
+
+/// What a query (`update` false) or an update (`update` true) does, as the GreyCat engine parses it, in JSON: see
+/// `SpParser::described`. The bridge asks for it to show the token that comes with the request, then sends the same
+/// text to run: the token judges what GreyCat will do. A text the engine cannot parse is an error. Nothing is read
+/// from the data. The text goes through the same entry point as for running it (`SpParser::start`): size ceiling,
+/// deadline and budget of the server.
+@expose
+@permission("read")
+fn described(text: String, update: bool): String {
+    BridgeTasks::refuse();
+    return SpParser::described(text, update);
+}
+
+/// Applies a SPARQL update request with the engine written in GCL. The whole request is this one
+/// call, so one transaction: all of it is applied, or none if an operation fails.
+/// `mark` is added to the labels of the blank nodes the request writes, to keep them its own:
+/// the caller gives a different one to each request.
+/// Nothing here counts the bytes written: it belongs to the loader (`load`), not to the bridge accounts, which
+/// write through `update_counted` under the client's write volume quota.
+@expose
+@permission("load")
+fn update(text: String, union_default: bool, mark: String, using: Array<String>?, using_named: Array<String>?): bool {
+    BridgeTasks::refuse();
+    SpUpdater::run(text, union_default, mark, using, using_named);
+    return true;
+}
+
+/// The same update, for the holder of a token the bridge has checked. The rights and limits are those of
+/// `query_as`: `readable` and `closed` for the graphs read, `visible` and `hidden` for the predicates, `seconds` and
+/// `rows` to lower the limits of the server (0 leaves them), `no_words` to forbid word search.
+/// `writable` names the only graphs the token writes into (`default`, or a bare IRI); null: all those it reads.
+///
+/// What the pattern reads is read under these rights, where the engine reads. What is written is checked before
+/// writing: outside a writable graph, or for a predicate the token does not see, the request is refused by an error
+/// that carries "permission denied", and nothing of it is kept.
+/// Uncounted, like `update`: it belongs to the loader (`load`). The bridge writes through
+/// `update_within_counted`.
+@expose
+@permission("load")
+fn update_within(text: String, union_default: bool, mark: String, using: Array<String>?, using_named: Array<String>?, readable: Array<String>?, closed: Array<String>?, visible: Array<String>?, hidden: Array<String>?, writable: Array<String>?, seconds: int, rows: int, no_words: bool): bool {
+    BridgeTasks::refuse();
+    var rights = SpRights::of_writer(readable, closed, visible, hidden, writable, no_words);
+    SpUpdater::run_within(text, union_default, mark, using, using_named, SpEngine::limits_for(rights, seconds, rows));
+    return true;
+}
+
+/// The update of `update`, for the bridge: it does not write or remove more than `most` bytes of triples (subject,
+/// predicate and object of each), what the bridge reserved for it on the client's write volume quota and passes with
+/// each call. Beyond that, it is refused whole by an error that carries "write quota exceeded" and the bytes the
+/// update needs (`SpWrites`), and nothing of it is kept.
+/// Returns the bytes written or removed, which the bridge counts against this quota.
+@expose
+@permission("write")
+fn update_counted(text: String, union_default: bool, mark: String, using: Array<String>?, using_named: Array<String>?, most: int): int {
+    BridgeTasks::refuse();
+    if (most < 0) {
+        throw "most must be 0 or more";
+    }
+    var writes = SpWrites { most: most, written: 0, follows: false };
+    SpUpdater::run_counted(text, union_default, mark, using, using_named, SpLimits::read(), writes);
+    return writes.written;
+}
+
+/// The update of `update_within`, counted like that of `update_counted`.
+@expose
+@permission("write")
+fn update_within_counted(text: String, union_default: bool, mark: String, using: Array<String>?, using_named: Array<String>?, readable: Array<String>?, closed: Array<String>?, visible: Array<String>?, hidden: Array<String>?, writable: Array<String>?, seconds: int, rows: int, no_words: bool, most: int): int {
+    BridgeTasks::refuse();
+    if (most < 0) {
+        throw "most must be 0 or more";
+    }
+    var rights = SpRights::of_writer(readable, closed, visible, hidden, writable, no_words);
+    var writes = SpWrites { most: most, written: 0, follows: false };
+    SpUpdater::run_counted(text, union_default, mark, using, using_named, SpEngine::limits_for(rights, seconds, rows), writes);
+    return writes.written;
+}

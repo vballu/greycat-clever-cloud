@@ -1,0 +1,130 @@
+// The word index facing cycles of adding and removing distinct texts on one subject. The background indexing lists a
+// subject at most once under a word (`Graph.word_listed`, by subject and word); the search remembers every subject
+// already read and refused, whatever its number of values. Without this, a subject would be listed once per distinct
+// text it had carried, even removed, and a subject of fewer than 16 values would be read again at every place: 200
+// cycles on a subject of 15 large values would make every search for the word exceed its deadline.
+// The tests measure no duration: they count the index entries and the readings of the search's clock
+// (`Clock.reads`), which follow the work. Each test prints what it observes first.
+
+/// A new graph whose word index is complete, with a subject `<e:S>` of 15 values of about 4,000 characters, which do
+/// not carry the word "target".
+fn imc_graph(name: String): Graph {
+    drop_graph(name);
+    Assert::equals(ingest(name, Array<String> {"<e:other> <e:p> \"a short text\" ."}).added, 1);
+    var g = Graph::by_name(name)!!.resolve();
+    Assert::isTrue(g.words_done == true);
+    for (var j = 0; j < 15; j++) {
+        var b = Buffer {};
+        b.add("\"value${j}");
+        for (var k = 0; k < 1300; k++) {
+            b.add(" zz");
+        }
+        b.add("\"");
+        Assert::isTrue(g.add("<e:S>", "<e:v>", b.toString()));
+    }
+    words_list_queue(g);
+    return g;
+}
+
+/// The places of a word in the index.
+fn imc_entries(g: Graph, word: String): int {
+    return g.words!!.get(Words::key(word))?.size() ?? 0;
+}
+
+/// How many times a search reads its clock: the work it does, counted without a stopwatch. The deadline is far away:
+/// it cuts nothing.
+fn imc_reads(g: Graph, question: String): int {
+    var clock = Clock::until(time::now() + 600s);
+    Assert::equals(g.search_until(question, 10, clock).size(), 0);
+    return clock.reads ?? 0;
+}
+
+/// 200 cycles one by one: "target nI" added to `<e:S>`, listed by the background indexing, then removed. The subject
+/// stays listed once under "target", once under each "nI", and the search for "target" does not read the subject
+/// more than after a single cycle.
+@test
+fn test_cycles_one_by_one_list_a_subject_once_under_a_word() {
+    var name = "imc_one_by_one";
+    var g = imc_graph(name);
+    Assert::isTrue(g.add("<e:S>", "<e:p>", "\"target n0\""));
+    words_list_queue(g);
+    Assert::isTrue(g.remove("<e:S>", "<e:p>", "\"target n0\""));
+    var one = imc_reads(g, "\"target\"");
+    for (var i = 1; i < 200; i++) {
+        Assert::isTrue(g.add("<e:S>", "<e:p>", "\"target n${i}\""));
+        words_list_queue(g);
+        Assert::isTrue(g.remove("<e:S>", "<e:p>", "\"target n${i}\""));
+    }
+    var entries = imc_entries(g, "target");
+    var reads = imc_reads(g, "\"target\"");
+    println("200 cycles one by one: \"target\" has ${entries} places, \"n7\" ${imc_entries(g, "n7")}; readings of the search clock ${one} after one cycle, ${reads} after 200");
+    Assert::equals(entries, 1);
+    Assert::equals(imc_entries(g, "n7"), 1);
+    Assert::equals(imc_entries(g, "n199"), 1);
+    Assert::equals(reads, one);
+    Assert::equals(g.search("\"target\"", 10).size(), 0);
+    Assert::equals(g.search("\"zz\"", 10).size(), 1);
+    // a text that brings the word again is found, without a new place
+    Assert::isTrue(g.add("<e:S>", "<e:p>", "\"target final\""));
+    words_list_queue(g);
+    Assert::equals(g.search("\"target\"", 10).size(), 1);
+    Assert::equals(imc_entries(g, "target"), 1);
+    drop_graph(name);
+}
+
+/// 200 cycles in a single update: 200 additions of "target nI" then their 200 removals. The queue receives the 200
+/// texts; listed afterwards, they leave the subject once under "target".
+@test
+fn test_cycles_in_one_update_list_a_subject_once_under_a_word() {
+    var name = "imc_one_update";
+    var g = imc_graph(name);
+    var b = Buffer {};
+    for (var i = 0; i < 200; i++) {
+        b.add("<e:S> <e:p> \"target n${i}\" .\n");
+    }
+    var text = b.toString();
+    var applied = apply(Array<String> {"add", "remove"}, Array<String> {name, name}, Array<String> {text, text});
+    g = Graph::by_name(name)!!.resolve();
+    var queued = g.words_waiting();
+    var before = g.search("\"target\"", 10).size();
+    words_list_queue(g);
+    var entries = imc_entries(g, "target");
+    var reads = imc_reads(g, "\"target\"");
+    // the same graph, the subject listed once more by hand: the search reads it once whatever its places
+    g.index_word(Words::key("target"), g.find("<e:S>")!!);
+    var reads_twice = imc_reads(g, "\"target\"");
+    println("200 cycles in one update: ${applied.added} added, ${applied.removed} removed, ${queued} queued, ${before} found; \"target\" has ${entries} places; readings of the search clock ${reads}, ${reads_twice} with one more place");
+    Assert::equals(applied.added, 200);
+    Assert::equals(applied.removed, 200);
+    Assert::isTrue(queued >= 200);
+    Assert::equals(before, 0);
+    Assert::equals(entries, 1);
+    Assert::equals(imc_entries(g, "n123"), 1);
+    Assert::equals(reads_twice, reads);
+    Assert::equals(g.search("\"target\"", 10).size(), 0);
+    drop_graph(name);
+}
+
+/// An index that already lists a subject 200 times under a word (a bulk load, then the background indexing): the
+/// search reads the subject once, whatever its number of values (15 here, under a threshold of 16). A duplicate place
+/// costs only a map lookup.
+@test
+fn test_the_search_reads_once_a_subject_listed_many_times() {
+    var name = "imc_places";
+    var g = imc_graph(name);
+    var subject = g.find("<e:S>")!!;
+    var key = Words::key("target");
+    g.index_word(key, subject);
+    var once = imc_reads(g, "\"target\"");
+    for (var i = 1; i < 200; i++) {
+        g.index_word(key, subject);
+    }
+    var many = imc_reads(g, "\"target\"");
+    println("subject of 15 values listed 200 times under \"target\": ${imc_entries(g, "target")} places; readings of the search clock ${once} for one place, ${many} for 200");
+    Assert::equals(imc_entries(g, "target"), 200);
+    Assert::isTrue(once > 0);
+    // the walk of 199 more places reads the clock every 64 of them, the subject is not read again
+    Assert::isTrue(many <= once + 4);
+    Assert::equals(g.search("\"target\"", 10).size(), 0);
+    drop_graph(name);
+}

@@ -1,0 +1,316 @@
+/// What the engine holds: the inventory of everything a query HOLDS in memory and of every loop whose duration depends
+/// on a piece of data, a value or a pattern.
+///
+/// Memory. For each structure of the inventory, a "reference" query that does not make it grow and a "test" query that
+/// differs only by it. The test measures what each one holds at most (`SpLimits.peak`), asserts that the test query
+/// holds clearly more than the reference (so the structure is counted), then sets the budget between the two: the
+/// reference answers, the test query is refused with `execution: limit exceeded … TRIPLESTORE_QUERY_MEMORY_MAX_MIB`.
+///
+/// Duration. For each loop, a query that runs it for well over a second, under a deadline of one second: it must
+/// return in less than two seconds.
+
+fn hr_values(n: int): String {
+    var b = Buffer {};
+    for (var i = 0; i < n; i++) {
+        b.add("${i} ");
+    }
+    return b.toString();
+}
+
+/// BINDs that double a text up to 2^n characters, in ?t{n}.
+fn hr_doubling(n: int): String {
+    var b = Buffer {};
+    b.add("BIND(\"a\" AS ?t0) ");
+    for (var i = 1; i <= n; i++) {
+        b.add("BIND(CONCAT(?t${i - 1}, ?t${i - 1}) AS ?t${i}) ");
+    }
+    return b.toString();
+}
+
+fn hr_limits(seconds: int, budget: int): SpLimits {
+    var limits = SpLimits::of(seconds, 0);
+    limits.made_max = budget;
+    limits.read_share = 0; // what the query builds, not what it reads (TRIPLESTORE_READ_WEIGHT_PERCENT)
+    return limits;
+}
+
+/// The answer, or "ERR" and the bare refusal message.
+fn hr_run(query: String, limits: SpLimits): String {
+    try {
+        return SpEngine::json_within(query, false, null, null, limits);
+    } catch (e) {
+        return "ERR ${e.message}";
+    }
+}
+
+/// The test graph: a chain of `n` nodes (`<t:n0> <t:next> <t:n1>` …), each with a label.
+fn hr_data(n: int) {
+    var lines = Array<String> {};
+    for (var i = 0; i < n; i++) {
+        lines.add("<t:n${i}> <t:next> <t:n${i + 1}> .");
+        lines.add("<t:n${i}> <t:label> \"node ${i}\" .");
+    }
+    ingest("<t:g>", lines);
+    ingest("<t:h>", ["<t:a> <t:p> <t:b> ."]);
+}
+
+fn hr_clean() {
+    for (_, name in graphs()) {
+        if (name.startsWith("<t:") || name == "default") {
+            drop_graph(name);
+        }
+    }
+}
+
+/// Asserts that a structure is counted. Returns "" when everything holds, otherwise what is wrong.
+fn hr_counted(label: String, reference: String, tested: String): String {
+    var wide = hr_limits(120, 0);
+    var reference_answer = hr_run(reference, wide);
+    if (reference_answer.startsWith("ERR")) {
+        return "${label}: the reference fails without a budget: ${reference_answer}";
+    }
+    var reference_peak = wide.peak;
+    wide = hr_limits(120, 0);
+    var tested_answer = hr_run(tested, wide);
+    if (tested_answer.startsWith("ERR")) {
+        return "${label}: the test query fails without a budget: ${tested_answer}";
+    }
+    var tested_peak = wide.peak;
+    println("held resources, memory, ${label}: reference ${reference_peak} bytes, test query ${tested_peak} bytes");
+    if (tested_peak < reference_peak + 200000) {
+        return "${label}: the structure is not counted (reference ${reference_peak}, test query ${tested_peak})";
+    }
+    var budget = (reference_peak + tested_peak) / 2;
+    var under = hr_run(reference, hr_limits(120, budget));
+    if (under.startsWith("ERR")) {
+        return "${label}: the reference is refused under ${budget} bytes: ${under}";
+    }
+    var over = hr_run(tested, hr_limits(120, budget));
+    if (!over.startsWith("ERR execution: limit exceeded") || !over.contains("TRIPLESTORE_QUERY_MEMORY_MAX_MIB")) {
+        return "${label}: the test query is not refused under ${budget} bytes: ${over.slice(0, 120)}";
+    }
+    return "";
+}
+
+@test
+fn test_everything_a_query_holds_is_counted_step_by_step() {
+    // the solution arrays of each step of a pattern
+    hr_clean();
+    hr_data(2000);
+    var V = hr_values(3000);
+    var G = "GRAPH <t:g>";
+    var failures = Array<String> {};
+    failures.add(hr_counted("join, product of VALUES", "SELECT (COUNT(*) AS ?c) { VALUES ?a { ${hr_values(200)} } VALUES ?b { 1 } }", "SELECT (COUNT(*) AS ?c) { VALUES ?a { ${hr_values(200)} } VALUES ?b { ${hr_values(40)} } }"));
+    failures.add(hr_counted("UNION", "SELECT (COUNT(*) AS ?c) { { VALUES ?a { ${V} } } UNION { VALUES ?a { 1 } } }", "SELECT (COUNT(*) AS ?c) { { VALUES ?a { ${V} } } UNION { VALUES ?a { ${V} } } UNION { VALUES ?a { ${V} } } UNION { VALUES ?a { ${V} } } }"));
+    failures.add(hr_counted("OPTIONAL asked with what is bound", "SELECT (COUNT(*) AS ?c) { VALUES ?a { 1 } OPTIONAL { ${G} { ?s <t:next> ?o } } }", "SELECT (COUNT(*) AS ?c) { VALUES ?a { 1 2 3 } OPTIONAL { ${G} { ?s <t:next> ?o } } }"));
+    failures.add(hr_counted("OPTIONAL evaluated alone then joined", "SELECT (COUNT(*) AS ?c) { VALUES ?a { 1 } OPTIONAL { VALUES ?b { ${V} } FILTER(?b >= 0) } }", "SELECT (COUNT(*) AS ?c) { VALUES ?a { 1 2 3 4 } OPTIONAL { VALUES ?b { ${V} } FILTER(?b >= 0) } }"));
+    failures.add(hr_counted("MINUS, what remains", "SELECT (COUNT(*) AS ?c) { VALUES ?a { 1 } MINUS { VALUES ?z { 1 } } }", "SELECT (COUNT(*) AS ?c) { { SELECT ?a { VALUES ?a { ${V} } } } MINUS { VALUES ?z { 1 } } }"));
+    failures.add(hr_counted("MINUS, what is taken away", "SELECT (COUNT(*) AS ?c) { VALUES ?a { 1 } MINUS { VALUES ?z { 1 } } }", "SELECT (COUNT(*) AS ?c) { VALUES ?a { 1 } MINUS { VALUES ?z { ${V} } } }"));
+    failures.add(hr_counted("GRAPH, content evaluated alone and kept per graph", "SELECT (COUNT(*) AS ?c) { GRAPH ?g { VALUES ?x { 1 } FILTER(?x >= 0) } }", "SELECT (COUNT(*) AS ?c) { GRAPH ?g { VALUES ?x { ${V} } FILTER(?x >= 0) } }"));
+    failures.add(hr_counted("GRAPH, pattern read in the graph", "SELECT (COUNT(*) AS ?c) { ${G} { <t:n1> ?p ?o } }", "SELECT (COUNT(*) AS ?c) { ${G} { ?s ?p ?o } }"));
+    failures.add(hr_counted("joined patterns, two steps", "SELECT (COUNT(*) AS ?c) { ${G} { <t:n1> <t:next> ?o . ?o <t:label> ?l } }", "SELECT (COUNT(*) AS ?c) { ${G} { ?s <t:next> ?o . ?o <t:label> ?l } }"));
+    failures.add(hr_counted("subquery", "SELECT (COUNT(*) AS ?c) { { SELECT ?a { VALUES ?a { 1 } } } }", "SELECT (COUNT(*) AS ?c) { { SELECT ?a { VALUES ?a { ${V} } } } }"));
+    failures.add(hr_counted("group evaluated alone then joined", "SELECT (COUNT(*) AS ?c) { VALUES ?a { 1 } { VALUES ?b { 1 } FILTER(?b >= 0) } }", "SELECT (COUNT(*) AS ?c) { VALUES ?a { 1 } { VALUES ?b { ${V} } FILTER(?b >= 0) } }"));
+    failures.add(hr_counted("BIND", "SELECT (COUNT(*) AS ?c) { VALUES ?a { 1 } BIND(1 AS ?x) }", "SELECT (COUNT(*) AS ?c) { { SELECT ?a { VALUES ?a { ${V} } } } BIND(1 AS ?x) BIND(2 AS ?y) BIND(3 AS ?z) }"));
+    failures.add(hr_counted("FILTER of a group", "SELECT (COUNT(*) AS ?c) { VALUES ?a { 1 } FILTER(?a >= 0) }", "SELECT (COUNT(*) AS ?c) { { SELECT ?a { VALUES ?a { ${V} } } } FILTER(?a >= 0) }"));
+    failures.add(hr_counted("EXISTS", "SELECT (COUNT(*) AS ?c) { VALUES ?a { 1 } FILTER EXISTS { VALUES ?x { 1 } } }", "SELECT (COUNT(*) AS ?c) { VALUES ?a { 1 } FILTER EXISTS { VALUES ?x { ${V} } } }"));
+    // the paths: pairs, nodes visited, starting nodes
+    failures.add(hr_counted("path, sequence", "SELECT (COUNT(*) AS ?c) { ${G} { <t:n1> <t:next>/<t:next> ?y } }", "SELECT (COUNT(*) AS ?c) { ${G} { ?x <t:next>/<t:next> ?y } }"));
+    failures.add(hr_counted("path, alternative", "SELECT (COUNT(*) AS ?c) { ${G} { <t:n1> <t:next>|<t:label> ?y } }", "SELECT (COUNT(*) AS ?c) { ${G} { ?x <t:next>|<t:label> ?y } }"));
+    failures.add(hr_counted("path, inverse", "SELECT (COUNT(*) AS ?c) { ${G} { <t:n1> ^<t:next> ?y } }", "SELECT (COUNT(*) AS ?c) { ${G} { ?x ^<t:next> ?y } }"));
+    failures.add(hr_counted("path, negated set", "SELECT (COUNT(*) AS ?c) { ${G} { <t:n1> !<t:absent> ?y } }", "SELECT (COUNT(*) AS ?c) { ${G} { ?x !<t:absent> ?y } }"));
+    failures.add(hr_counted("path, one or more: nodes reached", "SELECT (COUNT(*) AS ?c) { ${G} { <t:n1999> <t:next>+ ?y } }", "SELECT (COUNT(*) AS ?c) { ${G} { <t:n0> <t:next>+ ?y } }"));
+    failures.add(hr_counted("path, zero or one: starting nodes", "SELECT (COUNT(*) AS ?c) { ${G} { <t:n1> <t:absent>? ?y } }", "SELECT (COUNT(*) AS ?c) { ${G} { ?x <t:absent>? ?y } }"));
+    hr_clean();
+    for (_, failure in failures) {
+        Assert::equals(failure, "");
+    }
+}
+
+@test
+fn test_everything_a_query_holds_is_counted_in_groups_keys_and_values() {
+    hr_clean();
+    hr_data(2000);
+    var V = hr_values(3000);
+    var G = "GRAPH <t:g>";
+    var D = hr_doubling(12);
+    var failures = Array<String> {};
+    // the key tables, the groups, the rows returned
+    failures.add(hr_counted("GROUP BY: keys, rows, groups", "SELECT (COUNT(*) AS ?c) { VALUES ?a { ${V} } }", "SELECT ?a (COUNT(*) AS ?c) { VALUES ?a { ${V} } } GROUP BY ?a"));
+    failures.add(hr_counted("GROUP BY of an expression: computed keys", "SELECT (COUNT(*) AS ?c) { VALUES ?a { ${V} } }", "SELECT (COUNT(*) AS ?c) { VALUES ?a { ${V} } } GROUP BY (CONCAT(\"a key longer than one hundred and twenty-eight bytes, kept by its hash, one per row, one per row, one per row, one per row, one per row\", STR(?a)))"));
+    failures.add(hr_counted("DISTINCT: keys and rows", "SELECT ?a { VALUES ?a { ${V} } } LIMIT 1", "SELECT DISTINCT ?a { VALUES ?a { ${V} } }"));
+    failures.add(hr_counted("rows returned", "SELECT ?a { VALUES ?a { ${V} } } LIMIT 1", "SELECT ?a { VALUES ?a { ${V} } }"));
+    failures.add(hr_counted("projection: one extended row per solution", "SELECT (1 AS ?x) { VALUES ?a { ${V} } } LIMIT 1", "SELECT (?a + 1 AS ?x) (?a + 2 AS ?y) { VALUES ?a { ${V} } } LIMIT 1"));
+    failures.add(hr_counted("final VALUES of a grouped query", "SELECT ?a (COUNT(*) AS ?c) { VALUES ?a { 1 2 } } GROUP BY ?a VALUES ?z { 1 }", "SELECT ?a (COUNT(*) AS ?c) { VALUES ?a { 1 2 } } GROUP BY ?a VALUES ?z { ${V} }"));
+    failures.add(hr_counted("COUNT(DISTINCT *): one key per solution", "SELECT (COUNT(*) AS ?c) { VALUES ?a { ${V} } }", "SELECT (COUNT(DISTINCT *) AS ?c) (COUNT(*) AS ?d) { VALUES ?a { ${V} } VALUES ?k { \"a value of a few tens of bytes, carried by every single solution\" } }"));
+    // the values an aggregate gathers, the keys of an ordering, the arguments of a call
+    var R = "VALUES ?a { ${hr_values(300)} } ${D}";
+    failures.add(hr_counted("MAX: computed values gathered", "SELECT (MAX(?a) AS ?m) { ${R} }", "SELECT (MAX(CONCAT(?t12, STR(?a))) AS ?m) { ${R} }"));
+    failures.add(hr_counted("SAMPLE: computed values gathered", "SELECT (SAMPLE(?a) AS ?m) { ${R} }", "SELECT (SAMPLE(CONCAT(?t12, STR(?a))) AS ?m) { ${R} }"));
+    failures.add(hr_counted("COUNT(DISTINCT expression): table of values", "SELECT (COUNT(CONCAT(?t1, STR(?a))) AS ?m) { ${R} }", "SELECT (COUNT(DISTINCT CONCAT(?t12, STR(?a))) AS ?m) { ${R} }"));
+    failures.add(hr_counted("GROUP_CONCAT: values gathered", "SELECT (GROUP_CONCAT(STR(?a)) AS ?m) { ${R} }", "SELECT (STRLEN(GROUP_CONCAT(CONCAT(?t11, STR(?a)))) AS ?m) { ${R} }"));
+    failures.add(hr_counted("ORDER BY: computed keys", "SELECT ?a { ${R} } ORDER BY ?a LIMIT 1", "SELECT ?a { ${R} } ORDER BY CONCAT(?t12, STR(?a)) LIMIT 1"));
+    failures.add(hr_counted("ORDER BY of a CONSTRUCT: computed keys", "CONSTRUCT { <t:s> <t:p> ?a } WHERE { ${R} } ORDER BY ?a LIMIT 1", "CONSTRUCT { <t:s> <t:p> ?a } WHERE { ${R} } ORDER BY CONCAT(?t12, STR(?a)) LIMIT 1"));
+    failures.add(hr_counted("HAVING: values gathered per group", "SELECT (COUNT(*) AS ?c) { ${R} } HAVING (MAX(?a) > 0)", "SELECT (COUNT(*) AS ?c) { ${R} } HAVING (STRLEN(MAX(CONCAT(?t12, STR(?a)))) > 0)"));
+    var B = hr_doubling(17);
+    failures.add(hr_counted("arguments of a call held together", "SELECT (STRLEN(UCASE(?t17)) AS ?n) { ${B} }", "SELECT (STRLEN(CONCAT(UCASE(?t17), LCASE(?t17), UCASE(?t17), LCASE(?t17), UCASE(?t17), LCASE(?t17))) AS ?n) { ${B} }"));
+    failures.add(hr_counted("nested values held from one level to the next", "SELECT (STRLEN(UCASE(?t17)) AS ?n) { ${B} }", "SELECT (STRLEN(STRBEFORE(CONCAT(UCASE(?t17), \"x\"), STRAFTER(CONCAT(\"y\", LCASE(?t17)), STRBEFORE(CONCAT(UCASE(?t17), \"z\"), \"q\")))) AS ?n) { ${B} }"));
+    failures.add(hr_counted("computed values kept in the solutions", "SELECT (COUNT(*) AS ?c) { ${hr_doubling(10)} }", "SELECT (COUNT(*) AS ?c) { ${hr_doubling(19)} }"));
+    failures.add(hr_counted("texts read from the storage and bound", "SELECT (COUNT(*) AS ?c) { ${G} { <t:n1> <t:label> ?l } }", "SELECT (COUNT(*) AS ?c) { ${G} { ?s <t:label> ?l } }"));
+    // the graphs returned
+    failures.add(hr_counted("CONSTRUCT: triples and table of duplicates", "CONSTRUCT { ?a <t:p> <t:o> } WHERE { VALUES ?a { <t:1> } }", "CONSTRUCT { <t:s> <t:p0> ?a ; <t:p1> ?a ; <t:p2> ?a ; <t:p3> ?a ; <t:p4> ?a ; <t:p5> ?a ; <t:p6> ?a ; <t:p7> ?a } WHERE { VALUES ?a { ${V} } }"));
+    failures.add(hr_counted("DESCRIBE: triples and table of duplicates", "DESCRIBE <t:n1>", "DESCRIBE ?s { ${G} { ?s <t:next> ?o } }"));
+    hr_clean();
+    for (_, failure in failures) {
+        Assert::equals(failure, "");
+    }
+}
+
+@test
+fn test_what_the_readers_and_writers_hold_is_counted() {
+    hr_clean();
+    hr_data(2000);
+    // the rows read, and nothing else: the read alone is refused under a budget it exceeds
+    var small = hr_limits(60, 100000);
+    var ctx = SpContext { graph: "<t:g>", union: false, defaults: null, named: null, limits: small, outer: null };
+    var told = "";
+    try {
+        SpEngine::triples(null, null, null, ctx);
+    } catch (e) {
+        told = e.message ?? "";
+    }
+    Assert::isTrue(told.startsWith("execution: limit exceeded") && told.contains("TRIPLESTORE_QUERY_MEMORY_MAX_MIB"));
+    // the nodes of a graph, the nodes reached, the pairs of a path: each function gives back what it held on the way
+    var wide = hr_limits(60, 0);
+    ctx = SpContext { graph: "<t:g>", union: false, defaults: null, named: null, limits: wide, outer: null };
+    var rows = SpEngine::triples(null, null, null, ctx);
+    Assert::equals(wide.live, SpLimits::cost_of_rows(rows));
+    Assert::isTrue(wide.live > 4000 * SpLimits::ROW);
+    wide.live = 0;
+    var nodes = SpEngine::nodes(ctx);
+    Assert::isTrue(wide.live > nodes.size() * SpLimits::KEY && wide.live < wide.peak);
+    wide.live = 0;
+    var reached = SpEngine::reach(SpPath { kind: "iri", iri: "<t:next>", parts: Array<SpPath> {}, depth: 1 }, "<t:n0>", true, ctx);
+    Assert::equals(reached.size(), 2000);
+    Assert::isTrue(wide.live > 2000 * SpLimits::KEY && wide.live < 2000 * 400);
+    wide.live = 0;
+    var pairs = SpEngine::walk_path(SpPath { kind: "iri", iri: "<t:next>", parts: Array<SpPath> {}, depth: 1 }, null, null, ctx);
+    Assert::equals(wide.live, SpLimits::cost_of_rows(pairs));
+    // a join gives back exactly the cost of its array, and so does an evaluation
+    wide.live = 0;
+    var q = SpParser::parse("SELECT * { VALUES ?a { 1 2 3 } VALUES ?b { 1 2 } FILTER(?a > 1) OPTIONAL { VALUES ?c { 1 } } }");
+    var start = Array<Map<String, String>> {};
+    start.add(Map<String, String> {});
+    var found = SpEngine::eval(q.pattern, start, ctx);
+    Assert::equals(found.size(), 4);
+    Assert::equals(wide.live, SpLimits::cost_of(found));
+    wide.live = 0;
+    var answered = SpEngine::solutions(q, start, ctx);
+    Assert::equals(wide.live, SpLimits::cost_of(answered));
+    // an expression gives back everything it held: nothing stays counted after a filter or a BIND
+    wide.live = 0;
+    var e = SpParser::parse("SELECT (STRLEN(CONCAT(UCASE(\"abc\"), LCASE(\"DEF\"))) AS ?x) { FILTER EXISTS { VALUES ?z { 1 2 3 } } }").projection!![0].expr!!;
+    Assert::equals(SpEngine::value(e, Map<String, String> {}, ctx), "\"6\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+    Assert::equals(wide.live, 0);
+    // the text of the response and the arrays of an update are counted (see also engine_bounds_and_correctness_test.gcl)
+    var limits = hr_limits(60, 0);
+    var answer = SpEngine::answer_within("SELECT ?s ?l { GRAPH <t:g> { ?s <t:label> ?l } }", false, null, null, limits);
+    var before = limits.made;
+    var written = SpWriter::write_within(answer, SpWriter::JSON, "", limits);
+    Assert::isTrue(limits.made - before >= written.size() - 100);
+    var updating = hr_limits(60, 0);
+    SpUpdater::run_within("INSERT { GRAPH <t:w> { ?s <t:seen> ?l } } WHERE { GRAPH <t:g> { ?s <t:label> ?l } }", false, "m", null, null, updating);
+    Assert::isTrue(updating.made > 2000 * 30);
+    var refused = "";
+    try {
+        SpUpdater::run_within("INSERT { GRAPH <t:w> { ?s <t:again> ?l } } WHERE { GRAPH <t:g> { ?s <t:label> ?l } }", false, "m", null, null, hr_limits(60, updating.peak / 2));
+    } catch (e) {
+        refused = e.message ?? "";
+    }
+    hr_clean();
+    Assert::isTrue(refused.startsWith("execution: limit exceeded") && refused.contains("TRIPLESTORE_QUERY_MEMORY_MAX_MIB"));
+}
+
+/// Asserts that a costly query returns under a deadline of one second. Returns "" when it does.
+fn hr_timed(label: String, query: String): String {
+    var limits = SpLimits::of(1, 0);
+    limits.made_max = 0;
+    var t0 = time::now().to(DurationUnit::milliseconds);
+    var answer = hr_run(query, limits);
+    var spent = time::now().to(DurationUnit::milliseconds) - t0;
+    println("held resources, duration, ${label}: ${spent} ms: ${answer.slice(0, 60)}");
+    if (spent > 2000) {
+        return "${label}: ${spent} ms under a deadline of 1 s";
+    }
+    // (a query that ends before the deadline returns too: only a refusal other than the deadline's is a fault, apart
+    // from the refusal of a computed IRI beyond the IRI bound, which returns too)
+    if (answer.startsWith("ERR") && !answer.startsWith("ERR execution: deadline exceeded") && !answer.startsWith("ERR ${NTriples::IRI_TOO_LONG}")) {
+        return "${label}: refused for a reason other than the deadline: ${answer.slice(0, 120)}";
+    }
+    return "";
+}
+
+@test
+fn test_every_function_that_reads_a_value_counts_its_work() {
+    // each function on a value of 512 KiB, over 2,000 rows: tens of seconds without the clock
+    var rows = "${hr_doubling(19)} BIND(CONCAT(?t18, \"b\", ?t18) AS ?u) VALUES ?i { ${hr_values(2000)} }";
+    var calls = ["STRLEN(?t19) > 0", "STRLEN(SUBSTR(?t19, 2)) > 0", "STRLEN(SUBSTR(SUBSTR(SUBSTR(SUBSTR(?t19, 2), 2), 2), 2)) > 0", "STRLEN(UCASE(?t19)) > 0", "STRLEN(LCASE(?t19)) > 0",
+        "CONTAINS(?t19, \"b\")", "STRSTARTS(?t19, ?t18)", "STRENDS(?t19, ?t18)", "STRLEN(STRBEFORE(?u, \"b\")) > 0", "STRLEN(STRAFTER(?u, \"b\")) > 0",
+        "STRLEN(ENCODE_FOR_URI(?t18)) > 0", "STRLEN(MD5(?t19)) > 0", "STRLEN(SHA1(?t19)) > 0", "STRLEN(SHA256(?t19)) > 0", "STRLEN(STR(?t19)) > 0",
+        "STRLEN(CONCAT(?t18, ?t18)) > 0", "REGEX(?t19, \"b\")", "REGEX(?t19, \"^a+$\")", "STRLEN(REPLACE(?t19, \"b\", \"c\")) > 0", "STRLEN(REPLACE(?u, \"b\", \"c\")) > 0",
+        "?t19 = ?u", "?t19 != ?u", "?t19 < ?u", "?t19 >= ?u", "sameTerm(?t19, ?u)", "?t19 IN (?u, ?u, ?u)", "?u NOT IN (?t19, ?t19)",
+        "STRLEN(IF(?i > 0, ?t19, ?u)) > 0", "STRLEN(COALESCE(?nothing, ?t19)) > 0", "LANGMATCHES(LANG(STRLANG(?t19, \"fr\")), \"fr\")", "DATATYPE(STRDT(?t19, <e:type>)) = <e:type>",
+        "isLiteral(?t19) && STRLEN(?t19) > 0 && CONTAINS(?t19, \"a\")", "<urn:greycat:contains>(?t19, \"b\")", "<http://www.w3.org/2001/XMLSchema#string>(?t19) = ?t19",
+        "!BOUND(?nothing) && isIRI(IRI(CONCAT(\"e:\", ?t18)))"];
+    var failures = Array<String> {};
+    for (_, call in calls) {
+        failures.add(hr_timed("FILTER(${call})", "SELECT (COUNT(*) AS ?c) { ${rows} FILTER(${call}) }"));
+    }
+    for (_, failure in failures) {
+        Assert::equals(failure, "");
+    }
+}
+
+@test
+fn test_every_loop_over_solutions_or_values_counts_its_work() {
+    hr_clean();
+    hr_data(1500);
+    var big = "${hr_doubling(19)} VALUES ?i { ${hr_values(2000)} }";
+    var many = "VALUES ?a { ${hr_values(1000)} } VALUES ?b { ${hr_values(100)} }";
+    var words = "{ SELECT (GROUP_CONCAT(CONCAT(STR(?a), \"x\", STR(?b)); separator=\" \") AS ?v) { VALUES ?a { ${hr_values(300)} } VALUES ?b { ${hr_values(300)} } } }";
+    var counts = Buffer {};
+    for (var i = 0; i < 500; i++) {
+        counts.add("(COUNT(DISTINCT *) AS ?c${i}) ");
+    }
+    var collection = Buffer {};
+    for (var i = 0; i < 6000; i++) {
+        collection.add("${i} ");
+    }
+    var failures = Array<String> {};
+    // comparing large values: aggregates, ordering, keys
+    failures.add(hr_timed("MIN of large values", "SELECT (STRLEN(MIN(?t19)) AS ?m) { ${big} }"));
+    failures.add(hr_timed("MAX of large values", "SELECT (STRLEN(MAX(?t19)) AS ?m) { ${big} }"));
+    failures.add(hr_timed("COUNT(DISTINCT) of large values", "SELECT (COUNT(DISTINCT ?t19) AS ?m) { ${big} }"));
+    failures.add(hr_timed("GROUP_CONCAT(DISTINCT) of large values", "SELECT (STRLEN(GROUP_CONCAT(DISTINCT ?t19)) AS ?m) { ${big} }"));
+    failures.add(hr_timed("ORDER BY of large values", "SELECT ?i { ${big} } ORDER BY ?t19 ?i"));
+    failures.add(hr_timed("ORDER BY of a CONSTRUCT", "CONSTRUCT { <t:s> <t:p> ?i } WHERE { ${big} } ORDER BY ?t19 ?i"));
+    failures.add(hr_timed("DISTINCT of large values", "SELECT DISTINCT ?t19 ?i { ${big} }"));
+    failures.add(hr_timed("GROUP BY of large values", "SELECT ?i (COUNT(*) AS ?c) { ${big} } GROUP BY ?t19 ?i"));
+    failures.add(hr_timed("COUNT(DISTINCT *) of large values", "SELECT (COUNT(DISTINCT *) AS ?c) { ${big} }"));
+    // reading a group, a table, a list again
+    failures.add(hr_timed("500 COUNT(DISTINCT *) over 100,000 solutions", "SELECT ${counts.toString()} { ${many} }"));
+    failures.add(hr_timed("500 SUM over 100,000 solutions", "SELECT ${counts.toString().replace("COUNT(DISTINCT *)", "SUM(?a)")} { ${many} }"));
+    failures.add(hr_timed("word search in a value of 90,000 words, 2,000 times", "SELECT (COUNT(*) AS ?c) { ${words} VALUES ?i { ${hr_values(2000)} } FILTER(<urn:greycat:contains>(?v, ?v)) }"));
+    failures.add(hr_timed("ordering of 3,000,000 rows", "SELECT ?a { VALUES ?a { ${hr_values(1500)} } VALUES ?b { ${hr_values(2000)} } } ORDER BY DESC(?b) ?a"));
+    failures.add(hr_timed("MINUS of 3,000 by 3,000", "SELECT (COUNT(*) AS ?c) { VALUES ?a { ${hr_values(3000)} } MINUS { VALUES ?b { ${hr_values(3000)} } } }"));
+    failures.add(hr_timed("join of 3,000 by 3,000", "SELECT (COUNT(*) AS ?c) { VALUES ?a { ${hr_values(3000)} } { VALUES ?b { ${hr_values(3000)} } FILTER(?b >= 0) } FILTER(?a = ?b) }"));
+    failures.add(hr_timed("EXISTS per row", "SELECT (COUNT(*) AS ?c) { ${many} FILTER NOT EXISTS { VALUES ?z { ${hr_values(200)} } FILTER(?z = -1) } }"));
+    failures.add(hr_timed("collection of 6,000 elements: choice of the pattern", "SELECT * { GRAPH <t:g> { ?l <t:list> (${collection.toString()}) } }"));
+    failures.add(hr_timed("star path between every pair", "SELECT (COUNT(*) AS ?c) { GRAPH <t:g> { ?x <t:next>* ?y } }"));
+    failures.add(hr_timed("path as a sequence of star paths", "SELECT (COUNT(*) AS ?c) { GRAPH <t:g> { ?x <t:next>+/<t:next>+ ?y } }"));
+    failures.add(hr_timed("CONSTRUCT template", "CONSTRUCT { [] <t:p0> ?a ; <t:p1> ?b ; <t:p2> ?a ; <t:p3> ?b } WHERE { VALUES ?a { ${hr_values(1500)} } VALUES ?b { ${hr_values(2000)} } }"));
+    hr_clean();
+    for (_, failure in failures) {
+        Assert::equals(failure, "");
+    }
+}

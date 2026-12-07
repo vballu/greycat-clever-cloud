@@ -1,0 +1,5 @@
+[tools]
+# the version that scripts/platform/verify_on_platform.sh installs (UV_VERSION), checked by tests/test_guard.py
+# python: the version of scripts/verify.sh (PYTHON_VERSION), checked by tests/test_guard.py
+uv ="0.13.10"
+python = "3.15"

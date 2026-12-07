@@ -1,0 +1,547 @@
+/// Tests of the graph model.
+
+fn rows(graph: String, s: String?, p: String?, o: String?): Array<TripleRow> {
+    return match(graph, s, p, o, 0, 1000).rows;
+}
+
+fn nantes(name: String, threshold: int): Graph {
+    var g = Graph::get_or_create(name, threshold, 20, null, 4).resolve();
+    Assert::isTrue(g.add("<e:Nantes>", "<e:label>", "\"Nantes\"@fr"));
+    Assert::isTrue(g.add("<e:Nantes>", "<e:label>", "\"Naoned\"@br"));
+    Assert::isTrue(g.add("<e:Nantes>", "<e:comment>", "\"Nantes est une commune de l'ouest de la France.\"@fr"));
+    Assert::isTrue(g.add("<e:Nantes>", "<e:country>", "<e:France>"));
+    Assert::isTrue(g.add("<e:Nantes>", "<e:type>", "<e:City>"));
+    Assert::isTrue(g.add("<e:Paris>", "<e:country>", "<e:France>"));
+    Assert::isTrue(g.add("<e:Paris>", "<e:type>", "<e:City>"));
+    Assert::isTrue(g.add("<e:France>", "<e:type>", "<e:Country>"));
+    Assert::isTrue(g.add("<e:France>", "<e:capital>", "<e:Paris>"));
+    Assert::isTrue(g.add("<e:country>", "<e:range>", "<e:Country>"));
+    return g;
+}
+
+/// Tidies every district of a graph, as the tidying task does step by step.
+fn tidy_all(g: Graph): int {
+    var total = 0;
+    var n = g.tidy_next();
+    while (n > 0) {
+        total = total + n;
+        n = g.tidy_next();
+    }
+    return total;
+}
+
+/// `Graph::drawn`, drawn 1,000 times in a row in one task: every number differs, from 1 to 2^48. `Random {}` without a
+/// seed, seeded by the clock, gives the same value to two draws in the same microsecond.
+@test
+fn test_drawn_numbers_all_differ_and_stay_between_1_and_2_to_the_48() {
+    var seen = Map<int, bool> {};
+    for (var i = 0; i < 1000; i++) {
+        var n = Graph::drawn();
+        Assert::isTrue(n >= 1 && n <= 281474976710656);
+        seen.set(n, true);
+    }
+    Assert::equals(seen.size(), 1000);
+}
+
+@test
+fn test_one_node_per_resource_whatever_its_position() {
+    var g = nantes("m_roles", 0);
+    // 5 things and 6 relations: France is subject and object, country is predicate and subject
+    Assert::equals(g.resource_count(), 11);
+    Assert::equals(g.triples, 10);
+    Assert::equals(g.values, 3);
+    Assert::equals(g.links, 7);
+    var france = g.find("<e:France>")!!.resolve();
+    Assert::equals(france.out_count(), 2);
+    Assert::equals(france.in_count(), 0);
+    Assert::equals(tidy_all(g), 7);
+    Assert::equals(france.in_count(), 2);
+    var country = g.find("<e:country>")!!.resolve();
+    Assert::equals(country.out_count(), 1);
+}
+
+@test
+fn test_a_triple_is_stored_once() {
+    var g = nantes("m_twice", 0);
+    Assert::isFalse(g.add("<e:Nantes>", "<e:label>", "\"Nantes\"@fr"));
+    Assert::isFalse(g.add("<e:Nantes>", "<e:comment>", "\"Nantes est une commune de l'ouest de la France.\"@fr"));
+    Assert::isFalse(g.add("<e:Nantes>", "<e:country>", "<e:France>"));
+    Assert::isFalse(g.add("<e:France>", "<e:capital>", "<e:Paris>"));
+    Assert::equals(g.triples, 10);
+    // same text, another language or another predicate: another triple
+    Assert::isTrue(g.add("<e:Nantes>", "<e:label>", "\"Nantes\"@en"));
+    Assert::isTrue(g.add("<e:Nantes>", "<e:name>", "\"Nantes\"@fr"));
+    Assert::isTrue(g.add("<e:Nantes>", "<e:twin>", "<e:Nantes>"));
+    Assert::isFalse(g.add("<e:Nantes>", "<e:twin>", "<e:Nantes>"));
+    Assert::equals(g.triples, 13);
+}
+
+@test
+fn test_long_literal_lives_in_its_own_node() {
+    var g = nantes("m_content", 0);
+    var values = g.find("<e:Nantes>")!!.resolve().values!!;
+    Assert::equals(values.size(), 3);
+    Assert::isNotNull(values.get(0).text);
+    Assert::isNull(values.get(0).content);
+    Assert::isNull(values.get(2).text);
+    Assert::isNotNull(values.get(2).content);
+    Assert::equals(values.get(2).get(), "\"Nantes est une commune de l'ouest de la France.\"@fr");
+}
+
+@test
+fn test_match_from_the_subject() {
+    nantes("m_subject", 0);
+    Assert::equals(rows("m_subject", "<e:Nantes>", null, null).size(), 5);
+    Assert::equals(rows("m_subject", "<e:Nantes>", "<e:label>", null).size(), 2);
+    var country = rows("m_subject", "<e:Nantes>", "<e:country>", null);
+    Assert::equals(country.size(), 1);
+    Assert::equals(country.get(0).o, "<e:France>");
+    Assert::equals(rows("m_subject", "<e:Nantes>", "<e:country>", "<e:France>").size(), 1);
+    Assert::equals(rows("m_subject", "<e:Nantes>", "<e:country>", "<e:Paris>").size(), 0);
+    Assert::equals(rows("m_subject", "<e:Nantes>", null, "\"Naoned\"@br").size(), 1);
+    Assert::equals(rows("m_subject", "<e:Nantes>", "<e:comment>", null).get(0).o, "\"Nantes est une commune de l'ouest de la France.\"@fr");
+    Assert::equals(rows("m_subject", "<e:Unknown>", null, null).size(), 0);
+    Assert::equals(rows("m_subject", "<e:Nantes>", "<e:unknown>", null).size(), 0);
+}
+
+@test
+fn test_match_from_the_object() {
+    tidy_all(nantes("m_object", 0));
+    var in_france = rows("m_object", null, "<e:country>", "<e:France>");
+    Assert::equals(in_france.size(), 2);
+    Assert::equals(in_france.get(0).s, "<e:Nantes>");
+    Assert::equals(in_france.get(1).s, "<e:Paris>");
+    Assert::equals(rows("m_object", null, null, "<e:Paris>").size(), 1);
+    Assert::equals(rows("m_object", null, "<e:type>", "<e:City>").size(), 2);
+    Assert::equals(rows("m_object", null, null, "<e:Country>").size(), 2);
+}
+
+@test
+fn test_match_without_a_starting_resource_reads_everything() {
+    nantes("m_scan", 0);
+    Assert::equals(rows("m_scan", null, null, null).size(), 10);
+    Assert::equals(rows("m_scan", null, "<e:type>", null).size(), 3);
+    Assert::equals(rows("m_scan", null, "<e:label>", "\"Nantes\"@fr").size(), 1);
+    Assert::equals(rows("m_scan", null, null, "\"Naoned\"@br").get(0).s, "<e:Nantes>");
+}
+
+@test
+fn test_match_pages() {
+    nantes("m_pages", 0);
+    var first = match("m_pages", null, null, null, 0, 4);
+    Assert::equals(first.rows.size(), 4);
+    Assert::equals(first.next, 4);
+    var second = match("m_pages", null, null, null, 4, 4);
+    Assert::equals(second.rows.size(), 4);
+    var last = match("m_pages", null, null, null, 8, 4);
+    Assert::equals(last.rows.size(), 2);
+    Assert::isNull(last.next);
+}
+
+@test
+fn test_links_stay_inside_the_resource_below_the_threshold() {
+    var g = nantes("m_inside", 3);
+    tidy_all(g);
+    var france = g.find("<e:France>")!!.resolve();
+    Assert::isNull(france.in_list);
+    Assert::equals(france.in!!.size(), 2);
+    Assert::isNull(france.out_list);
+}
+
+@test
+fn test_links_move_to_a_list_at_the_threshold_and_answers_do_not_change() {
+    var g = nantes("m_spill", 3);
+    for (var i = 0; i < 10; i++) {
+        Assert::isTrue(g.add("<e:town${i}>", "<e:country>", "<e:France>"));
+    }
+    tidy_all(g);
+    var france = g.find("<e:France>")!!.resolve();
+    Assert::isNull(france.in);
+    Assert::equals(france.in_list!!.size(), 12);
+    Assert::equals(france.in_count(), 12);
+    Assert::equals(rows("m_spill", null, "<e:country>", "<e:France>").size(), 12);
+    Assert::isFalse(g.add("<e:town3>", "<e:country>", "<e:France>"));
+    Assert::isFalse(g.add("<e:Nantes>", "<e:country>", "<e:France>"));
+    // the same data with every link in a list from the start gives the same responses
+    var a = nantes("m_always", 0);
+    for (var i = 0; i < 10; i++) {
+        a.add("<e:town${i}>", "<e:country>", "<e:France>");
+    }
+    tidy_all(a);
+    Assert::isNull(a.find("<e:Nantes>")!!.resolve().out);
+    Assert::equals(rows("m_always", null, "<e:country>", "<e:France>").size(), 12);
+    Assert::equals(rows("m_always", "<e:Nantes>", null, null).size(), rows("m_spill", "<e:Nantes>", null, null).size());
+    Assert::equals(a.triples, g.triples);
+}
+
+fn refused(s: String?, p: String?, o: String?): bool {
+    try {
+        match("m_terms", s, p, o, 0, 10);
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+@test
+fn test_a_search_puts_its_terms_in_canonical_form() {
+    ingest("m_terms", ["<http://example.org/s> <http://example.org/p> \"chat\"@FR .", "<http://example.org/s> <http://example.org/p> \"x\"^^<http://www.w3.org/2001/XMLSchema#string> ."]);
+    Assert::equals(rows("m_terms", "<http://example.org/\\u0073>", null, null).size(), 2);
+    Assert::equals(rows("m_terms", null, null, "\"chat\"@FR").size(), 1);
+    Assert::equals(rows("m_terms", null, null, "\"chat\"@fr").size(), 1);
+    Assert::equals(rows("m_terms", "<http://example.org/s>", "<http://example.org/p>", "\"x\"^^<http://www.w3.org/2001/XMLSchema#string>").size(), 1);
+    Assert::equals(rows("m_terms", "<http://example.org/s>", "<http://example.org/p>", "\"x\"").size(), 1);
+}
+
+@test
+fn test_a_malformed_term_is_refused_not_answered_with_nothing() {
+    Assert::isTrue(refused("http://example.org/s", null, null));
+    Assert::isTrue(refused("<http://example.org/s", null, null));
+    Assert::isTrue(refused("<relative>", null, null));
+    Assert::isTrue(refused("<http://example.org/s> extra", null, null));
+    Assert::isTrue(refused("\"text\"", null, null));
+    Assert::isTrue(refused(null, "_:b", null));
+    Assert::isTrue(refused(null, "\"p\"", null));
+    Assert::isTrue(refused(null, null, "\"unterminated"));
+    Assert::isTrue(refused(null, null, ""));
+    Assert::isFalse(refused("<http://example.org/unknown>", "<http://example.org/p>", "\"x\"@fr"));
+}
+
+@test
+fn test_canonical_form_is_stable() {
+    for (_, t in ["<http://example.org/é>", "_:b1", "\"a\\tb \\\" c\"@fr", "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"]) {
+        var once = NTriples::term(t);
+        Assert::equals(NTriples::term(once), once);
+    }
+}
+
+@test
+fn test_exact_keys_keep_case_and_host_apart() {
+    var g = Graph::get_or_create("m_exact", 0, 256, null, 100).resolve();
+    g.add("<http://example.org/Nantes>", "<http://example.org/p>", "<http://example.org/x>");
+    g.add("<http://example.org/nantes>", "<http://example.org/p>", "<http://example.org/x>");
+    g.add("<HTTP://EXAMPLE.org/Nantes>", "<http://example.org/p>", "<http://example.org/x>");
+    Assert::equals(g.resource_count(), 5);
+    Assert::equals(rows("m_exact", "<http://example.org/Nantes>", null, null).size(), 1);
+}
+
+@test
+fn test_host_lowercase_keys_join_scheme_and_host_only() {
+    var g = Graph::get_or_create("m_host", 0, 256, KeyMode::host_lowercase, 100).resolve();
+    Assert::isTrue(g.add("<http://example.org/Nantes>", "<http://example.org/p>", "<http://example.org/x>"));
+    Assert::isFalse(g.add("<HTTP://EXAMPLE.ORG/Nantes>", "<http://example.org/p>", "<http://example.org/x>"));
+    Assert::isTrue(g.add("<http://example.org/nantes>", "<http://example.org/p>", "<http://example.org/x>"));
+    Assert::isTrue(g.add("<URN:Isbn:X>", "<http://example.org/p>", "<urn:Isbn:x>"));
+    Assert::equals(g.key("<HTTP://EXAMPLE.ORG>"), "<http://example.org>");
+    Assert::equals(g.key("<URN:Isbn:X>"), "<urn:Isbn:X>");
+    Assert::equals(g.key("_:B1"), "_:B1");
+    var found = rows("m_host", "<http://EXAMPLE.org/Nantes>", null, null);
+    Assert::equals(found.size(), 1);
+    // the resource keeps the term it was first seen with
+    Assert::equals(found.get(0).s, "<http://example.org/Nantes>");
+}
+
+@test
+fn test_folded_keys_ignore_case_and_unicode_forms() {
+    var s = create_graph("m_folded", 0, 256, "folded", null);
+    Assert::equals(s.key_mode, "folded");
+    var g = Graph::by_name("m_folded")!!.resolve();
+    Assert::isTrue(g.add("<http://example.org/Préfecture>", "<http://example.org/p>", "<http://example.org/x>"));
+    Assert::isFalse(g.add("<http://example.org/PRÉFECTURE>", "<http://example.org/p>", "<http://example.org/x>"));
+    Assert::isFalse(g.add("<http://example.org/Pre\u0301fecture>", "<http://example.org/P>", "<http://example.org/X>"));
+    Assert::equals(g.resource_count(), 3);
+    Assert::equals(rows("m_folded", "<http://example.org/préfecture>", null, null).get(0).s, "<http://example.org/Préfecture>");
+}
+
+@test
+fn test_create_graph_refuses_an_unknown_key_mode() {
+    var thrown = false;
+    try {
+        create_graph("m_badmode", 0, 256, "other", null);
+    } catch {
+        thrown = true;
+    }
+    Assert::isTrue(thrown);
+    Assert::equals(create_graph("m_default", 0, 256, null, null).key_mode, "exact");
+}
+
+@test
+fn test_receiving_writes_the_subject_side_and_queues_the_incoming_links() {
+    var g = nantes("m_receive", 0);
+    // everything about a subject can be read at once
+    Assert::equals(rows("m_receive", "<e:Nantes>", null, null).size(), 5);
+    Assert::equals(rows("m_receive", null, null, null).size(), 10);
+    // the 7 links wait, each in the queue of the district of its target
+    Assert::equals(g.waiting(), 7);
+    Assert::equals(g.tidied, 0);
+    Assert::equals(g.find("<e:France>")!!.resolve().in_count(), 0);
+    // a pattern read from its object also reads the links still queued: the response is complete
+    var page = match("m_receive", null, "<e:country>", "<e:France>", 0, 10);
+    Assert::equals(page.rows.size(), 2);
+    Assert::isNull(page.next);
+    Assert::equals(match("m_receive", null, null, "<e:France>", 0, 10).rows.size(), 2);
+    Assert::equals(match("m_receive", null, "<e:absent>", "<e:France>", 0, 10).rows.size(), 0);
+    // page by page, over what is queued
+    var first = match("m_receive", null, null, "<e:France>", 0, 1);
+    Assert::equals(first.rows.size(), 1);
+    Assert::equals(first.next, 1);
+    Assert::equals(match("m_receive", null, null, "<e:France>", 1, 1).rows.size(), 1);
+}
+
+@test
+fn test_districts_follow_the_creation_order_of_resources() {
+    var g = nantes("m_districts", 0);
+    // 11 resources, 4 per district: 3 districts
+    Assert::equals(g.district(0), 0);
+    Assert::equals(g.district(3), 0);
+    Assert::equals(g.district(4), 1);
+    Assert::equals(g.district(10), 2);
+    Assert::equals(g.lookup("<e:Nantes>")!!.seq, 0);
+    Assert::equals(g.lookup("<e:label>")!!.seq, 1);
+    Assert::equals(g.next_seq, 11);
+    // the next resource takes the next number
+    g.add("<e:Brest>", "<e:label>", "\"Brest\"@fr");
+    Assert::equals(g.lookup("<e:Brest>")!!.seq, 11);
+    Assert::equals(g.next_seq, 12);
+    Assert::isTrue(g.pending.size() > 1);
+    var queued = 0;
+    for (_, queue in g.pending) {
+        queued = queued + queue.size();
+    }
+    Assert::equals(queued, 7);
+}
+
+@test
+fn test_tidying_writes_one_district_at_a_time_until_nothing_waits() {
+    var g = nantes("m_tidy", 0);
+    var steps = 0;
+    var written = 0;
+    var n = g.tidy_next();
+    while (n > 0) {
+        steps = steps + 1;
+        written = written + n;
+        Assert::equals(g.waiting(), 7 - written);
+        n = g.tidy_next();
+    }
+    Assert::isTrue(steps > 1);
+    Assert::equals(written, 7);
+    Assert::equals(g.tidied, 7);
+    Assert::equals(g.waiting(), 0);
+    Assert::equals(g.tidy_next(), 0);
+    var page = match("m_tidy", null, "<e:country>", "<e:France>", 0, 10);
+    Assert::equals(page.rows.size(), 2);
+    Assert::isNull(page.next);
+    // every link can now be read from both ends
+    Assert::equals(g.links, g.tidied);
+    Assert::equals(rows("m_tidy", null, null, "<e:Paris>").get(0).s, "<e:France>");
+}
+
+@test
+fn test_a_duplicate_is_refused_before_and_after_tidying() {
+    var g = nantes("m_dup", 0);
+    Assert::isFalse(g.add("<e:Paris>", "<e:country>", "<e:France>"));
+    Assert::equals(g.waiting(), 7);
+    tidy_all(g);
+    Assert::isFalse(g.add("<e:Paris>", "<e:country>", "<e:France>"));
+    Assert::equals(g.waiting(), 0);
+    Assert::isTrue(g.add("<e:Lyon>", "<e:country>", "<e:France>"));
+    Assert::equals(g.waiting(), 1);
+    tidy_all(g);
+    Assert::equals(g.find("<e:France>")!!.resolve().in_count(), 3);
+}
+
+@test
+fn test_the_tidying_task_leaves_a_loading_graph_alone() {
+    begin_load("m_loading");
+    ingest("m_loading", ["<e:Nantes> <e:country> <e:France> .", "<e:Paris> <e:country> <e:France> ."]);
+    Assert::isTrue(stats("m_loading")!!.loading);
+    Assert::equals(stats("m_loading")!!.pending, 2);
+    var waiting = stats("m_loading")!!.pending;
+    // steps of the task: other graphs may be tidied, this one must not
+    for (var i = 0; i < 50; i++) {
+        tidy_step();
+    }
+    Assert::equals(stats("m_loading")!!.pending, waiting);
+    var after = end_load("m_loading");
+    Assert::isFalse(after.loading);
+    for (var i = 0; i < 200; i++) {
+        tidy_step();
+    }
+    Assert::equals(stats("m_loading")!!.pending, 0);
+    Assert::equals(stats("m_loading")!!.tidied, 2);
+    Assert::equals(rows("m_loading", null, null, "<e:France>").size(), 2);
+}
+
+@test
+fn test_tidy_can_be_asked_for_one_graph() {
+    ingest("m_tidy_api", ["<e:a> <e:p> <e:b> .", "<e:c> <e:p> <e:b> ."]);
+    Assert::equals(stats("m_tidy_api")!!.pending, 2);
+    Assert::equals(tidy("m_tidy_api"), 2);
+    Assert::equals(tidy("m_tidy_api"), 0);
+    Assert::equals(tidy("m_unknown_graph"), 0);
+}
+
+@test
+fn test_has_incoming_tells_whether_a_link_is_readable_from_its_object() {
+    var g = nantes("m_incoming", 0);
+    Assert::equals(has_incoming("m_incoming", "<e:Nantes>", "<e:country>", "<e:France>", 100), false);
+    tidy_all(g);
+    Assert::equals(has_incoming("m_incoming", "<e:Nantes>", "<e:country>", "<e:France>", 100), true);
+    Assert::equals(has_incoming("m_incoming", "<e:Nantes>", "<e:capital>", "<e:France>", 100), false);
+    Assert::equals(has_incoming("m_incoming", "<e:Unknown>", "<e:country>", "<e:France>", 100), false);
+    Assert::isNull(has_incoming("m_incoming", "<e:Nantes>", "<e:country>", "<e:France>", 1));
+}
+
+@test
+fn test_a_subject_with_very_many_links_and_literals_keeps_refusing_duplicates() {
+    var g = Graph::get_or_create("m_hub", 0, 256, null, 1000).resolve();
+    var cache = SubjectCache::new();
+    for (var i = 0; i < 300; i++) {
+        Assert::isTrue(g.add_cached("<e:hub>", "<e:p>", "<e:t${i}>", cache));
+        Assert::isTrue(g.add_cached("<e:hub>", "<e:label>", "\"text ${i}\"", cache));
+    }
+    Assert::equals(g.triples, 600);
+    // duplicates, below and above the size from which the cache is used
+    Assert::isFalse(g.add_cached("<e:hub>", "<e:p>", "<e:t3>", cache));
+    Assert::isFalse(g.add_cached("<e:hub>", "<e:p>", "<e:t250>", cache));
+    Assert::isFalse(g.add_cached("<e:hub>", "<e:label>", "\"text 250\"", cache));
+    // same object under another predicate is another triple
+    Assert::isTrue(g.add_cached("<e:hub>", "<e:q>", "<e:t250>", cache));
+    // another transaction starts with an empty cache and still sees what is stored
+    var later = SubjectCache::new();
+    Assert::isFalse(g.add_cached("<e:hub>", "<e:p>", "<e:t299>", later));
+    Assert::isFalse(g.add_cached("<e:hub>", "<e:label>", "\"text 0\"", later));
+    Assert::isTrue(g.add_cached("<e:hub>", "<e:p>", "<e:new>", later));
+    // without a cache the response is the same
+    Assert::isFalse(g.add("<e:hub>", "<e:p>", "<e:new>"));
+    // the cache follows the subject being loaded
+    Assert::isTrue(g.add_cached("<e:other>", "<e:p>", "<e:t1>", later));
+    Assert::isFalse(g.add_cached("<e:hub>", "<e:p>", "<e:t1>", later));
+    Assert::equals(g.triples, 603);
+    Assert::equals(g.find("<e:hub>")!!.resolve().out_count(), 302);
+}
+
+@test
+fn test_new_terms_wait_in_the_small_dictionary_and_are_found_at_once() {
+    var g = nantes("m_recent", 0);
+    // reception does not write the main dictionary
+    Assert::equals(g.terms.size(), 0);
+    Assert::equals(g.recent_count(), 11);
+    Assert::equals(g.resource_count(), 11);
+    // a waiting term is found: no second node for the same resource
+    Assert::isFalse(g.add("<e:Nantes>", "<e:country>", "<e:France>"));
+    Assert::isTrue(g.add("<e:Lyon>", "<e:country>", "<e:France>"));
+    Assert::equals(g.resource_count(), 12);
+    Assert::equals(rows("m_recent", "<e:Nantes>", null, null).size(), 5);
+    Assert::equals(rows("m_recent", null, null, null).size(), 11);
+}
+
+@test
+fn test_settling_moves_waiting_terms_in_hash_order_slice_by_slice() {
+    var g = nantes("m_settle", 0);
+    Assert::equals(g.settle(4), 4);
+    Assert::equals(g.terms.size(), 4);
+    Assert::equals(g.recent_count(), 7);
+    // the first slice holds the first hashes in order: the main dictionary is filled stretch by stretch
+    var first = Array<int> {};
+    for (k, _ in g.terms) {
+        first.add(k);
+    }
+    for (k, _ in g.recent!!) {
+        Assert::isTrue(first.get(3) < k);
+    }
+    Assert::equals(g.settle(100), 7);
+    Assert::equals(g.settle(100), 0);
+    Assert::equals(g.recent_count(), 0);
+    Assert::equals(g.terms.size(), 11);
+    // nothing changes for the reader, and the creation numbers are kept
+    Assert::equals(g.lookup("<e:Nantes>")!!.seq, 0);
+    Assert::equals(rows("m_settle", "<e:Nantes>", null, null).size(), 5);
+    Assert::isFalse(g.add("<e:Paris>", "<e:country>", "<e:France>"));
+    tidy_all(g);
+    Assert::equals(rows("m_settle", null, "<e:country>", "<e:France>").size(), 2);
+}
+
+@test
+fn test_waiting_terms_move_when_the_small_dictionary_is_full_or_the_load_is_over() {
+    begin_load("m_must");
+    set_recent_max("m_must", 5);
+    ingest("m_must", ["<e:a> <e:p> <e:b> ."]);
+    var g = Graph::by_name("m_must")!!.resolve();
+    Assert::equals(g.recent_count(), 3);
+    Assert::isFalse(g.must_settle());
+    Assert::equals(settle("m_must"), 0);
+    Assert::equals(g.recent_count(), 3);
+    ingest("m_must", ["<e:c> <e:q> <e:d> ."]);
+    Assert::equals(g.recent_count(), 6);
+    Assert::isTrue(g.must_settle());
+    // full: a loader calls settle until nothing has to move
+    Assert::equals(settle("m_must"), 0);
+    Assert::equals(g.recent_count(), 0);
+    Assert::equals(stats("m_must")!!.resources, 6);
+    ingest("m_must", ["<e:e> <e:p> <e:b> ."]);
+    Assert::equals(stats("m_must")!!.recent, 1);
+    Assert::isFalse(g.must_settle());
+    end_load("m_must");
+    Assert::isTrue(g.must_settle());
+    // the tidying task moves the waiting terms first, then writes the incoming links
+    for (var i = 0; i < 20; i++) {
+        tidy_step();
+    }
+    Assert::equals(stats("m_must")!!.recent, 0);
+    Assert::equals(stats("m_must")!!.pending, 0);
+    Assert::equals(rows("m_must", null, "<e:p>", "<e:b>").size(), 2);
+}
+
+/// When keys are loose, the value index does not depend on how the predicate is written.
+@test
+fn test_the_value_index_follows_the_key_of_the_predicate() {
+    var g = Graph::get_or_create("m_host_values", 0, 256, KeyMode::host_lowercase, 100).resolve();
+    Assert::isTrue(g.add("<http://example.org/Nantes>", "<HTTP://EXAMPLE.ORG/label>", "\"Nantes\""));
+    Assert::isTrue(g.add("<http://example.org/Paris>", "<http://example.org/label>", "\"Paris\""));
+    // one predicate, two writings: a search by predicate and literal finds the subject under either
+    Assert::equals(rows("m_host_values", null, "<http://example.org/label>", "\"Nantes\"").size(), 1);
+    Assert::equals(rows("m_host_values", null, "<HTTP://EXAMPLE.ORG/label>", "\"Nantes\"").size(), 1);
+    Assert::equals(rows("m_host_values", null, "<HTTP://EXAMPLE.ORG/label>", "\"Paris\"").size(), 1);
+    Assert::equals(rows("m_host_values", null, null, "\"Nantes\"").size(), 1);
+    // removed under one writing, added again under the other: listed once
+    Assert::isTrue(g.remove("<http://example.org/Nantes>", "<http://example.org/label>", "\"Nantes\""));
+    Assert::equals(rows("m_host_values", null, "<HTTP://EXAMPLE.ORG/label>", "\"Nantes\"").size(), 0);
+    Assert::isTrue(g.add("<http://example.org/Nantes>", "<http://EXAMPLE.org/label>", "\"Nantes\""));
+    Assert::equals(rows("m_host_values", null, "<http://example.org/label>", "\"Nantes\"").size(), 1);
+}
+
+/// The tidying of the incoming links runs in the background. A removal that takes the whole queue of a district at
+/// the same time must not write the same count as the tidying: GreyCat would merge the two, and file links on the
+/// incoming side of triples that are gone. Both transactions write a number of their own in the same field, so
+/// that the second of the two is refused.
+@test
+fn test_a_removal_of_queued_links_and_their_tidying_do_not_write_the_same_thing() {
+    drop_graph("m_tidy_turn");
+    ingest("m_tidy_turn", ["<e:a> <e:p> <e:b> .", "<e:c> <e:p> <e:d> ."]);
+    var g = Graph::by_name("m_tidy_turn")!!.resolve();
+    Assert::equals(g.waiting(), 2);
+    Assert::isTrue(g.tidy_turn == null);
+    // a link whose incoming side is still queued is removed
+    Assert::isTrue(g.remove("<e:a>", "<e:p>", "<e:b>"));
+    var removed = g.tidy_turn;
+    Assert::isTrue(removed != null);
+    // (the removal writes the whole queue of the district first, then takes its link off)
+    Assert::equals(g.waiting(), 0);
+    Assert::equals(g.tidied, 1);
+    Assert::equals(g.lookup("<e:b>")!!.n.resolve().in_count(), 0);
+    Assert::equals(g.lookup("<e:d>")!!.n.resolve().in_count(), 1);
+    // another link is queued, and the queue is tidied
+    Assert::isTrue(g.add("<e:e>", "<e:p>", "<e:f>"));
+    Assert::equals(g.waiting(), 1);
+    Assert::equals(g.tidy_next(), 1);
+    Assert::isTrue(g.tidy_turn != null && g.tidy_turn != removed);
+    var tidied = g.tidy_turn;
+    // a link already filed is removed from the incoming side of its object: no queue is touched
+    Assert::isTrue(g.remove("<e:c>", "<e:p>", "<e:d>"));
+    Assert::isTrue(g.tidy_turn == tidied);
+    Assert::equals(g.lookup("<e:d>")!!.n.resolve().in_count(), 0);
+    Assert::equals(g.waiting(), 0);
+    Assert::equals(g.tidied, 1);
+    drop_graph("m_tidy_turn");
+}

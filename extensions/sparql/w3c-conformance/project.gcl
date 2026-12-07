@@ -1,0 +1,51 @@
+@library("std", "8.4.666-stable");
+@include("../server/src");
+/// The permissions that the exposed functions of ../server/src declare: without them, this project does not compile.
+/// The same as in ../server/project.gcl. The suite calls nothing over HTTP, so it has no roles.
+/// The repository's verification launcher compiles this project (step `conformance-build`, scripts/verify.sh).
+@permission("read", "read the graphs");
+@permission("write", "write data through the SPARQL bridge");
+@permission("load", "load, create, drop and rename graphs");
+@permission("maintenance", "compact the storage");
+@permission("revoke", "revoke a token or reinstate it");
+
+/// The N-Triples check (`check_w3c`): imports each file of data/files (fetch_w3c.py) with the repository's importer,
+/// and writes to results/ what is actually stored, which compare_w3c.py compares with the reference reading.
+
+type FileReport {
+    file: String;
+    lines: int;
+    errors: int;
+    triples: int;
+}
+
+type StoredTriple {
+    file: String;
+    s: String;
+    p: String;
+    o: String;
+}
+
+fn check_w3c() {
+    run_check("./data/files", "./results");
+}
+
+fn run_check(input: String, output: String) {
+    File::mkdir(output);
+    var reports = JsonWriter<FileReport> { path: "${output}/reports.ndjson" };
+    var triples = JsonWriter<StoredTriple> { path: "${output}/triples.ndjson" };
+    var files = File::ls(input, ".nt", false);
+    for (i, f in files) {
+        var name = f.name();
+        // one graph per file, read back through the pattern API, as a SPARQL engine would
+        var res = Loader::import_path(name, f.path, null);
+        var count = 0;
+        for (_, row in match(name, null, null, null, 0, 1000000).rows) {
+            count = count + 1;
+            triples.writeln(StoredTriple { file: name, s: row.s, p: row.p, o: row.o });
+        }
+        reports.writeln(FileReport { file: name, lines: res.lines, errors: res.errors, triples: count });
+    }
+    reports.flush();
+    triples.flush();
+}

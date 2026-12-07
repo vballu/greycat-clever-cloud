@@ -1,0 +1,27 @@
+# Versions
+
+This page is for contributors who release the repository: it gives the versioning rules and the change log.
+
+## Rules
+
+| Rule | Detail |
+|---|---|
+| Tag | `v<major>.<minor>.<patch>`, an annotated tag signed with an SSH key. A published tag never moves. |
+| Major, minor, patch | Major: a new capability or a breaking change. Minor: an addition that breaks nothing. Patch: fixes only. |
+| Scope | One version covers the whole repository. Deploy GreyCat's program, the bridge and the tools of the SPARQL extension from one commit, never while a sorted load runs. |
+| When | After a green full run of `scripts/verify.sh`, with everything committed and merged into `main`. |
+| Change log | Each batch of work adds a line under "Next version"; the section takes its title when the tag is created. |
+
+A version title is `Version <major>`, then the release date for later releases of the same major, then "second release" and so on when the dated title is taken. The full number is on the first line of the section, as the tag.
+
+## Change log
+
+Newest first.
+
+## Version 1
+
+Tag `v1.0.0`.
+
+- Added: the first version. GreyCat on Clever Cloud in one repository: a Linux runtime with an FS Bucket, or a CKE cluster with a Ceph volume, each deployable alone in one command; the hello, metrics and sparql examples; and the SPARQL extension, a SPARQL 1.1 triple store on GreyCat with two engines (Oxigraph inside the bridge, and a native GCL engine), password accounts and Biscuit tokens, federated queries, bulk loading with verification, word search, a write quota per client, backup and restore, and monitoring endpoints. What the triple store does is described in [overview.md](overview.md).
+
+Tested with GreyCat 8.4.666, Explorer 8.4.133, `pyoxigraph` 0.5.13, Rust 1.95 or later and Python 3.15.

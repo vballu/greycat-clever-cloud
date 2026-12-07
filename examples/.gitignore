@@ -1,0 +1,14 @@
+# OpenTofu: providers, modules and state. The state holds every secret of an installation.
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+terraform.tfvars
+
+# Python
+__pycache__/
+.venv/
+.pytest_cache/
+
+# Downloads: data never stays in this repository.
+work/

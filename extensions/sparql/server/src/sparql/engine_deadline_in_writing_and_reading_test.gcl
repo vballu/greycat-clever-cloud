@@ -1,0 +1,295 @@
+// Deadline of the SPARQL engine in GCL while writing and reading: the XML writer and an update read the clock, so does
+// the parsing of a long query, and the scan of a regular expression class is counted.
+// Then the fraction of a second of dates, the variants of the values read as the standard says, the graph <default>
+// written as an IRI, and the rights of an operation refused after a permitted one.
+// Each test of the "duration" and "correctness" parts asserts what the engine must do. It prints what it observes
+// first.
+
+fn deadline_written(query: String, seconds: int, results: String, graph: String): String {
+    try {
+        return SpEngine::written_for(query, false, null, null, SpRights::of(null, null, null, null, false), seconds, 0, results, graph);
+    } catch (e) {
+        return "ERR ${e.message}";
+    }
+}
+fn deadline_value(expr: String): String {
+    var json = deadline_written("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT (${expr} AS ?x) {}", 0, SpWriter::JSON, "");
+    var i = json.indexOfString("\"x\":{");
+    if (i < 0) {
+        return "UNBOUND ${deadline_short(json)}";
+    }
+    return json.slice(i + 4, json.indexOfFrom('}', i) + 1);
+}
+fn deadline_update(text: String, writable: Array<String>?, seconds: int): String {
+    try {
+        update_within(text, false, "m", null, null, null, null, null, null, writable, seconds, 0, false);
+    } catch (e) {
+        return e.message ?? "no message";
+    }
+    return "";
+}
+fn deadline_clean() {
+    for (_, name in graphs()) {
+        if (name == "default" || name.startsWith("<t5:")) {
+            drop_graph(name);
+        }
+    }
+}
+
+// ------------------------------------------------------------------ duration
+
+@test
+fn test_the_xml_writer_reads_the_clock() {
+    // Rows that share a value of 2^18 tabs: `xml_text` reads it again escaped character by escaped character, and
+    // `SpWriter::count` counts its size: at 64 steps per row, whatever its size, the writer would not read the clock.
+    // The test measures no duration: it counts the readings of the clock while 8 such rows are written, under a
+    // deadline far away (`Clock.reads`). The announced rule of the XML writer: the clock is read when the work counted
+    // passes a multiple of 4,096 steps of 256 bytes, at most once per count, and a byte formatted counts eight times
+    // (`SpWriter::xml_counted`). A value of 262,144 bytes is one count of 8,193 steps, which always passes a multiple:
+    // one reading at least per row. At 64 steps per row, 8 rows make 512 steps, and no reading.
+    // The test counts readings rather than comparing the longest time without reading the clock with the time one row
+    // takes: a pause of the process during the write alone would fail such a comparison. It counts 10 readings for
+    // the 8 rows.
+    // Then 80 rows under a deadline of 1 s: the write stops at the deadline. How long it ran without reading the
+    // clock is printed, not asserted.
+    var rights = SpRights::of(null, null, null, null, false);
+    var far = SpEngine::limits_for(rights, 600, 0);
+    var eight = SpEngine::answer_headed("SELECT ?t18 { ${deadline_dbl("\\t", 18)} VALUES ?i { ${deadline_seq(8)} } }", false, null, null, far, "");
+    var before = far.timer().reads ?? 0;
+    SpWriter::write_within(eight, SpWriter::XML, "", far);
+    var reads = (far.timer().reads ?? 0) - before;
+    println("XML writer: XML, 8 rows of 2^18 tabs under a deadline of 600 s: ${reads} readings of the clock");
+    var t0 = deadline_ms();
+    var limits = SpEngine::limits_for(rights, 1, 0);
+    var answer = "";
+    try {
+        answer = SpWriter::write_within(SpEngine::answer_headed("SELECT ?t18 { ${deadline_dbl("\\t", 18)} VALUES ?i { ${deadline_seq(80)} } }", false, null, null, limits, ""), SpWriter::XML, "", limits);
+    } catch (e) {
+        answer = "ERR ${e.message}";
+    }
+    println("XML writer: XML, 80 rows of 2^18 tabs, ${deadline_ms() - t0} ms under a deadline of 1 s, ${limits.silence()} ms at most without reading the clock: ${deadline_short(answer).slice(0, 120)}");
+    var t1 = deadline_ms();
+    var rdf = deadline_written("CONSTRUCT { ?s <http://example.org/p> ?o } WHERE { ${deadline_dbl("\\t", 17)} VALUES ?i { ${deadline_seq(80)} } BIND(IRI(CONCAT(\"http://example.org/s\", STR(?i))) AS ?s) BIND(CONCAT(?t17, STR(?i)) AS ?o) }", 1, "", SpWriter::RDFXML);
+    println("XML writer: RDF/XML, 80 triples of 2^17 tabs, ${deadline_ms() - t1} ms under a deadline of 1 s: ${deadline_short(rdf).slice(0, 120)}");
+    Assert::isTrue(reads >= 8);
+    Assert::isTrue(answer.startsWith("ERR execution: deadline exceeded"));
+}
+
+@test
+fn test_an_update_stops_writing_at_its_deadline() {
+    deadline_clean();
+    // the WHERE ends before the deadline; the writes of 200,000 triples read the clock
+    var t0 = deadline_ms();
+    var told = deadline_update("INSERT { GRAPH <t5:w> { ?x <t5:p> ?b } } WHERE { VALUES ?x { ${deadline_iris(400)} } VALUES ?b { ${deadline_seq(500)} } }", null, 1);
+    var spent = deadline_ms() - t0;
+    var written = count("<t5:w>");
+    println("update: INSERT … WHERE of 200,000 triples, ${spent} ms under a deadline of 1 s, refusal \"${told}\", ${written} triples written");
+    deadline_clean();
+    // INSERT DATA: the parsing of the text and the writes read the clock
+    var b = Buffer {};
+    b.add("INSERT DATA { GRAPH <t5:w> { ");
+    for (var i = 0; i < 150000; i++) {
+        b.add("<t5:s${i}> <t5:p> \"${i}\" . ");
+    }
+    b.add("} }");
+    var t1 = deadline_ms();
+    var told_data = deadline_update(b.toString(), null, 1);
+    var spent_data = deadline_ms() - t1;
+    println("update: INSERT DATA of 150,000 triples, ${spent_data} ms under a deadline of 1 s, refusal \"${told_data}\", ${count("<t5:w>")} triples written");
+    deadline_clean();
+    Assert::isTrue(spent < 2000);
+    Assert::isTrue(spent_data < 2000);
+}
+
+@test
+fn test_reading_a_large_query_stops_at_the_deadline() {
+    // 1,000,000 values in VALUES (6.9 MB of text), LIMIT 0: nothing is evaluated, everything is parsed under the clock
+    var q = "SELECT * { VALUES ?x { ${deadline_seq(1000000)} } } LIMIT 0";
+    var t0 = deadline_ms();
+    var answer = deadline_written(q, 1, SpWriter::JSON, "");
+    var spent = deadline_ms() - t0;
+    var t1 = deadline_ms();
+    var d = "";
+    try {
+        d = SpParser::described(q, false);
+    } catch (e) {
+        d = "ERR ${e.message}";
+    }
+    println("long query: query of ${q.size()} bytes, ${spent} ms under a deadline of 1 s: ${deadline_short(answer).slice(0, 100)}; described ${deadline_ms() - t1} ms");
+    Assert::isTrue(spent < 1500);
+}
+
+@test
+fn test_a_regex_class_scan_is_counted() {
+    // a class of 5,001 ranges repeated over 32,768 characters: `takes` reads the class again at each character, and
+    // the greedy match of `repeat` counts those steps under the clock
+    var t0 = deadline_ms();
+    var answer = deadline_written("SELECT (REGEX(?t15, \"^[${deadline_rep("b", 5000)}a]*$\") AS ?m) { ${deadline_dbl("a", 15)} }", 1, SpWriter::JSON, "");
+    var spent = deadline_ms() - t0;
+    println("regular expression class: REGEX, class of 5,001 ranges over 32,768 characters, ${spent} ms under a deadline of 1 s: ${deadline_short(answer)}");
+    Assert::isTrue(spent < 1500);
+}
+
+// ------------------------------------------------------------------ correctness
+
+@test
+fn test_date_times_keep_their_fraction_of_a_second() {
+    // XML Schema 3.2.7: seconds have as many decimals as one likes; XPath op:dateTime-equal compares the instants.
+    // `moment` keeps them exact: brought down to a float of seconds since 1970, two instants closer than 2.4e-7 s
+    // would be confused.
+    var gt = deadline_value("\"2020-01-01T00:00:00.0000001Z\"^^xsd:dateTime > \"2020-01-01T00:00:00Z\"^^xsd:dateTime");
+    var eq = deadline_value("\"2020-01-01T00:00:00.0000001Z\"^^xsd:dateTime = \"2020-01-01T00:00:00Z\"^^xsd:dateTime");
+    var far = deadline_value("\"1000000000-01-01T00:00:01Z\"^^xsd:dateTime = \"1000000000-01-01T00:00:00Z\"^^xsd:dateTime");
+    var midnight = deadline_value("\"2020-01-01T24:00:00Z\"^^xsd:dateTime = \"2020-01-02T00:00:00Z\"^^xsd:dateTime");
+    var zoned = deadline_value("\"2020-01-01+01:00\"^^xsd:date < \"2020-01-01Z\"^^xsd:date");
+    var negative = deadline_value("\"-0001-12-31T23:59:59Z\"^^xsd:dateTime < \"0000-01-01T00:00:00Z\"^^xsd:dateTime");
+    println("fraction of a second: 1e-7 s later, > ${gt}; = ${eq}; year 1e9, one second apart, = ${far}");
+    println("fraction of a second, neighbouring cases: 24:00:00 = next day ${midnight}; date +01:00 < date Z ${zoned}; -0001 < 0000 ${negative}");
+    Assert::isTrue(gt.contains("\"true\""));
+    Assert::isTrue(eq.contains("\"false\""));
+    Assert::isTrue(far.contains("\"false\""));
+}
+
+@test
+fn test_variants_of_the_values_read_as_the_standard_says() {
+    // variants of the cases from `test_a_backslash_before_a_unicode_escape_is_kept` to
+    // `test_a_hidden_predicate_written_without_brackets_stays_hidden`: what is observed is printed, the differences
+    // are asserted
+    var v5 = deadline_written("SELECT (\"a\\\\u00e9\" AS ?v) (STRLEN(\"\\\\u00e9\") AS ?n) (sameTerm(\"\\\\u00e9\", \"\\u00e9\") AS ?s) (\"\\u001f\" AS ?c) {}", 0, SpWriter::JSON, "");
+    println("backslash, variants: ${v5}");
+    Assert::isTrue(v5.contains("\"s\":{\"type\":\"literal\",\"value\":\"false\""));
+    Assert::isTrue(v5.contains("\"value\":\"6\""));
+    var t6 = deadline_value("IF(\"0\"@en, 1, 0)");
+    var false_fr = deadline_value("IF(\"false\"@fr, 1, 0)");
+    println("truth value, variants: \"0\"@en ${t6}; \"false\"@fr ${false_fr}");
+    Assert::isTrue(t6.contains("\"1\"") && false_fr.contains("\"1\""));
+    var p7 = deadline_value("+\"1\"^^xsd:integer");
+    var plus_iri = deadline_value("+<http://example.org/x>");
+    var minus_text = deadline_value("-\"x\"");
+    var plus_lang = deadline_value("+\"x\"@en");
+    println("unary plus, variants: +1 ${p7}; +<iri> ${plus_iri}; -\"x\" ${minus_text}; +\"x\"@en ${plus_lang}");
+    Assert::isTrue(p7.contains("\"1\""));
+    Assert::isTrue(plus_iri.startsWith("UNBOUND") && minus_text.startsWith("UNBOUND") && plus_lang.startsWith("UNBOUND"));
+    for (_, text in ["1e", "e5", "1.e", ".", "+", "1e+5x", "--1", "1e1.5", "inf", "0x10"]) {
+        var v = deadline_value("xsd:double(\"${text}\")");
+        println("conversion to double, variants: xsd:double(\"${text}\") = ${v}");
+        Assert::isTrue(v.startsWith("UNBOUND"));
+    }
+    for (_, text in [".5", "1.", "+1E3", "-0", "INF", "-INF", "NaN", " 1 "]) {
+        println("conversion to double, neighbouring cases: xsd:double(\"${text}\") = ${deadline_value("xsd:double(\"${text}\")")}");
+    }
+    println("quotient: 10/3 = ${deadline_value("10/3")}; 1/3 = ${deadline_value("1/3")}; 0.000000000000000001/3 = ${deadline_value("0.000000000000000001/3")}; 2/0.000000000000000003 = ${deadline_value("2/0.000000000000000003")}");
+    for (_, form in ["1.0", "1.50", "-0.0", "+1", "01", "1e0", "1E+00"]) {
+        println("form of numbers: STR(${form}) = ${deadline_value("STR(${form})")}; ${form}+0 = ${deadline_value("${form}+0")}");
+    }
+    // like `test_rdfxml_refuses_a_prefix_bound_to_the_xmlns_namespace`: another reserved namespace, and the xml prefix
+    var reserved = deadline_written("CONSTRUCT { <http://example.org/s> <http://www.w3.org/XML/1998/namespacelang> \"v\" } WHERE { }", 0, "", SpWriter::RDFXML);
+    println("reserved prefix, variant: ${deadline_short(reserved).replace("\n", " | ")}");
+    // like `test_a_hidden_predicate_written_without_brackets_stays_hidden`: malformed right predicates
+    for (_, hidden in ["<e:pop", "<e:pop> ", "<>", "<e:p o p>"]) {
+        var told = "";
+        var one = Array<String> {};
+        one.add(hidden);
+        try {
+            told = query_within("SELECT * { ?s ?p ?o } LIMIT 1", true, null, null, null, null, null, one, 0, 0, false);
+        } catch (e) {
+            told = "ERR ${e.message}";
+        }
+        println("hidden predicate, variant: hidden = [\"${hidden}\"]: ${deadline_short(told)}");
+    }
+}
+
+// ------------------------------------------------------------------ description
+
+@test
+fn test_a_graph_named_default_named_or_all_as_an_iri_is_refused_by_the_description_and_the_run() {
+    // `<default>`, `<named>` and `<all>` are relative IRIs, not the keywords DEFAULT, NAMED and ALL: the description
+    // and the run refuse them alike, so that neither takes them for the default graph or for every graph
+    var text = "CLEAR GRAPH <default>";
+    var d = "";
+    try {
+        d = SpParser::described(text, true);
+    } catch (e) {
+        d = "ERR ${e.message}";
+    }
+    var ops = "";
+    try {
+        for (_, op in SpParser::parse_update(text)) {
+            ops = "${ops}${op.kind} ${op.target} ";
+        }
+    } catch (e) {
+        ops = "ERR ${e.message}";
+    }
+    var d2 = "";
+    try {
+        d2 = SpParser::described("INSERT DATA { GRAPH <named> { <t5:a> <t5:b> <t5:c> } } ; DROP GRAPH <all>", true);
+    } catch (e) {
+        d2 = "ERR ${e.message}";
+    }
+    println("description: ${text}: described ${d}; run ${ops}");
+    println("description: <named> and <all>: ${d2}");
+    Assert::equals(d, "ERR relative IRI");
+    Assert::equals(ops, "ERR relative IRI");
+    Assert::equals(d2, "ERR relative IRI");
+}
+
+// ------------------------------------------------------------------ rights
+
+@test
+fn test_an_operation_refused_after_a_permitted_one_refuses_the_request() {
+    deadline_clean();
+    // the first operation writes into a writable graph, the second into another one: the request is refused and the
+    // second graph is not written. The GreyCat transaction of a call rolls back the first operation too; a GCL test
+    // runs on its own thread, where the first operation stays: the rollback of a refused request through GreyCat is
+    // asserted by `test_integration_roles.py`.
+    var told = deadline_update("INSERT DATA { GRAPH <t5:ok> { <t5:a> <t5:b> <t5:c> } } ; INSERT DATA { GRAPH <t5:no> { <t5:a> <t5:b> <t5:c> } }", ["t5:ok"], 0);
+    var written = false;
+    for (_, name in graphs()) {
+        written = written || name == "<t5:no>";
+    }
+    println("rights: refusal \"${told}\"");
+    deadline_clean();
+    Assert::isTrue(told.startsWith("execution: permission denied"));
+    Assert::isFalse(written);
+}
+
+// ------------------------------------------------------------------ helpers
+
+fn deadline_ms(): int {
+    return time::now().to(DurationUnit::milliseconds);
+}
+fn deadline_seq(n: int): String {
+    var b = Buffer {};
+    for (var i = 0; i < n; i++) {
+        b.add("${i} ");
+    }
+    return b.toString();
+}
+fn deadline_dbl(c: String, n: int): String {
+    var b = Buffer {};
+    b.add("BIND(\"${c}\" AS ?t0) ");
+    for (var i = 1; i <= n; i++) {
+        b.add("BIND(CONCAT(?t${i - 1}, ?t${i - 1}) AS ?t${i}) ");
+    }
+    return b.toString();
+}
+fn deadline_short(text: String): String {
+    if (text.size() > 240) {
+        return "${text.slice(0, 240)}... (${text.size()} bytes)";
+    }
+    return text;
+}
+fn deadline_iris(n: int): String {
+    var b = Buffer {};
+    for (var i = 0; i < n; i++) {
+        b.add("<t:s${i}> ");
+    }
+    return b.toString();
+}
+fn deadline_rep(t: String, n: int): String {
+    var b = Buffer {};
+    for (var i = 0; i < n; i++) {
+        b.add(t);
+    }
+    return b.toString();
+}

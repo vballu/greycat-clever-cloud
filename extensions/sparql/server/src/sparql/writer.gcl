@@ -1,0 +1,556 @@
+/// What a query returns, before it is written in a format.
+@volatile
+type SpAnswer {
+    /// "select", "ask" or "graph"
+    form: String;
+    /// the variables returned, in order
+    names: Array<String>;
+    solutions: Array<Map<String, String>>;
+    /// the answer of an ASK
+    truth: bool;
+    /// the graph of a CONSTRUCT or a DESCRIBE, in N-Triples lines
+    graph: String;
+    /// true when `graph` already starts with the content type line: it is returned as it is, without being copied
+    headed: bool;
+}
+
+/// Writes the response of a query in the requested format. GreyCat-native architecture: GreyCat returns the final text
+/// itself, and the bridge converts nothing.
+///
+/// The results formats: SPARQL 1.1 JSON, XML, CSV and TSV.
+/// The graph formats: N-Triples, Turtle (an N-Triples document is a Turtle document) and RDF/XML.
+abstract type SpWriter {
+    static JSON: String = "application/sparql-results+json";
+    static XML: String = "application/sparql-results+xml";
+    static CSV: String = "text/csv";
+    static TSV: String = "text/tab-separated-values";
+    static NTRIPLES: String = "application/n-triples";
+    static TURTLE: String = "text/turtle";
+    static RDFXML: String = "application/rdf+xml";
+    static RDF: String = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+
+    /// The written response: the content type on the first line, then the text.
+    /// `results` is the format wanted for results, `graph` the one wanted for a graph. An empty or unknown format for
+    /// the form of the query is an error that starts with "format:".
+    static fn write(answer: SpAnswer, results: String, graph: String): String {
+        return SpWriter::write_within(answer, results, graph, SpLimits::of(0, 0));
+    }
+
+    /// The same, within the limits of the query: the text written counts in what the query builds, and the clock is
+    /// read during the writing. A response of millions of rows is not written past the deadline nor without a ceiling.
+    static fn write_within(answer: SpAnswer, results: String, graph: String, limits: SpLimits): String {
+        // A single buffer: the content type is written at its head, the response after it. Nothing is copied by a final
+        // concatenation.
+        var b = Buffer {};
+        if (answer.form == "graph") {
+            if (graph == SpWriter::NTRIPLES || graph == SpWriter::TURTLE) {
+                if (answer.headed) {
+                    // the graph was built with its first line (`SpEngine::graph_headed`): it is returned as it is
+                    return answer.graph;
+                }
+                b.add("${graph}\n");
+                b.add(answer.graph);
+                SpWriter::count(b, 0, limits);
+                return b.toString();
+            }
+            if (graph == SpWriter::RDFXML) {
+                b.add("${graph}\n");
+                SpWriter::rdfxml_into(answer.graph, limits, b);
+                return b.toString();
+            }
+            throw "format: no graph format accepted for this query (${SpWriter::NTRIPLES}, ${SpWriter::TURTLE}, ${SpWriter::RDFXML})";
+        }
+        if (results == SpWriter::JSON) {
+            b.add("${results}\n");
+            SpWriter::json_into(answer, limits, b);
+            return b.toString();
+        }
+        if (results == SpWriter::XML) {
+            b.add("${results}\n");
+            SpWriter::xml_into(answer, limits, b);
+            return b.toString();
+        }
+        if (results == SpWriter::CSV) {
+            b.add("${results}\n");
+            SpWriter::csv_into(answer, limits, b);
+            return b.toString();
+        }
+        if (results == SpWriter::TSV) {
+            b.add("${results}\n");
+            SpWriter::tsv_into(answer, limits, b);
+            return b.toString();
+        }
+        throw "format: no results format accepted for this query (${SpWriter::JSON}, ${SpWriter::XML}, ${SpWriter::CSV}, ${SpWriter::TSV})";
+    }
+
+    /// Counts what a writer has just added to its text, row after row: in what the query builds, and as work, so that
+    /// the clock is read. Returns the size of the text, for the next count.
+    ///
+    /// The work is counted by the bytes written, not per row: a one-megabyte row counts as one megabyte. The text is
+    /// counted as many times as it is held (`SpLimits::WRITTEN`), and its size is checked against the ceiling of a
+    /// response while it is being written.
+    static fn count(b: Buffer, before: int, limits: SpLimits): int {
+        var now = b.size();
+        if (limits.answer_max > 0 && now > limits.answer_max) {
+            throw "execution: limit exceeded: the response is larger than ${limits.answer_max} bytes (TRIPLESTORE_RESPONSE_MAX_MIB). Ask for fewer rows (LIMIT), or raise the ceiling.";
+        }
+        limits.spend((now - before) * SpLimits::WRITTEN);
+        limits.toil(now - before);
+        return now;
+    }
+
+    /// A text formatted for XML, its work counted: the formatting reads the text again from one escaped character to
+    /// the next, which costs far more than a copy when the value is full of them (tabs, line ends).
+    static fn xml_counted(limits: SpLimits, text: String): String {
+        limits.toil(text.size() * 8);
+        return SpWriter::xml_text(text);
+    }
+
+    /// SPARQL 1.1 Query Results JSON Format.
+    static fn json(answer: SpAnswer): String {
+        return SpWriter::json_within(answer, SpLimits::of(0, 0));
+    }
+
+    static fn json_within(answer: SpAnswer, limits: SpLimits): String {
+        var b = Buffer {};
+        SpWriter::json_into(answer, limits, b);
+        return b.toString();
+    }
+
+    /// The same, written after what `b` already holds: the text of a response is only ever built in a buffer.
+    static fn json_into(answer: SpAnswer, limits: SpLimits, b: Buffer) {
+        if (answer.form == "ask") {
+            b.add("{\"head\":{},\"boolean\":${answer.truth}}");
+            return;
+        }
+        var names = answer.names;
+        b.add("{\"head\":{\"vars\":[");
+        for (var i = 0; i < names.size(); i++) {
+            limits.work(1);
+            if (i > 0) {
+                b.add(",");
+            }
+            b.add("\"${names[i]}\"");
+        }
+        b.add("]},\"results\":{\"bindings\":[");
+        var found = answer.solutions;
+        var written = 0;
+        for (var number = 0; number < found.size(); number++) {
+            if (number > 0) {
+                b.add(",");
+            }
+            b.add("{");
+            var first = true;
+            for (var i = 0; i < names.size(); i++) {
+                limits.work(1);
+                var term = found[number].get(names[i]);
+                if (term != null) {
+                    if (!first) {
+                        b.add(",");
+                    }
+                    first = false;
+                    b.add("\"${names[i]}\":");
+                    SpEngine::json_term(term, b);
+                    if (term.size() > SpWriter::LARGE) {
+                        written = SpWriter::count(b, written, limits);
+                    }
+                }
+            }
+            b.add("}");
+            written = SpWriter::count(b, written, limits);
+        }
+        b.add("]}}");
+        return;
+    }
+
+    /// A text as it is written in an XML document, between two tags or in an attribute.
+    /// The text is read in its escaped form (that of a canonical literal): a control character is written there
+    /// `\u00XX`, and becomes here the reference `&#xXX;`, without any conversion between number and character.
+    ///
+    /// XML 1.0 cannot carry a control character other than the tab and the two line ends, nor U+FFFE and U+FFFF: even
+    /// written `&#x1;`, the document is malformed and no reader reads it. A value that holds one is refused with its
+    /// reason, rather than changed silently or returned in a broken document.
+    static fn xml_text(text: String): String {
+        var escaped = NTriples::escape(text);
+        if (escaped.contains("\uFFFE") || escaped.contains("\uFFFF")) {
+            SpWriter::not_xml(escaped, "U+FFFE or U+FFFF");
+        }
+        var b = Buffer {};
+        // the text is walked from one backslash to the next: an index counts bytes, and a non-ASCII character takes
+        // several. The pieces between two backslashes are copied as they are.
+        var start = 0;
+        var i = escaped.indexOf('\\');
+        // counted: the size of the text is counted before the call (`xml_counted`)
+        while (i >= 0 && i + 1 < escaped.size()) {
+            b.add(SpWriter::xml_plain(escaped.slice(start, i)));
+            var next = escaped.get(i + 1);
+            start = i + 2;
+            if (next == 'n') {
+                b.add("\n");
+            } else if (next == 't') {
+                b.add("\t");
+            } else if (next == 'r') {
+                // a bare carriage return would be read as a line end and lost
+                b.add("&#xD;");
+            } else if (next == 'b') {
+                SpWriter::not_xml(escaped, "U+0008");
+            } else if (next == 'f') {
+                SpWriter::not_xml(escaped, "U+000C");
+            } else if (next == '"') {
+                b.add("&quot;");
+            } else if (next == 'u' && i + 6 <= escaped.size()) {
+                var code = escaped.slice(i + 2, i + 6).uppercase();
+                // from U+0000 to U+001F, only U+0009, U+000A and U+000D are written; U+FFFE and U+FFFF never
+                if ((code.startsWith("000") || code.startsWith("001")) && code != "0009" && code != "000A" && code != "000D") {
+                    SpWriter::not_xml(escaped, "U+${code}");
+                }
+                if (code == "FFFE" || code == "FFFF") {
+                    SpWriter::not_xml(escaped, "U+${code}");
+                }
+                b.add("&#x${code};");
+                start = i + 6;
+            } else {
+                b.add(next);
+            }
+            i = escaped.indexOfFrom('\\', start);
+        }
+        b.add(SpWriter::xml_plain(escaped.slice(start, escaped.size())));
+        return b.toString();
+    }
+
+    /// The refusal of a value XML cannot carry. `escaped` is the value in its escaped form.
+    /// The most bytes of a refused value that the message shows.
+    static SHOWN_MAX: int = 80;
+    /// Above this size, a written value is counted at once, without waiting for the end of its row.
+    static LARGE: int = 4096;
+
+    static fn not_xml(escaped: String, what: String) {
+        var shown = escaped;
+        if (shown.size() > SpWriter::SHOWN_MAX) {
+            // (cut on ASCII bytes only: the escaped form of a control character is made of them)
+            var cut = SpWriter::SHOWN_MAX;
+            // bounded: `SHOWN_MAX` turns at most
+            while (cut > 0 && (shown.get(cut) as int) > 126) {
+                cut = cut - 1;
+            }
+            shown = "${shown.slice(0, cut)}…";
+        }
+        throw "format: the value \"${shown}\" contains the character ${what}, which XML 1.0 cannot carry. Ask for another format: ${SpWriter::JSON}, ${SpWriter::CSV} or ${SpWriter::TSV} for results, ${SpWriter::NTRIPLES} or ${SpWriter::TURTLE} for a graph.";
+    }
+
+    /// The three characters XML reserves, in a text without a backslash.
+    static fn xml_plain(text: String): String {
+        return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+    }
+
+    /// SPARQL Query Results XML Format.
+    static fn xml(answer: SpAnswer): String {
+        return SpWriter::xml_within(answer, SpLimits::of(0, 0));
+    }
+
+    static fn xml_within(answer: SpAnswer, limits: SpLimits): String {
+        var b = Buffer {};
+        SpWriter::xml_into(answer, limits, b);
+        return b.toString();
+    }
+
+    /// The same, written after what `b` already holds: the text of a response is only ever built in a buffer.
+    static fn xml_into(answer: SpAnswer, limits: SpLimits, b: Buffer) {
+        b.add("<?xml version=\"1.0\"?>\n<sparql xmlns=\"http://www.w3.org/2005/sparql-results#\">");
+        if (answer.form == "ask") {
+            b.add("<head></head><boolean>${answer.truth}</boolean></sparql>");
+            return;
+        }
+        var names = answer.names;
+        b.add("<head>");
+        for (var i = 0; i < names.size(); i++) {
+            limits.work(1);
+            b.add("<variable name=\"${SpWriter::xml_counted(limits, names[i])}\"/>");
+        }
+        b.add("</head><results>");
+        var found = answer.solutions;
+        var written = 0;
+        for (var number = 0; number < found.size(); number++) {
+            b.add("<result>");
+            for (var i = 0; i < names.size(); i++) {
+                limits.work(1);
+                var term = found[number].get(names[i]);
+                if (term != null) {
+                    b.add("<binding name=\"${SpWriter::xml_counted(limits, names[i])}\">");
+                    if (term.startsWith("<")) {
+                        b.add("<uri>${SpWriter::xml_counted(limits, term.slice(1, term.size() - 1))}</uri>");
+                    } else if (term.startsWith("_:")) {
+                        b.add("<bnode>${SpWriter::xml_counted(limits, term.slice(2, term.size()))}</bnode>");
+                    } else {
+                        var language = SpEngine::lang(term);
+                        if (language != "") {
+                            b.add("<literal xml:lang=\"${SpWriter::xml_counted(limits, language)}\">");
+                        } else if (SpEngine::datatype(term) != "${SpEngine::XSD}string") {
+                            b.add("<literal datatype=\"${SpWriter::xml_counted(limits, SpEngine::datatype(term))}\">");
+                        } else {
+                            b.add("<literal>");
+                        }
+                        b.add(SpWriter::xml_counted(limits, SpEngine::text(term)));
+                        b.add("</literal>");
+                    }
+                    b.add("</binding>");
+                }
+            }
+            b.add("</result>");
+            written = SpWriter::count(b, written, limits);
+        }
+        b.add("</results></sparql>");
+        return;
+    }
+
+    /// A CSV field: in double quotes when it contains a double quote, a comma or a line end.
+    static fn csv_field(text: String): String {
+        if (text.contains("\"") || text.contains(",") || text.contains("\n") || text.contains("\r")) {
+            return "\"${text.replace("\"", "\"\"")}\"";
+        }
+        return text;
+    }
+
+    /// SPARQL 1.1 Query Results CSV Format: the value alone, without its datatype or language. Rows end with CRLF.
+    static fn csv(answer: SpAnswer): String {
+        return SpWriter::csv_within(answer, SpLimits::of(0, 0));
+    }
+
+    static fn csv_within(answer: SpAnswer, limits: SpLimits): String {
+        var b = Buffer {};
+        SpWriter::csv_into(answer, limits, b);
+        return b.toString();
+    }
+
+    /// The same, written after what `b` already holds: the text of a response is only ever built in a buffer.
+    static fn csv_into(answer: SpAnswer, limits: SpLimits, b: Buffer) {
+        if (answer.form == "ask") {
+            b.add("${answer.truth}");
+            return;
+        }
+        var names = answer.names;
+        for (var i = 0; i < names.size(); i++) {
+            limits.work(1);
+            if (i > 0) {
+                b.add(",");
+            }
+            b.add(SpWriter::csv_field(names[i]));
+        }
+        b.add("\r\n");
+        var found = answer.solutions;
+        var written = 0;
+        for (var number = 0; number < found.size(); number++) {
+            for (var i = 0; i < names.size(); i++) {
+                limits.work(1);
+                if (i > 0) {
+                    b.add(",");
+                }
+                var term = found[number].get(names[i]);
+                if (term != null) {
+                    if (term.startsWith("<")) {
+                        b.add(SpWriter::csv_field(term.slice(1, term.size() - 1)));
+                    } else if (term.startsWith("_:")) {
+                        b.add(SpWriter::csv_field(term));
+                    } else {
+                        b.add(SpWriter::csv_field(SpEngine::text(term)));
+                    }
+                    if (term.size() > SpWriter::LARGE) {
+                        // a large value is counted as soon as it is written, not at the end of its row: otherwise a
+                        // hundred values of 786 KB on one row would pass for seconds without a single clock reading
+                        written = SpWriter::count(b, written, limits);
+                    }
+                }
+            }
+            b.add("\r\n");
+            written = SpWriter::count(b, written, limits);
+        }
+        return;
+    }
+
+    /// SPARQL 1.1 Query Results TSV Format: each term in its Turtle syntax. A canonical term already is, with tabs and
+    /// line ends escaped.
+    static fn tsv(answer: SpAnswer): String {
+        return SpWriter::tsv_within(answer, SpLimits::of(0, 0));
+    }
+
+    static fn tsv_within(answer: SpAnswer, limits: SpLimits): String {
+        var b = Buffer {};
+        SpWriter::tsv_into(answer, limits, b);
+        return b.toString();
+    }
+
+    /// The same, written after what `b` already holds: the text of a response is only ever built in a buffer.
+    static fn tsv_into(answer: SpAnswer, limits: SpLimits, b: Buffer) {
+        if (answer.form == "ask") {
+            b.add("${answer.truth}");
+            return;
+        }
+        var names = answer.names;
+        for (var i = 0; i < names.size(); i++) {
+            limits.work(1);
+            if (i > 0) {
+                b.add("\t");
+            }
+            b.add("?${names[i]}");
+        }
+        b.add("\n");
+        var found = answer.solutions;
+        var written = 0;
+        for (var number = 0; number < found.size(); number++) {
+            for (var i = 0; i < names.size(); i++) {
+                limits.work(1);
+                if (i > 0) {
+                    b.add("\t");
+                }
+                var term = found[number].get(names[i]);
+                if (term != null) {
+                    b.add(term);
+                    if (term.size() > SpWriter::LARGE) {
+                        written = SpWriter::count(b, written, limits);
+                    }
+                }
+            }
+            b.add("\n");
+            written = SpWriter::count(b, written, limits);
+        }
+        return;
+    }
+
+    /// True when this character can start an XML name without a colon (XML 1.0, 2.3, NameStartChar).
+    static fn name_start(c: int): bool {
+        return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || (c >= 192 && c <= 214) || (c >= 216 && c <= 246)
+            || (c >= 248 && c <= 767) || (c >= 880 && c <= 893) || (c >= 895 && c <= 8191) || c == 8204 || c == 8205
+            || (c >= 8304 && c <= 8591) || (c >= 11264 && c <= 12271) || (c >= 12289 && c <= 55295) || (c >= 63744 && c <= 64975)
+            || (c >= 65008 && c <= 65533) || (c >= 65536 && c <= 983039);
+    }
+
+    /// True when this character can appear in an XML name (XML 1.0, 2.3, NameChar). "Anything that is not ASCII" is
+    /// not enough: `×` (U+00D7), `÷` or a punctuation sign are not.
+    static fn name_char(c: int): bool {
+        return SpWriter::name_start(c) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 183 || (c >= 768 && c <= 879) || c == 8255 || c == 8256;
+    }
+
+    /// The characters of a text, from `from` to `to`, as text. A text index counts bytes: names are cut on
+    /// characters.
+    static fn piece(points: Array<char>, from: int, to: int): String {
+        var kept = Array<char> {};
+        // counted: the characters of a written term, counted once its row is written (`count`), or at once for a large value (`LARGE`)
+        for (var i = from; i < to; i++) {
+            kept.add(points[i]);
+        }
+        return Chars { codepoints: kept }.to_string();
+    }
+
+    /// The IRI of a predicate cut between its namespace and its local name: RDF/XML writes a predicate as an element
+    /// name. Null when no local name is possible.
+    static fn split_name(iri: String): Array<String>? {
+        var points = iri.chars().codepoints;
+        var start = points.size();
+        // counted: the characters of a written term, counted once its row is written (`count`), or at once for a large value (`LARGE`)
+        while (start > 0 && SpWriter::name_char(points[start - 1] as int)) {
+            start = start - 1;
+        }
+        // a name starts neither with a digit, nor with a hyphen, nor with a dot
+        // counted: the characters of a written term, counted once its row is written (`count`), or at once for a large value (`LARGE`)
+        while (start < points.size() && !SpWriter::name_start(points[start] as int)) {
+            start = start + 1;
+        }
+        if (start >= points.size() || start == 0) {
+            return null;
+        }
+        var out = Array<String> {};
+        out.add(SpWriter::piece(points, 0, start));
+        out.add(SpWriter::piece(points, start, points.size()));
+        return out;
+    }
+
+    /// The name of a blank node in an RDF/XML document: an XML name, hence without a colon and not starting with a
+    /// digit. Two different labels give two different names: a hyphen is doubled, and a character an XML name cannot
+    /// carry is written as its number between `-u` and `-`.
+    static fn node_name(term: String): String {
+        var points = term.slice(2, term.size()).chars().codepoints;
+        var b = Buffer {};
+        b.add("n");
+        // counted: the characters of a written term, counted once its row is written (`count`), or at once for a large value (`LARGE`)
+        for (var i = 0; i < points.size(); i++) {
+            var c = points[i] as int;
+            if (c == 45) {
+                b.add("--");
+            } else if (SpWriter::name_char(c)) {
+                b.add(points[i]);
+            } else {
+                b.add("-u${c}-");
+            }
+        }
+        return b.toString();
+    }
+
+    /// The names of the `rdf:` namespace that cannot be a property element (RDF 1.1 XML Syntax, 7.2.2 to 7.2.5), and
+    /// `li`, which a reader reads back as `rdf:_1`.
+    static NOT_A_PROPERTY: String = " RDF ID about parseType resource nodeID datatype Description aboutEach aboutEachPrefix bagID li ";
+
+    /// A graph given as N-Triples lines, written in RDF/XML: one `rdf:Description` element per triple.
+    /// A predicate whose IRI does not end with an XML name cannot be written in RDF/XML: it is an error.
+    static fn rdfxml(lines: String): String {
+        return SpWriter::rdfxml_within(lines, SpLimits::of(0, 0));
+    }
+
+    static fn rdfxml_within(lines: String, limits: SpLimits): String {
+        var b = Buffer {};
+        SpWriter::rdfxml_into(lines, limits, b);
+        return b.toString();
+    }
+
+    /// The same, written after what `b` already holds: the text of a response is only ever built in a buffer.
+    static fn rdfxml_into(lines: String, limits: SpLimits, b: Buffer) {
+        b.add("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rdf:RDF xmlns:rdf=\"${SpWriter::RDF}\">\n");
+        var all = lines.split('\n');
+        var written = 0;
+        for (var number = 0; number < all.size(); number++) {
+            // reading a line again walks it
+            limits.toil(all[number].size());
+            var triple = NTriples::parse_stored_line(all[number]);
+            if (triple == null) {
+                continue;
+            }
+            var s = triple.subject;
+            var p = triple.predicate.slice(1, triple.predicate.size() - 1);
+            var o = triple.object;
+            var name = SpWriter::split_name(p);
+            if (name == null) {
+                throw "format: the predicate <${p}> cannot be written in RDF/XML (its IRI does not end with an XML name). Ask for ${SpWriter::NTRIPLES} or ${SpWriter::TURTLE}.";
+            }
+            if (name[0] == "http://www.w3.org/2000/xmlns/" || name[0] == "http://www.w3.org/XML/1998/namespace") {
+                // no prefix can be bound to these two namespaces (Namespaces in XML 1.0, 3)
+                throw "format: the predicate <${p}> cannot be written in RDF/XML (its namespace is reserved for XML). Ask for ${SpWriter::NTRIPLES} or ${SpWriter::TURTLE}.";
+            }
+            if (name[0] == SpWriter::RDF && SpWriter::NOT_A_PROPERTY.contains(" ${name[1]} ")) {
+                throw "format: the predicate <${p}> cannot be written in RDF/XML (rdf:${name[1]} is a word of the syntax there, not a property). Ask for ${SpWriter::NTRIPLES} or ${SpWriter::TURTLE}.";
+            }
+            if (s.startsWith("<")) {
+                b.add("<rdf:Description rdf:about=\"${SpWriter::xml_counted(limits, s.slice(1, s.size() - 1))}\">");
+            } else {
+                b.add("<rdf:Description rdf:nodeID=\"${SpWriter::node_name(s)}\">");
+            }
+            var element = "p:${name[1]}";
+            b.add("<${element} xmlns:p=\"${SpWriter::xml_counted(limits, name[0])}\"");
+            if (o.startsWith("<")) {
+                b.add(" rdf:resource=\"${SpWriter::xml_counted(limits, o.slice(1, o.size() - 1))}\"/>");
+            } else if (o.startsWith("_:")) {
+                b.add(" rdf:nodeID=\"${SpWriter::node_name(o)}\"/>");
+            } else {
+                var language = SpEngine::lang(o);
+                if (language != "") {
+                    b.add(" xml:lang=\"${SpWriter::xml_counted(limits, language)}\"");
+                } else if (SpEngine::datatype(o) != "${SpEngine::XSD}string") {
+                    b.add(" rdf:datatype=\"${SpWriter::xml_counted(limits, SpEngine::datatype(o))}\"");
+                }
+                b.add(">${SpWriter::xml_counted(limits, SpEngine::text(o))}</${element}>");
+            }
+            b.add("</rdf:Description>\n");
+            written = SpWriter::count(b, written, limits);
+        }
+        b.add("</rdf:RDF>\n");
+        return;
+    }
+}

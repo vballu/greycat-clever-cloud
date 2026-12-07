@@ -1,0 +1,35 @@
+/// Tests of the diagnostic functions.
+
+@test
+fn test_wait_returns_the_requested_seconds() {
+    Assert::equals(wait(0), 0);
+    Assert::equals(wait(1), 1);
+}
+
+/// The size the bridge reads: that of the zone files as GreyCat reports it, never zero (the program is stored there).
+/// That it follows an upload is checked end to end: tools/test_integration_storage_footprint.py.
+@test
+fn test_storage_bytes_is_the_size_of_the_zone_files() {
+    var size = storage_bytes();
+    Assert::isTrue(size > 0);
+    Assert::isTrue(size <= Runtime::info().disk_data_bytes);
+}
+
+/// What `wait` returns: the seconds, or the refusal.
+fn diagnostic_wait(seconds: int): String {
+    try {
+        return "${wait(seconds)}";
+    } catch (ex) {
+        return ex.message ?? "error";
+    }
+}
+
+/// `wait` is bounded: without a bound, fourteen background tasks `wait(600)` would hold every GreyCat worker,
+/// and stopping GreyCat would wait for them. Beyond the bound, the refusal comes before any wait.
+@test
+fn test_wait_is_bounded() {
+    Assert::equals(diagnostic_wait(61), "seconds must be between 0 and 60");
+    Assert::equals(diagnostic_wait(7200), "seconds must be between 0 and 60");
+    Assert::equals(diagnostic_wait(-1), "seconds must be between 0 and 60");
+    Assert::equals(diagnostic_wait(0), "0");
+}

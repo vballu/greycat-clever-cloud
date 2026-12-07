@@ -1,0 +1,150 @@
+/// What GreyCat tells the bridge about a request, for the token that comes with it (GreyCat-native architecture):
+/// `SpParser::described`. The same parser describes the text and then runs it. These tests assert every fact of the
+/// summary, form by form.
+
+fn described_fails(text: String, update: bool): bool {
+    try {
+        SpParser::described(text, update);
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+fn summary(form: String, updates: String, targets: String, reads: String, words: bool, service: bool): String {
+    return "{\"form\":${form},\"updates\":[${updates}],\"targets\":[${targets}],\"reads\":[${reads}],\"words\":${words},\"service\":${service}}";
+}
+
+@test
+fn test_a_query_is_described_by_its_form_and_the_graphs_it_names() {
+    Assert::equals(SpParser::described("SELECT * { ?s ?p ?o }", false), summary("\"select\"", "", "", "", false, false));
+    Assert::equals(SpParser::described("ASK { ?s ?p ?o }", false), summary("\"ask\"", "", "", "", false, false));
+    Assert::equals(SpParser::described("CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }", false), summary("\"construct\"", "", "", "", false, false));
+    Assert::equals(SpParser::described("CONSTRUCT WHERE { ?s ?p ?o }", false), summary("\"construct\"", "", "", "", false, false));
+    Assert::equals(SpParser::described("DESCRIBE <e:x>", false), summary("\"describe\"", "", "", "", false, false));
+    // the graphs named for reading: FROM, FROM NAMED, GRAPH, inside a subquery, an EXISTS, through a prefix or BASE
+    Assert::equals(SpParser::described("PREFIX p: <e:> BASE <http://b/> SELECT * FROM p:a FROM NAMED <c> { GRAPH <e:d> { ?s ?p ?o } GRAPH ?g { ?s ?p ?o } { SELECT ?s { GRAPH p:f { ?s ?p ?o } } } FILTER EXISTS { GRAPH <e:h> { ?s ?p ?o } } }", false),
+        summary("\"select\"", "", "", "\"e:a\",\"http://b/c\",\"e:d\",\"?\",\"e:f\",\"e:h\"", false, false));
+    // a text the engine cannot parse has no summary: the bridge refuses it when a token comes with it
+    Assert::isTrue(described_fails("SELECT * { ?s ?p }", false));
+    Assert::isTrue(described_fails("SELECT * { ?s ?p ?o } garbage", false));
+    Assert::isTrue(described_fails("INSERT DATA { <e:a> <e:b> <e:c> }", false));
+    Assert::isTrue(described_fails("SELECT * { ?s ?p ?o }", true));
+    Assert::isTrue(described_fails("", false));
+}
+
+@test
+fn test_an_update_is_described_by_its_operations_and_the_graphs_it_writes() {
+    Assert::equals(SpParser::described("INSERT DATA { <e:a> <e:b> <e:c> }", true), summary("null", "\"insert\"", "\"default\"", "", false, false));
+    Assert::equals(SpParser::described("INSERT DATA { GRAPH <e:g> { <e:a> <e:b> <e:c> } <e:a> <e:b> <e:d> }", true), summary("null", "\"insert\"", "\"e:g\",\"default\"", "", false, false));
+    Assert::equals(SpParser::described("DELETE DATA { GRAPH <e:g> { <e:a> <e:b> <e:c> } }", true), summary("null", "\"delete\"", "\"e:g\"", "", false, false));
+    Assert::equals(SpParser::described("DELETE WHERE { GRAPH ?g { ?s ?p ?o } }", true), summary("null", "\"delete\"", "\"?\"", "", false, false));
+    Assert::equals(SpParser::described("DELETE { ?s ?p ?o } INSERT { GRAPH <e:h> { ?s ?p ?o } } WHERE { GRAPH <e:r> { ?s ?p ?o } }", true),
+        summary("null", "\"delete\",\"insert\"", "\"default\",\"e:h\"", "\"e:r\"", false, false));
+    // WITH gives the graph a template without GRAPH writes into, and the graph that is read
+    Assert::equals(SpParser::described("WITH <e:w> DELETE { ?s ?p ?o } INSERT { ?s ?p 1 . GRAPH ?g { ?s ?p 2 } } USING <e:u> USING NAMED <e:n> WHERE { ?s ?p ?o }", true),
+        summary("null", "\"delete\",\"insert\"", "\"e:w\",\"?\"", "\"e:w\",\"e:u\",\"e:n\"", false, false));
+    // an empty template is not an operation
+    Assert::equals(SpParser::described("DELETE { } INSERT { <e:a> <e:b> ?o } WHERE { ?s ?p ?o }", true), summary("null", "\"insert\"", "\"default\"", "", false, false));
+    Assert::equals(SpParser::described("LOAD <http://d/doc>", true), summary("null", "\"load\"", "\"default\"", "", false, false));
+    Assert::equals(SpParser::described("LOAD SILENT <http://d/doc> INTO GRAPH <e:g>", true), summary("null", "\"load\"", "\"e:g\"", "", false, false));
+    Assert::equals(SpParser::described("CREATE GRAPH <e:g>", true), summary("null", "\"create\"", "\"e:g\"", "", false, false));
+    Assert::equals(SpParser::described("CLEAR DEFAULT", true), summary("null", "\"clear\"", "\"default\"", "", false, false));
+    Assert::equals(SpParser::described("CLEAR NAMED", true), summary("null", "\"clear\"", "\"*\"", "", false, false));
+    Assert::equals(SpParser::described("DROP SILENT ALL", true), summary("null", "\"drop\"", "\"*\"", "", false, false));
+    Assert::equals(SpParser::described("DROP GRAPH <e:g>", true), summary("null", "\"drop\"", "\"e:g\"", "", false, false));
+    // ADD, COPY, MOVE: what they do to the graphs, in the bridge's words
+    Assert::equals(SpParser::described("ADD <e:a> TO <e:b>", true), summary("null", "\"insert\"", "\"e:b\"", "\"e:a\"", false, false));
+    Assert::equals(SpParser::described("COPY DEFAULT TO GRAPH <e:b>", true), summary("null", "\"insert\",\"drop\"", "\"e:b\"", "\"default\"", false, false));
+    Assert::equals(SpParser::described("MOVE <e:a> TO DEFAULT", true), summary("null", "\"insert\",\"drop\"", "\"default\",\"e:a\"", "\"e:a\"", false, false));
+    Assert::equals(SpParser::described("MOVE <e:a> TO <e:a>", true), summary("null", "", "", "\"e:a\"", false, false));
+    // several operations: each kind and each graph once, prefixes and BASE resolved
+    Assert::equals(SpParser::described("PREFIX p: <e:> INSERT DATA { GRAPH p:g { p:a p:b 1 } } ; BASE <http://b/> DROP GRAPH <h> ; INSERT DATA { GRAPH <e:g> { p:a p:b 2 } }", true),
+        summary("null", "\"insert\",\"drop\"", "\"e:g\",\"http://b/h\"", "", false, false));
+    Assert::equals(SpParser::described("", true), summary("null", "", "", "", false, false));
+    Assert::isTrue(described_fails("DROP GRAPH", true));
+    Assert::isTrue(described_fails("INSERT DATA { ?s <e:b> 1 }", true));
+}
+
+@test
+fn test_word_search_and_service_are_described() {
+    // the predicate and the function, written in full, through a prefix, with an escape, in a path
+    var words = ["SELECT ?s { ?s <urn:greycat:words> \"pont\" }", "PREFIX g: <urn:greycat:> SELECT ?s { ?s g:words \"pont\" }",
+        "PREFIX g: <urn:greycat:w> SELECT ?s { ?s g:ords \"pont\" }", "SELECT ?s { ?s <urn:greycat:\\u0077ords> \"pont\" }",
+        "SELECT ?s { \"pont\" ^<urn:greycat:words> ?s }", "SELECT ?s { VALUES ?p { <urn:greycat:words> } ?s ?p \"pont\" }",
+        "SELECT ?s { ?s ?p ?l FILTER(<urn:greycat:contains>(?l, \"pont\")) }", "PREFIX g: <urn:greycat:> SELECT (g:contains(\"a\", \"a\") AS ?x) {}",
+        "SELECT ?s { ?s ?p ?o } ORDER BY <urn:greycat:contains>(?o, \"a\")", "SELECT (IRI(\"urn:greycat:words\") AS ?p) {}"];
+    for (_, query in words) {
+        Assert::isTrue(SpParser::described(query, false).contains("\"words\":true"));
+    }
+    Assert::isTrue(SpParser::described("PREFIX g: <urn:greycat:> INSERT { ?s <e:found> true } WHERE { ?s g:words \"pont\" }", true).contains("\"words\":true"));
+    Assert::isTrue(SpParser::described("SELECT ?s { ?s <urn:greycat:other> \"pont\" }", false).contains("\"words\":false"));
+    // SERVICE: as soon as the word is written, whatever its case
+    Assert::isTrue(SpParser::described("SELECT * { SERVICE <http://a/sparql> { ?s ?p ?o } }", false).contains("\"service\":true"));
+    Assert::isTrue(SpParser::described("SELECT * { service silent <http://a/sparql> { ?s ?p ?o } }", false).contains("\"service\":true"));
+    Assert::isTrue(SpParser::described("INSERT { ?s ?p ?o } WHERE { SERVICE <http://a/sparql> { ?s ?p ?o } }", true).contains("\"service\":true"));
+    Assert::isTrue(SpParser::described("SELECT * { ?s ?p ?o }", false).contains("\"service\":false"));
+}
+
+@test
+fn test_what_is_described_is_what_greycat_runs() {
+    // The summary is that of what GreyCat really runs.
+    // A comment also ends at a carriage return, as the standard says and as the bridge's parser reads it. The DROP
+    // hidden behind `#\r` is inside a long string, for GreyCat as for the bridge.
+    var hidden_drop = "INSERT DATA { GRAPH <urn:g:alice> { <urn:a> <urn:b> 'c' } } #\r; INSERT DATA { GRAPH <urn:g:alice> { <urn:a> <urn:b> '''\n; DROP GRAPH <urn:g:victim> #''' } }";
+    var said = SpParser::described(hidden_drop, true);
+    Assert::isTrue(said.contains("\"updates\":[\"insert\"]"));
+    Assert::isFalse(said.contains("drop"));
+    Assert::isFalse(said.contains("urn:g:victim"));
+    var hidden_select = "# \r ASK { FILTER('''\n SELECT ?s ?o { GRAPH ?g { ?s ?p ?o } } #''') }";
+    Assert::isTrue(SpParser::described(hidden_select, false).contains("\"form\":\"ask\""));
+    // and running it does what the summary says: nothing is dropped, the question returns a boolean
+    update_reset();
+    up("INSERT DATA { GRAPH <urn:g:victim> { <u:a> <u:b> <u:c> } }");
+    up(hidden_drop);
+    var names = graphs();
+    var answer = SpEngine::json(hidden_select, true, null, null);
+    update_reset();
+    drop_graph("<urn:g:alice>");
+    drop_graph("<urn:g:victim>");
+    Assert::isTrue(names.index_of("<urn:g:victim>") >= 0);
+    Assert::isTrue(names.index_of("<urn:g:alice>") >= 0);
+    Assert::isTrue(answer.contains("\"boolean\""));
+    // the exposed function returns the same summary
+    Assert::equals(described(hidden_drop, true), SpParser::described(hidden_drop, true));
+}
+
+@test
+fn test_a_comment_ends_at_a_carriage_return_as_at_a_line_feed() {
+    // `\r`, `\n` and `\r\n` end a comment, as in the bridge's parser
+    Assert::equals(described_kinds("# a\r?x # b\n?y # c\r\n?z #fin"), "var:x var:y var:z end: ");
+    // the comment ends at the carriage return, VALUES is code and the hostile value stays a string: VALUES is never
+    // read inside a long string, nor the value as code.
+    var q4 = "SELECT * WHERE { ?s ?p ?a FILTER(?a != # \r'''\n'z' || ''')  VALUES (?x ?y ) {\n(<http://example.org/v> \"''') GRAPH <urn:secret> { ?s2 ?p2 ?o2 } #\" ) }  FILTER(?a != ''')# ''')\n}";
+    var read = described_kinds(q4);
+    Assert::isTrue(read.contains("word:VALUES"));
+    Assert::isTrue(read.contains("string:''') GRAPH <urn:secret> { ?s2 ?p2 ?o2 } #"));
+    Assert::isFalse(read.contains("iri:urn:secret"));
+    // a short string carries neither a raw `\r` nor a raw `\n`
+    Assert::isTrue(described_lexing_fails("'a\rb'"));
+    Assert::isTrue(described_lexing_fails("\"a\nb\""));
+    // an IRI carries neither whitespace nor a carriage return: `<` is then the comparison
+    Assert::equals(described_kinds("?a <a\rb> 1"), "var:a punct:< word:a word:b punct:> number:1 end: ");
+}
+
+fn described_kinds(query: String): String {
+    var out = "";
+    for (_, t in SpLexer::tokens(query, SpLimits::read())) {
+        out = "${out}${t.kind}:${t.text} ";
+    }
+    return out;
+}
+
+fn described_lexing_fails(query: String): bool {
+    try {
+        SpLexer::tokens(query, SpLimits::read());
+    } catch {
+        return true;
+    }
+    return false;
+}

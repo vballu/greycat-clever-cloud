@@ -1,0 +1,167 @@
+// The deadline of the embedded Oxigraph architecture for the `create`, `clear` and `drop` changes, the background
+// tidying in front of many graphs, and the word index in front of a text added again after its removal. The tests
+// measure no absolute duration: a deadline of one millisecond over thousands of changes, a number of tidying turns,
+// the size of a list. Each test prints what it observes first.
+
+fn graph_cost_same(item: String, n: int): Array<String> {
+    var a = Array<String> {};
+    for (var i = 0; i < n; i++) {
+        a.add(item);
+    }
+    return a;
+}
+
+fn graph_cost_names(prefix: String, n: int): Array<String> {
+    var a = Array<String> {};
+    for (var i = 0; i < n; i++) {
+        a.add("${prefix}${i}");
+    }
+    return a;
+}
+
+/// What `apply_within` says of `n` changes `kind` on `names` within 1 ms: "passes" when it does not stop.
+fn graph_cost_within(kind: String, names: Array<String>): String {
+    try {
+        apply_within(graph_cost_same(kind, names.size()), names, graph_cost_same("", names.size()), 1, 1000000000000);
+        return "passes";
+    } catch (ex) {
+        return ex.message ?? "";
+    }
+}
+
+/// The loop over the changes of `apply_within` reads the clock for every kind of change, not only `add` and `remove`.
+/// Without that, a CLEAR NAMED from the bridge, one `clear` change per graph, would empty 170,000 graphs in one go,
+/// far past a deadline of 500 ms. 3,000 changes of each kind cost far more than a millisecond: they stop at the
+/// deadline.
+@test
+fn test_create_clear_and_drop_read_the_clock() {
+    var n = 3000;
+    var names = graph_cost_names("cgm_g", n);
+    var told = Array<String> {};
+    told.add(graph_cost_within("create", names));
+    // the graphs all exist and hold a triple, so that clearing and dropping each one does its whole work
+    apply_within(graph_cost_same("create", n), names, graph_cost_same("", n), 0, 1000000000000);
+    for (_, name in names) {
+        Assert::equals(ingest(name, graph_cost_same("<e:s> <e:p> \"v\" .", 1)).added, 1);
+    }
+    told.add(graph_cost_within("clear", names));
+    told.add(graph_cost_within("drop", names));
+    println("create, clear, drop under a deadline: ${n} create, clear, drop within 1 ms: ${told}");
+    Assert::equals(told.size(), 3);
+    for (_, said in told) {
+        Assert::equals(said, Loader::LATE);
+    }
+    // without a deadline the same changes pass whole
+    apply_within(graph_cost_same("drop", n), names, graph_cost_same("", n), 0, 1000000000000);
+    for (_, name in names) {
+        Assert::isTrue(Graph::by_name(name) == null);
+    }
+}
+
+/// Tidies everything that waits in every graph: the test starts from a known state, whatever the others left behind.
+fn graph_cost_tidy_all() {
+    for (_, n in Graph::every()) {
+        var g = n.resolve();
+        while (g.must_settle()) {
+            g.settle(Graph::SETTLE_SLICE);
+        }
+        while (!g.loading && g.waiting() > 0) {
+            g.tidy_next();
+        }
+    }
+}
+
+fn graph_cost_settling(): int {
+    var count = 0;
+    for (_, n in Graph::every()) {
+        if (n.resolve().must_settle()) {
+            count = count + 1;
+        }
+    }
+    return count;
+}
+
+/// Each turn of `tidy_step` tidies the waiting terms and the queue of incoming links. Tidying the terms first, one
+/// graph per turn, would starve the queues: 40 graphs of one triple, as an N-Quads upload drops thousands, would hold
+/// back the tidying of a graph with 100 queued links for 41 turns.
+@test
+fn test_graphs_to_settle_do_not_starve_the_queues_of_links() {
+    graph_cost_tidy_all();
+    var crowd = graph_cost_names("cgm_crowd", 40);
+    for (_, name in crowd) {
+        Assert::equals(ingest(name, graph_cost_same("<e:s> <e:p> \"v\" .", 1)).added, 1);
+    }
+    var lines = Array<String> {};
+    for (var i = 0; i < 100; i++) {
+        lines.add("<e:c${i}> <e:u> <e:O> .");
+    }
+    Assert::equals(ingest("cgm_queue", lines).added, 100);
+    var g = Graph::by_name("cgm_queue")!!.resolve();
+    var queued = g.waiting();
+    var settling = graph_cost_settling();
+    for (var turn = 0; turn < 5; turn++) {
+        tidy_step();
+    }
+    var left = Graph::by_name("cgm_queue")!!.resolve().waiting();
+    println("many graphs and link queues: ${settling} graphs to settle, ${queued} links queued; after 5 turns: ${left} queued, ${graph_cost_settling()} graphs to settle");
+    Assert::isTrue(queued == 100);
+    Assert::isTrue(settling >= 41);
+    Assert::equals(left, 0);
+    // the waiting terms are still moved, one graph a turn
+    Assert::equals(graph_cost_settling(), settling - 5);
+    for (_, name in crowd) {
+        drop_graph(name);
+    }
+    drop_graph("cgm_queue");
+}
+
+/// The entries of a word in the index, once the background indexing has listed what waits in the queue.
+fn graph_cost_word_entries(graph: String, word: String): int {
+    var g = Graph::by_name(graph)!!.resolve();
+    words_list_queue(g);
+    return g.words!!.get(Words::key(word))?.size() ?? 0;
+}
+
+/// The word index never loses an entry: an addition checks whether its subject is already listed under each word.
+/// Without that, cycles of "add then remove" of the same triples leave the graph unchanged and lengthen the word's list
+/// by one entry per subject and per cycle. Small subjects (removed one by one) and a large subject with 100 values of
+/// the word (grouped removal): the list keeps its size from the first addition, and the search finds what the graph
+/// holds.
+/// Writes and removals do not touch the index: the background indexing does not list a second time a word already
+/// listed for its subject (`Graph.word_listed`). The large subject carries "lumiere" in 100 texts: it is listed once.
+/// The entries are counted after the indexing has run (`graph_cost_word_entries`), and at every cycle as well, so that
+/// each addition goes through it.
+@test
+fn test_adding_again_a_removed_text_does_not_grow_the_word_index() {
+    var graph = "cgm_words";
+    var small = 200;
+    var text = Buffer {};
+    for (var i = 0; i < small; i++) {
+        text.add("<e:x${i}> <e:p> \"lumiere\" .\n");
+    }
+    for (var j = 0; j < 100; j++) {
+        text.add("<e:large> <e:q> \"lumiere ${j}\" .\n");
+    }
+    var all = text.toString();
+    var one = graph_cost_same(graph, 1);
+    Assert::equals(apply(graph_cost_same("add", 1), one, graph_cost_same(all, 1)).added, small + 100);
+    var first = graph_cost_word_entries(graph, "lumiere");
+    for (var cycle = 0; cycle < 4; cycle++) {
+        Assert::equals(apply(graph_cost_same("remove", 1), one, graph_cost_same(all, 1)).removed, small + 100);
+        Assert::equals(apply(graph_cost_same("add", 1), one, graph_cost_same(all, 1)).added, small + 100);
+        Assert::equals(graph_cost_word_entries(graph, "lumiere"), first);
+    }
+    var after = graph_cost_word_entries(graph, "lumiere");
+    println("word index after removals: entries of the word after the first addition ${first}, after four cycles ${after}");
+    Assert::equals(first, small + 1);
+    Assert::equals(after, first);
+    var g = Graph::by_name(graph)!!.resolve();
+    Assert::equals(g.search("\"lumiere\"", 10000).size(), small + 1);
+    // a subject that lost the value is not given; one that receives it again is found
+    Assert::equals(apply(graph_cost_same("remove", 1), one, graph_cost_same(all, 1)).removed, small + 100);
+    Assert::equals(g.search("\"lumiere\"", 10000).size(), 0);
+    Assert::equals(apply(graph_cost_same("add", 1), one, graph_cost_same("<e:x7> <e:p> \"lumiere\" .\n<e:new> <e:p> \"lumiere\" .\n", 1)).added, 2);
+    Assert::equals(g.search("\"lumiere\"", 10000).size(), 2);
+    Assert::equals(graph_cost_word_entries(graph, "lumiere"), first + 1);
+    drop_graph(graph);
+}

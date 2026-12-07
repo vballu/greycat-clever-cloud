@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Git hook: refuses a commit whose staged changes carry a secret, according to gitleaks.
+# An obviously fake test value is marked at the end of its line: "fake local test value (gitleaks:allow)".
+# Installed by scripts/hooks/install.sh. Found values are never shown (--redact).
+set -euo pipefail
+command -v gitleaks >/dev/null || { echo "pre-commit hook: gitleaks not found, commit refused (install gitleaks)" >&2; exit 1; }
+# gitleaks reads its configuration from the scanned folder, or from these variables: it could allow a path or a whole
+# rule. The default rules only, as in the `secrets` job.
+unset GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
+if [ -e .gitleaks.toml ] || [ -L .gitleaks.toml ]; then
+  echo "pre-commit hook: .gitleaks.toml would change the rules of gitleaks, commit refused. Remove it." >&2
+  exit 1
+fi
+if ! gitleaks git --pre-commit --staged --no-banner --redact --exit-code 1 >&2; then
+  echo "pre-commit hook: the changes may contain a secret, commit refused. Remove the value, or mark a fake test value at the end of its line with \"fake local test value (gitleaks:allow)\"." >&2
+  exit 1
+fi

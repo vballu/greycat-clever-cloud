@@ -1,0 +1,111 @@
+/// In a graph with a loose key (`host_lowercase`, `folded`), `<HTTP://EXAMPLE.ORG/salary>` and `<http://example.org/salary>` are one
+/// resource. Comparing the text of the predicate is therefore not enough: another spelling of a hidden predicate would
+/// pass the check, then write, erase or read under the key of the hidden predicate. A token that hides predicates and
+/// can read such a graph is refused.
+
+fn loose_key_graphs(): Array<String> {
+    return ["<http://example.org/key-hl>", "<http://example.org/key-f>", "<http://example.org/key-exact>"];
+}
+
+fn loose_key_data() {
+    for (_, name in loose_key_graphs()) {
+        drop_graph(name);
+    }
+    create_graph("<http://example.org/key-hl>", 8, 64, "host_lowercase", null);
+    create_graph("<http://example.org/key-f>", 8, 64, "folded", null);
+    for (_, name in loose_key_graphs()) {
+        ingest(name, ["<http://example.org/alice> <http://example.org/salary> \"50000\" .", "<http://example.org/alice> <http://example.org/name> \"Alice\" ."]);
+    }
+}
+
+fn loose_key_clean() {
+    for (_, name in loose_key_graphs()) {
+        drop_graph(name);
+    }
+}
+
+fn loose_key_state(): String {
+    var b = Buffer {};
+    for (_, name in loose_key_graphs()) {
+        b.add("${name}: ${sorted_rows(name, null, null, null)}\n");
+    }
+    return b.toString();
+}
+
+/// An update for a token that hides the salary. Returns "" when it goes through, otherwise the refusal message.
+fn loose_key_update(text: String, closed: Array<String>?, hidden: Array<String>?): String {
+    try {
+        update_within(text, false, "m", null, null, null, closed, null, hidden, null, 0, 0, false);
+    } catch (e) {
+        return e.message ?? "no message";
+    }
+    return "";
+}
+
+fn loose_key_query(text: String, closed: Array<String>?, hidden: Array<String>?): String {
+    try {
+        return query_within(text, false, null, null, null, closed, null, hidden, 0, 0, false);
+    } catch (e) {
+        return "refused: ${e.message ?? "no message"}";
+    }
+}
+
+fn loose_key_denied(told: String): bool {
+    return told.contains("permission denied") && told.contains("key is loose");
+}
+
+@test
+fn test_the_graphs_with_a_loose_key_are_listed() {
+    loose_key_data();
+    var loose = loose_graphs();
+    Assert::isTrue(loose.index_of("<http://example.org/key-hl>") >= 0);
+    Assert::isTrue(loose.index_of("<http://example.org/key-f>") >= 0);
+    Assert::isTrue(loose.index_of("<http://example.org/key-exact>") < 0);
+    loose_key_clean();
+}
+
+@test
+fn test_another_spelling_of_a_hidden_predicate_neither_writes_nor_erases() {
+    loose_key_data();
+    var before = loose_key_state();
+    var hidden = ["<http://example.org/salary>"];
+    for (_, pair in [["<http://example.org/key-hl>", "<HTTP://EXAMPLE.ORG/salary>"], ["<http://example.org/key-f>", "<http://example.org/SALARY>"]]) {
+        var graph = pair[0];
+        var variant = pair[1];
+        var written = loose_key_update("INSERT DATA { GRAPH ${graph} { <http://example.org/bob> ${variant} \"999999\" } }", null, hidden);
+        Assert::isTrue(loose_key_denied(written));
+        var erased = loose_key_update("DELETE DATA { GRAPH ${graph} { <http://example.org/alice> ${variant} \"50000\" } }", null, hidden);
+        Assert::isTrue(loose_key_denied(erased));
+        // even a write of another predicate: the token can read the graph, so its whole request is refused
+        Assert::isTrue(loose_key_denied(loose_key_update("INSERT DATA { GRAPH ${graph} { <http://example.org/bob> <http://example.org/name> \"Bob\" } }", null, hidden)));
+    }
+    Assert::equals(loose_key_state(), before);
+    loose_key_clean();
+}
+
+@test
+fn test_a_hidden_predicate_is_not_read_through_another_spelling() {
+    loose_key_data();
+    var hidden = ["<http://example.org/salary>"];
+    Assert::isTrue(loose_key_denied(loose_key_query("SELECT ?p ?o WHERE { GRAPH <http://example.org/key-hl> { ?s ?p ?o } }", null, hidden)));
+    Assert::isTrue(loose_key_denied(loose_key_query("SELECT ?o WHERE { GRAPH <http://example.org/key-f> { ?s <http://example.org/SALARY> ?o } }", null, hidden)));
+    // a query that names only the exact graph is refused too, as long as the token can read the others
+    Assert::isTrue(loose_key_denied(loose_key_query("SELECT ?o WHERE { GRAPH <http://example.org/key-exact> { ?s ?p ?o } }", null, hidden)));
+    loose_key_clean();
+}
+
+@test
+fn test_a_token_that_closes_those_graphs_or_hides_nothing_is_served() {
+    loose_key_data();
+    var hidden = ["<http://example.org/salary>"];
+    var closed = ["http://example.org/key-hl", "http://example.org/key-f"];
+    // the graphs with a loose key closed: the exact graph is read, and the salary stays hidden in it
+    var read = loose_key_query("SELECT ?p ?o WHERE { GRAPH <http://example.org/key-exact> { ?s ?p ?o } }", closed, hidden);
+    Assert::isTrue(read.contains("Alice"));
+    Assert::isFalse(read.contains("50000"));
+    Assert::equals(loose_key_update("INSERT DATA { GRAPH <http://example.org/key-exact> { <http://example.org/bob> <http://example.org/name> \"Bob\" } }", closed, hidden), "");
+    // a token that hides nothing reads and writes the graphs with a loose key
+    Assert::isTrue(loose_key_query("SELECT ?o WHERE { GRAPH <http://example.org/key-hl> { ?s <HTTP://EXAMPLE.ORG/salary> ?o } }", null, null).contains("50000"));
+    Assert::equals(loose_key_update("INSERT DATA { GRAPH <http://example.org/key-f> { <http://example.org/bob> <http://example.org/name> \"Bob\" } }", null, null), "");
+    loose_key_clean();
+}

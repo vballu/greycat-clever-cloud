@@ -1,0 +1,185 @@
+/// The bulk load reads every term of its files again, instead of storing it as it is.
+/// Every GreyCat entry point that stores a term reads it again through the strict input parsing (`NTriples::term`,
+/// hence `check_iri`, `check_label`, `check_lang`), whatever tool wrote it. Copying a missing graph is checked here
+/// too.
+
+fn strict_put(name: String, lines: Array<String>): String {
+    File::mkdir("files/automate/t_str");
+    var w = TextWriter<String> { path: "files/automate/t_str/${name}" };
+    for (_, l in lines) {
+        w.writeln(l);
+    }
+    w.flush();
+    return "automate/t_str/${name}";
+}
+
+/// The refusal message of a pass 1 that carries `term` first, on a new graph; "" when it goes through.
+fn strict_terms_refusal(graph: String, terms: Array<String>): String {
+    load_api::drop_graph(graph);
+    bulk_stamp(graph, 18);
+    try {
+        bulk_terms(graph, strict_put("${graph}_terms", terms), 0, 18);
+    } catch (ex) {
+        return "${ex.message ?? "refused"}";
+    }
+    return "";
+}
+
+/// The refusal message of a pass 2 that carries `value` for resource 0 and predicate 1; "" when it goes through.
+fn strict_values_refusal(graph: String, value: String): String {
+    load_api::drop_graph(graph);
+    bulk_stamp(graph, 18);
+    bulk_terms(graph, strict_put("${graph}_terms", ["<http://example.org/p>", "<http://example.org/s>"]), 0, 18);
+    try {
+        bulk_values(graph, strict_put("${graph}_values", ["1\t0\t${value}"]), 0, 18);
+    } catch (ex) {
+        return "${ex.message ?? "refused"}";
+    }
+    return "";
+}
+
+/// The terms pyoxigraph can write (the form of a triple term, a language direction), and the other terms that the
+/// strict parsing refuses or reads differently.
+@test
+fn test_the_terms_pass_reads_every_term_again() {
+    var refused = [
+        // a triple term `<<( <a> <b> <c> )>>`, as pyoxigraph writes it: a false IRI
+        "<http://example.org/a> <http://example.org/b> <http://example.org/c>",
+        "<http://example.org/a> <http://example.org/b> \"x\"",
+        "<<( <http://example.org/a> <http://example.org/b> <http://example.org/c> )>>",
+        "<< <http://example.org/a> <http://example.org/b> <http://example.org/c> >>",
+        // neither an IRI nor a blank node
+        "\"v\"@en--ltr",
+        "\"v\"",
+        "<rel>",
+        "<http://example.org/%zz>",
+        "<http://[zz/x>",
+        "_:a b",
+        "_:a..b",
+        "_:a×",
+        // not the canonical form: GreyCat reads it differently
+        "<http://example.org/\\u0061>",
+        " <http://example.org/a>",
+    ];
+    for (i, term in refused) {
+        var graph = "str_terms_${i}";
+        var told = strict_terms_refusal(graph, [term, "<http://example.org/z>"]);
+        Assert::isTrue(told != "");
+        Assert::isTrue(told.contains("term number 0"));
+        // nothing is stored: the refused term comes first, and a call is one transaction
+        Assert::equals(stats(graph)!!.resources, 0);
+        Assert::equals(bulk_progress(graph).terms, 0);
+        load_api::drop_graph(graph);
+    }
+    // honest terms go through, a non-ASCII IRI and a marked blank node included
+    Assert::equals(strict_terms_refusal("str_terms_plain", ["<http://example.org/a>", "<http://example.org/é#f>", "<urn:x:%3C>", "_:f1a2b3c4xb0", "_:a.b"]), "");
+    Assert::equals(bulk_progress("str_terms_plain").terms, 5);
+    load_api::drop_graph("str_terms_plain");
+}
+
+@test
+fn test_the_values_pass_reads_every_value_again() {
+    var refused = [
+        "\"v\"@en--ltr",
+        "\"v\"@ar-eg--rtl",
+        "\"v\"@abcdefghij",
+        "\"v\"@en-x",
+        "\"x\"^^<rel>",
+        "\"x\"^^<http://example.org/%zz>",
+        "\"x\"^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#langString>",
+        // not a value
+        "<http://example.org/a>",
+        "_:b",
+        "<http://example.org/a> <http://example.org/b> \"x\"",
+        "\"a\" \"b\"",
+        // not the canonical form
+        "\"v\"@EN",
+        "\"a\"^^<http://www.w3.org/2001/XMLSchema#string>",
+        "\"\\u0061\"",
+    ];
+    for (i, value in refused) {
+        var graph = "str_values_${i}";
+        var told = strict_values_refusal(graph, value);
+        Assert::isTrue(told != "");
+        Assert::isTrue(told.contains("value 1 of"));
+        Assert::equals(stats(graph)!!.values, 0);
+        load_api::drop_graph(graph);
+    }
+    for (i, value in ["\"v\"@en", "\"v\"@en-latn-fr", "\"a\\tb\\nc \\\\ \\\"\"", "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>", "\"é😀\"", "\"\\u0001\""]) {
+        var graph = "str_values_plain_${i}";
+        Assert::equals(strict_values_refusal(graph, value), "");
+        Assert::equals(stats(graph)!!.values, 1);
+        load_api::drop_graph(graph);
+    }
+}
+
+/// A pass sent under the hold of a launch (`bulk_held_slice`) goes through the same functions.
+@test
+fn test_the_signed_pass_reads_again_too() {
+    var graph = "str_signed";
+    load_api::drop_graph(graph);
+    bulk_stamp(graph, 18);
+    bulk_hold(graph, 18, 7, 60, false);
+    var told = "";
+    try {
+        bulk_held_slice("bulk_terms", graph, strict_put("${graph}_terms", ["<http://example.org/a> <http://example.org/b> <http://example.org/c>"]), 0, 18, 7);
+    } catch (ex) {
+        told = "${ex.message ?? "refused"}";
+    }
+    Assert::isTrue(told.contains("term number 0"));
+    Assert::equals(bulk_progress(graph).terms, 0);
+    load_api::drop_graph(graph);
+}
+
+/// The two other entry points that put a text of the caller into a term without the strict parsing: the scope of the
+/// blank nodes of a document (`import_document`) and the mark of a SPARQL update (`sparql_api::update`).
+@test
+fn test_the_marks_of_blank_nodes_are_checked() {
+    var path = strict_put("doc.nt", ["_:x <http://example.org/p> \"v\" ."]);
+    for (_, scope in ["a b", "a>", "", "é", "a.", "a:b"]) {
+        var refused = false;
+        try {
+            load_api::import_document("str_doc", path, scope);
+        } catch {
+            refused = true;
+        }
+        Assert::isTrue(refused);
+    }
+    Assert::equals(load_api::import_document("str_doc", path, "d1").added, 1);
+    load_api::drop_graph("str_doc");
+    for (_, mark in ["a b", "a>", "é", "r1.n2", "x_y"]) {
+        var refused = false;
+        try {
+            sparql_api::update("INSERT DATA { GRAPH <urn:str:mark> { _:x <http://example.org/p> \"v\" } }", false, mark, null, null);
+        } catch {
+            refused = true;
+        }
+        Assert::isTrue(refused);
+        Assert::isTrue(Graph::by_name("<urn:str:mark>") == null);
+    }
+    Assert::isTrue(sparql_api::update("INSERT DATA { GRAPH <urn:str:mark> { _:x <http://example.org/p> \"v\" } }", false, "mark1", null, null));
+    var rows = sparql_api::match("<urn:str:mark>", null, null, null, 0, 10).rows;
+    Assert::equals(rows.size(), 1);
+    Assert::isTrue(rows[0].s.startsWith("_:mark1"));
+    load_api::drop_graph("<urn:str:mark>");
+}
+
+/// `COPY`, `MOVE` and `ADD` of a missing graph are refused without `SILENT`, as in the embedded Oxigraph architecture;
+/// the same graph as source and target does nothing, whether it exists or not, as in the embedded Oxigraph
+/// architecture.
+@test
+fn test_copying_a_missing_graph() {
+    for (_, op in ["COPY", "MOVE", "ADD"]) {
+        var told = "";
+        try {
+            sparql_api::update("${op} <urn:str:missing> TO <urn:str:target>", false, "c", null, null);
+        } catch (ex) {
+            told = "${ex.message ?? ""}";
+        }
+        Assert::isTrue(told.contains("graph <urn:str:missing> does not exist"));
+        Assert::isTrue(sparql_api::update("${op} SILENT <urn:str:missing> TO <urn:str:target>", false, "c", null, null));
+        Assert::isTrue(sparql_api::update("${op} <urn:str:missing> TO <urn:str:missing>", false, "c", null, null));
+        Assert::isTrue(Graph::by_name("<urn:str:missing>") == null);
+    }
+    load_api::drop_graph("<urn:str:target>");
+}

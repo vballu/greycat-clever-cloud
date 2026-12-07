@@ -1,0 +1,162 @@
+// A literal carries at most `TRIPLESTORE_WORDS_PER_LITERAL_MAX` distinct words; a turn of the background tidying
+// tidies districts of several graphs while it lasts, not a single district. The tests measure no duration: the tidying
+// is counted in turns. Each test prints what it observes first.
+// Writing and removing do not touch the word index: the background keeps it (background_word_index_test.gcl).
+
+/// Word number `i`: four letters, from "aaaa" to "zzzz", each one distinct (456,976 at most).
+fn mpl_word(i: int): String {
+    var letters = "abcdefghijklmnopqrstuvwxyz";
+    var b = Buffer {};
+    var rest = i;
+    for (var k = 0; k < 4; k++) {
+        var pos = rest % 26;
+        b.add(letters.slice(pos, pos + 1));
+        rest = rest / 26;
+    }
+    return b.toString();
+}
+
+/// A text literal made of `n` distinct words, separated by a space.
+fn mpl_literal(n: int): String {
+    var b = Buffer {};
+    b.add("\"");
+    for (var i = 0; i < n; i++) {
+        if (i > 0) {
+            b.add(" ");
+        }
+        b.add(mpl_word(i));
+    }
+    b.add("\"");
+    return b.toString();
+}
+
+/// A graph whose word index is complete, with a subject `<e:S>` that carries a short text.
+fn mpl_graph(name: String): Graph {
+    var lines = Array<String> {};
+    lines.add("<e:S> <e:p> \"a short text\" .");
+    Assert::equals(ingest(name, lines).added, 1);
+    var g = Graph::by_name(name)!!.resolve();
+    Assert::isTrue(g.words_done == true);
+    return g;
+}
+
+/// The words of a literal are bounded. Beyond `TRIPLESTORE_WORDS_PER_LITERAL_MAX` distinct words, it is refused whole,
+/// before any write, by a single addition, by `apply_within` and by a line-by-line load (`ingest`, which counts the
+/// refused line): the graph holds neither the literal nor its subject, and none of its words is listed. At the bound,
+/// it is added and found by its last word.
+@test
+fn test_a_literal_past_the_bound_of_words_is_refused_whole() {
+    var most = Words::max_per_literal();
+    Assert::isTrue(most > 0);
+    var name = "mpl_bound";
+    var g = mpl_graph(name);
+    // the index is counted: the short text of the graph is listed first
+    words_list_queue(g);
+    var before = g.words!!.size();
+    var over = mpl_literal(most + 1);
+    var told = "passed";
+    try {
+        g.add_within("<e:T>", "<e:p>", over, null, null);
+    } catch (ex) {
+        told = ex.message ?? "";
+    }
+    var applied = "passed";
+    try {
+        apply_within(Array<String> {"add"}, Array<String> {name}, Array<String> {"<e:T> <e:p> ${over} ."}, 60000, 1000000000000);
+    } catch (ex) {
+        applied = ex.message ?? "";
+    }
+    var loaded = ingest(name, Array<String> {"<e:T> <e:p> ${over} ."});
+    g = Graph::by_name(name)!!.resolve();
+    var last = "\"${mpl_word(most)}\"";
+    println("word bound per literal: literal of ${most + 1} distinct words (bound ${most}): ${told}; through apply_within: ${applied}; triples ${g.triples}, words listed before ${before}, after ${g.words!!.size()}");
+    Assert::isTrue(told.startsWith("${Words::TOO_MANY}${most} distinct words"));
+    Assert::isTrue(told.contains("TRIPLESTORE_WORDS_PER_LITERAL_MAX"));
+    Assert::isTrue(applied.startsWith(Words::TOO_MANY));
+    Assert::equals(loaded.errors, 1);
+    Assert::equals(loaded.added, 0);
+    Assert::equals(g.triples, 1);
+    Assert::equals(g.values, 1);
+    Assert::isNull(g.find("<e:T>"));
+    Assert::equals(g.words!!.size(), before);
+    Assert::equals(g.search(last, 10).size(), 0);
+    // at the bound the literal is added, found by its words while it waits in the queue, then listed under each of
+    // them by the background indexing, and removed
+    var full = mpl_literal(most);
+    Assert::isTrue(g.add_within("<e:T>", "<e:p>", full, null, null));
+    Assert::equals(g.words!!.size(), before);
+    Assert::equals(g.search("\"${mpl_word(most - 1)}\"", 10).size(), 1);
+    Assert::isTrue(g.index_queued(time::now() + 600s, true) >= 1);
+    Assert::equals(g.words!!.size(), before + most);
+    Assert::equals(g.search("\"${mpl_word(most - 1)}\"", 10).size(), 1);
+    Assert::equals(g.search(last, 10).size(), 0);
+    Assert::isTrue(g.remove_with("<e:T>", "<e:p>", full, null, null));
+    Assert::equals(g.triples, 1);
+    drop_graph(name);
+}
+
+/// `Words::split_at_most` stops at the first word too many, and returns the same words as `split` under the bound.
+@test
+fn test_the_cutting_stops_at_the_first_word_past_the_bound() {
+    var text = "one two three four five";
+    Assert::equals(Words::split_at_most(text, "", false, null, 2).size(), 3);
+    Assert::equals(Words::split_at_most(text, "", false, null, 5), Words::split(text, "", false));
+    Assert::equals(Words::split_at_most(text, "", false, null, 0), Words::split(text, "", false));
+}
+
+/// Tidies everything that waits in every graph: the test starts from a known state, whatever the others left behind.
+fn mpl_tidy_all() {
+    for (_, n in Graph::every()) {
+        var g = n.resolve();
+        while (g.must_settle()) {
+            g.settle(Graph::SETTLE_SLICE);
+        }
+        while (!g.loading && g.waiting() > 0) {
+            g.tidy_next();
+        }
+    }
+}
+
+/// A turn of the background tidying serves several graphs, not a single district of a single graph. 40 graphs each
+/// have one queued link, and a 41st has 100: a turn with enough time tidies them all; a turn without time still tidies
+/// one.
+@test
+fn test_a_turn_of_the_tidying_serves_several_graphs() {
+    mpl_tidy_all();
+    var crowd = 41;
+    var names = Array<String> {};
+    for (var k = 0; k < crowd; k++) {
+        var one = Array<String> {};
+        one.add("<e:d> <e:u> <e:o${k}> .");
+        Assert::equals(ingest("mpl_g${k}", one).added, 1);
+        names.add("mpl_g${k}");
+    }
+    var lines = Array<String> {};
+    for (var i = 0; i < 100; i++) {
+        lines.add("<e:c${i}> <e:u> <e:O> .");
+    }
+    Assert::equals(ingest(names[crowd - 1], lines).added, 100);
+    var queued = 0;
+    for (_, name in names) {
+        queued = queued + Graph::by_name(name)!!.resolve().waiting();
+    }
+    // a turn without time still tidies one district
+    tidy_turn(0);
+    var after_one = 0;
+    for (_, name in names) {
+        after_one = after_one + Graph::by_name(name)!!.resolve().waiting();
+    }
+    // a turn with time enough tidies every graph once
+    tidy_turn(600000);
+    var left = 0;
+    for (_, name in names) {
+        left = left + Graph::by_name(name)!!.resolve().waiting();
+    }
+    println("tidying many graphs: ${crowd} graphs, ${queued} queued links; after a turn without time: ${after_one}; after a turn of 600 s at most: ${left}");
+    Assert::equals(queued, crowd - 1 + 101);
+    Assert::isTrue(after_one < queued);
+    Assert::equals(left, 0);
+    for (_, name in names) {
+        drop_graph(name);
+    }
+}

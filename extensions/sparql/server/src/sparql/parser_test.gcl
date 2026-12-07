@@ -1,0 +1,217 @@
+/// Tests of SPARQL query parsing.
+
+fn kinds(query: String): String {
+    var out = "";
+    for (_, t in SpLexer::tokens(query, SpLimits::read())) {
+        out = "${out}${t.kind}:${t.text} ";
+    }
+    return out;
+}
+
+@test
+fn test_a_query_is_cut_into_tokens() {
+    Assert::equals(kinds("SELECT ?s WHERE { ?s <http://example.org/p> \"x\"@fr . }"),
+        "word:SELECT var:s word:WHERE punct:{ var:s iri:http://example.org/p string:x lang:fr punct:. punct:} end: ");
+    Assert::equals(kinds("ASK { e:a e:p 12 , 1.5 , 2e3 ; a e:C . }"),
+        "word:ASK punct:{ pname:e:a pname:e:p number:12 punct:, number:1.5 punct:, number:2e3 punct:; word:a pname:e:C punct:. punct:} end: ");
+    // a < that opens an IRI, and one that compares
+    Assert::equals(kinds("FILTER(?a < 3 && ?b >= <http://example.org/x>)"),
+        "word:FILTER punct:( var:a punct:< number:3 punct:&& var:b punct:>= iri:http://example.org/x punct:) end: ");
+    Assert::equals(kinds("# comment\n_:b1 :p 'it''s' ."), "bnode:_:b1 pname::p string:it string:s punct:. end: ");
+    Assert::equals(kinds("\"\"\"two\nlines \"quoted\" end\"\"\" ^^ xsd:string"), "string:two\\nlines \\\"quoted\\\" end punct:^^ pname:xsd:string end: ");
+    Assert::equals(kinds("'l\\'été' \"é€😀\""), "string:l'été string:é€😀 end: ");
+}
+
+fn refused(query: String): bool {
+    try {
+        SpParser::parse(query);
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+@test
+fn test_a_select_is_read_into_its_tree() {
+    var q = SpParser::parse("PREFIX e: <http://example.org/> SELECT DISTINCT ?s ?l WHERE { ?s e:label ?l ; a e:City . FILTER(lang(?l) = \"fr\") } ORDER BY DESC(?l) ?s LIMIT 10 OFFSET 5");
+    Assert::equals(q.form, "select");
+    Assert::isTrue(q.distinct);
+    Assert::equals(q.projection!!.size(), 2);
+    Assert::equals(q.projection!![1].name, "l");
+    Assert::equals(q.limit, 10);
+    Assert::equals(q.offset, 5);
+    Assert::equals(q.order.size(), 2);
+    Assert::isTrue(q.order[0].descending);
+    Assert::isFalse(q.order[1].descending);
+    Assert::equals(q.pattern.kind, "group");
+    var bgp = q.pattern.parts[0];
+    Assert::equals(bgp.kind, "bgp");
+    Assert::equals(bgp.triples.size(), 2);
+    Assert::equals(bgp.triples[0].p.value, "<http://example.org/label>");
+    Assert::isTrue(bgp.triples[0].o.variable);
+    Assert::equals(bgp.triples[1].p.value, "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>");
+    Assert::equals(bgp.triples[1].o.value, "<http://example.org/City>");
+    Assert::equals(q.pattern.filters[0].op, "=");
+    Assert::equals(q.pattern.filters[0].args[0].op, "LANG");
+    Assert::equals(q.pattern.filters[0].args[1].term!!.value, "\"fr\"");
+}
+
+@test
+fn test_constants_are_put_in_the_canonical_form_of_the_store() {
+    var q = SpParser::parse("BASE <http://b/dir/doc> PREFIX : <#> SELECT * { <x> :p 12 , 1.50 , 2e3 , true , 'chat'@FR , \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> , _:b , [] }");
+    var t = q.pattern.parts[0].triples;
+    Assert::equals(q.projection, null);
+    Assert::equals(t[0].s.value, "<http://b/dir/x>");
+    Assert::equals(t[0].p.value, "<http://b/dir/doc#p>");
+    Assert::equals(t[0].o.value, "\"12\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+    Assert::equals(t[1].o.value, "\"1.50\"^^<http://www.w3.org/2001/XMLSchema#decimal>");
+    Assert::equals(t[2].o.value, "\"2e3\"^^<http://www.w3.org/2001/XMLSchema#double>");
+    Assert::equals(t[3].o.value, "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>");
+    Assert::equals(t[4].o.value, "\"chat\"@fr");
+    Assert::equals(t[5].o.value, "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+    // a blank node of a pattern is a variable nobody can ask for
+    Assert::isTrue(t[6].o.variable);
+    Assert::isTrue(t[7].o.variable);
+    Assert::isTrue(t[6].o.value != t[7].o.value);
+}
+
+@test
+fn test_groups_optional_union_and_graph_are_nested() {
+    var q = SpParser::parse("ASK { ?s ?p ?o OPTIONAL { ?o <e:q> ?x } { ?s <e:a> 1 } UNION { ?s <e:b> 2 } UNION { ?s <e:c> 3 } GRAPH ?g { ?s ?p ?o } GRAPH <e:g> { ?a ?b ?c } }");
+    Assert::equals(q.form, "ask");
+    var parts = q.pattern.parts;
+    Assert::equals(parts.size(), 5);
+    Assert::equals(parts[0].kind, "bgp");
+    Assert::equals(parts[1].kind, "optional");
+    Assert::equals(parts[1].parts[0].parts[0].triples[0].p.value, "<e:q>");
+    Assert::equals(parts[2].kind, "union");
+    Assert::equals(parts[2].parts.size(), 3);
+    Assert::equals(parts[3].kind, "graph");
+    Assert::isTrue(parts[3].graph!!.variable);
+    Assert::equals(parts[4].graph!!.value, "<e:g>");
+}
+
+@test
+fn test_expressions_follow_the_usual_precedence() {
+    var q = SpParser::parse("SELECT * { ?s ?p ?o FILTER(?a + 2 * ?b > 10 || !bound(?c) && ?d != -1) }");
+    var f = q.pattern.filters[0];
+    Assert::equals(f.op, "||");
+    Assert::equals(f.args[0].op, ">");
+    Assert::equals(f.args[0].args[0].op, "+");
+    Assert::equals(f.args[0].args[0].args[1].op, "*");
+    Assert::equals(f.args[1].op, "&&");
+    Assert::equals(f.args[1].args[0].op, "!");
+    Assert::equals(f.args[1].args[0].args[0].op, "BOUND");
+    // (a sign stuck to a number is the number's sign: `-1` is a term)
+    Assert::equals(f.args[1].args[1].args[1].op, "term");
+    Assert::equals(f.args[1].args[1].args[1].term!!.value, "\"-1\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+    var spaced = SpParser::parse("SELECT * { ?s ?p ?o FILTER(?d != - 1) }");
+    Assert::equals(spaced.pattern.filters[0].args[1].op, "neg");
+    // a function call needs no brackets around it after FILTER
+    Assert::equals(SpParser::parse("SELECT * { ?s ?p ?o FILTER regex(?o, \"x\", \"i\") }").pattern.filters[0].args.size(), 3);
+}
+
+@test
+fn test_a_malformed_query_is_refused() {
+    Assert::isTrue(refused("SELECT WHERE"));
+    Assert::isTrue(refused("SELECT * { ?s ?p }"));
+    Assert::isTrue(refused("SELECT * { ?s ?p ?o"));
+    Assert::isTrue(refused("SELECT * { ?s e:p ?o }"));
+    Assert::isTrue(refused("SELECT * { ?s ?p ?o } LIMIT x"));
+    Assert::isTrue(refused("SELECT * { ?s ?p \"open }"));
+    Assert::isTrue(refused("SELECT * { ?s <e:p>/ ?o }"));
+    // SERVICE is read: it is refused when the query runs, unless it is SILENT
+    Assert::isFalse(refused("SELECT * { ?s <e:p> ?o SERVICE <e:x> { ?s ?p ?o } }"));
+    Assert::isTrue(refused("SELECT * { ?s <e:p> ?o SERVICE \"x\" { ?s ?p ?o } }"));
+    Assert::isTrue(refused("SELECT * { ?s ?p ?o } extra"));
+    Assert::isFalse(refused("SELECT * { }"));
+    Assert::isFalse(refused("select * where { ?s ?p ?o . } limit 1"));
+}
+
+@test
+fn test_property_paths_are_read() {
+    var t = SpParser::parse("SELECT * { ?s <e:a>/^<e:b>|<e:c>* ?o . ?s !(<e:d>|^<e:e>) ?x . ?s (<e:f>/<e:g>)+ ?y . ?s <e:h>? ?z }").pattern.parts[0].triples;
+    Assert::equals(t[0].path!!.kind, "alt");
+    Assert::equals(t[0].path!!.parts[0].kind, "seq");
+    Assert::equals(t[0].path!!.parts[0].parts[1].kind, "inv");
+    Assert::equals(t[0].path!!.parts[1].kind, "star");
+    Assert::equals(t[1].path!!.kind, "neg");
+    Assert::equals(t[1].path!!.parts.size(), 2);
+    Assert::equals(t[1].path!!.parts[1].kind, "inv");
+    Assert::equals(t[2].path!!.kind, "plus");
+    Assert::equals(t[2].path!!.parts[0].kind, "seq");
+    Assert::equals(t[3].path!!.kind, "opt");
+    // a path of one predicate stays a plain triple pattern
+    Assert::equals(SpParser::parse("SELECT * { ?s (<e:a>) ?o }").pattern.parts[0].triples[0].path, null);
+}
+
+@test
+fn test_prefixed_names_with_dots_and_escapes() {
+    // a prefix with a dot, a local part with escaped characters
+    var q = SpParser::parse("PREFIX x.y: <e:x#> PREFIX : <e:> SELECT * { :a.b x.y:p :c\\~z\\. . :a :b :c:d\\? }");
+    var triples = q.pattern.parts[0].triples;
+    Assert::equals(triples[0].s.value, "<e:a.b>");
+    Assert::equals(triples[0].p.value, "<e:x#p>");
+    Assert::equals(triples[0].o.value, "<e:c~z.>");
+    Assert::equals(triples[1].o.value, "<e:c:d?>");
+    // a colon is not escaped
+    Assert::isTrue(refused("PREFIX : <e:> SELECT * { :a :b :c\\:z }"));
+    // a relative IRI against a base without a path
+    Assert::equals(SpParser::parse("BASE <base:> SELECT * { <s> ?p <#o> }").pattern.parts[0].triples[0].s.value, "<base:s>");
+    // two sub-queries joined by UNION
+    Assert::equals(SpParser::parse("SELECT * { { SELECT (1 AS ?x) {} } UNION { SELECT (2 AS ?x) {} } }").pattern.parts[0].kind, "union");
+}
+
+@test
+fn test_a_relative_iri_is_resolved_against_the_base() {
+    var base = "http://example.com/xxx/abc";
+    Assert::equals(SpParser::resolved("", base), "http://example.com/xxx/abc");
+    Assert::equals(SpParser::resolved("def", base), "http://example.com/xxx/def");
+    Assert::equals(SpParser::resolved("#ghi", base), "http://example.com/xxx/abc#ghi");
+    Assert::equals(SpParser::resolved("./jkl", base), "http://example.com/xxx/jkl");
+    Assert::equals(SpParser::resolved("../mno", base), "http://example.com/mno");
+    Assert::equals(SpParser::resolved("/pqr", base), "http://example.com/pqr");
+    Assert::equals(SpParser::resolved("a/./b/../c?x=1#f", base), "http://example.com/xxx/a/c?x=1#f");
+    Assert::equals(SpParser::resolved("//example.net/z", base), "http://example.net/z");
+    Assert::equals(SpParser::resolved("urn:x:y", base), "urn:x:y");
+    Assert::equals(SpParser::resolved("s", "base:"), "base:s");
+    Assert::equals(SpParser::resolved("x", "http://example.org"), "http://example.org/x");
+    Assert::equals(SpParser::resolved("x", null), "x");
+}
+
+fn update_refused(text: String): bool {
+    try {
+        SpParser::parse_update(text);
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+@test
+fn test_sub_queries_service_and_what_ends_a_list_of_predicates() {
+    // a sub-query as the whole content of a group, also under GRAPH and OPTIONAL
+    Assert::equals(SpParser::parse("SELECT * { SELECT ?s { ?s ?p ?o } }").pattern.parts[0].kind, "subquery");
+    Assert::isFalse(refused("SELECT * { GRAPH ?g { SELECT ?s { ?s ?p ?o } LIMIT 2 } }"));
+    Assert::isFalse(refused("SELECT * { ?s ?p ?o OPTIONAL { SELECT ?s { ?s ?p ?o } } }"));
+    // a semicolon may end a list of predicates before a keyword
+    Assert::isFalse(refused("SELECT * { ?s <e:p> ?o ; OPTIONAL { ?s <e:q> ?x } }"));
+    Assert::isFalse(refused("SELECT * { ?s <e:p> ?o ; FILTER(?o > 1) }"));
+    // SERVICE is read, with or without SILENT; its endpoint is an IRI or a variable
+    var service = SpParser::parse("SELECT * { SERVICE SILENT <e:x> { ?s ?p ?o } }").pattern.parts[0];
+    Assert::equals(service.kind, "service");
+    Assert::equals(service.name, "silent");
+    Assert::isFalse(refused("SELECT * { SERVICE ?where { ?s ?p ?o } }"));
+    // the variables of a VALUES written after a grouped query may be returned
+    Assert::isFalse(refused("SELECT ?x (COUNT(*) AS ?n) { ?s ?p ?o } GROUP BY ?s VALUES ?x { 1 }"));
+    Assert::isTrue(refused("SELECT ?p (COUNT(*) AS ?n) { ?s ?p ?o } GROUP BY ?s"));
+}
+
+@test
+fn test_blank_node_labels_of_an_update() {
+    // the same label in two GRAPH blocks of one INSERT DATA is the same node
+    Assert::isFalse(update_refused("INSERT DATA { GRAPH <e:g> { _:a <e:p> 1 } GRAPH <e:h> { _:a <e:p> 2 } }"));
+    // the same label in two operations of one request is refused
+    Assert::isTrue(update_refused("INSERT DATA { _:a <e:p> 1 } ; INSERT DATA { _:a <e:p> 2 }"));
+    Assert::isFalse(update_refused("INSERT DATA { _:a <e:p> 1 } ; INSERT DATA { _:b <e:p> 2 }"));
+}

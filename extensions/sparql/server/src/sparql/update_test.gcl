@@ -1,0 +1,154 @@
+/// Tests of the updates of the SPARQL engine written in GCL.
+
+fn up(text: String) {
+    SpUpdater::run(text, false, "t", null, null);
+}
+
+fn all_of(graph: String): Array<String> {
+    return sorted_rows(graph, null, null, null);
+}
+
+fn up_refused(text: String): bool {
+    try {
+        up(text);
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+fn update_reset() {
+    for (_, name in graphs()) {
+        if (name == "default" || name.startsWith("<u:")) {
+            drop_graph(name);
+        }
+    }
+}
+
+@test
+fn test_insert_data_and_delete_data() {
+    update_reset();
+    up("PREFIX u: <u:> INSERT DATA { u:a u:p 1 , \"x\"@fr . GRAPH u:g { u:b u:p u:c } }");
+    Assert::equals(all_of("default"), ["<u:a> <u:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer>", "<u:a> <u:p> \"x\"@fr"]);
+    Assert::equals(all_of("<u:g>"), ["<u:b> <u:p> <u:c>"]);
+    up("DELETE DATA { <u:a> <u:p> 1 } ; DELETE DATA { GRAPH <u:g> { <u:b> <u:p> <u:c> . <u:absent> <u:p> 1 } }");
+    Assert::equals(all_of("default"), ["<u:a> <u:p> \"x\"@fr"]);
+    Assert::equals(all_of("<u:g>").size(), 0);
+    // a blank node written by a request is its own
+    up("INSERT DATA { _:b <u:p> _:b }");
+    // (its label carries the request's mark, then 32 random digits)
+    var own = all_of("default")[1].split(' ');
+    Assert::isTrue(own[0].startsWith("_:tx") && own[0].endsWith("o0s0u_b") && own[0] == own[2]);
+    update_reset();
+}
+
+@test
+fn test_delete_insert_where_computes_then_applies() {
+    update_reset();
+    up("INSERT DATA { <u:a> <u:n> 1 . <u:b> <u:n> 2 . GRAPH <u:g> { <u:c> <u:n> 3 } }");
+    up("DELETE { ?s <u:n> ?n } INSERT { ?s <u:n> ?m } WHERE { ?s <u:n> ?n BIND(?n + 10 AS ?m) }");
+    Assert::equals(all_of("default"), ["<u:a> <u:n> \"11\"^^<http://www.w3.org/2001/XMLSchema#integer>", "<u:b> <u:n> \"12\"^^<http://www.w3.org/2001/XMLSchema#integer>"]);
+    // WITH: the pattern and the templates in one graph
+    up("WITH <u:g> DELETE { ?s <u:n> ?n } INSERT { ?s <u:seen> true } WHERE { ?s <u:n> ?n }");
+    Assert::equals(all_of("<u:g>"), ["<u:c> <u:seen> \"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>"]);
+    // INSERT into a graph named by the solution; DELETE WHERE
+    up("INSERT { GRAPH ?s { ?s <u:copy> ?n } } WHERE { ?s <u:n> ?n }");
+    Assert::equals(all_of("<u:a>").size(), 1);
+    up("DELETE WHERE { <u:a> ?p ?o }");
+    Assert::equals(all_of("default").size(), 1);
+    // USING: the pattern reads another graph than the default one
+    up("INSERT { ?s <u:from> <u:g> } USING <u:g> WHERE { ?s <u:seen> ?x }");
+    Assert::isTrue(all_of("default").index_of("<u:c> <u:from> <u:g>") >= 0);
+    update_reset();
+}
+
+@test
+fn test_an_operation_sees_what_the_previous_ones_did() {
+    update_reset();
+    up("INSERT DATA { <u:a> <u:p> <u:b> } ; INSERT { ?o <u:q> ?s } WHERE { ?s <u:p> ?o } ; DELETE WHERE { ?s <u:p> ?o }");
+    Assert::equals(all_of("default"), ["<u:b> <u:q> <u:a>"]);
+    update_reset();
+}
+
+@test
+fn test_clear_drop_create_and_copies_between_graphs() {
+    update_reset();
+    up("INSERT DATA { <u:a> <u:p> 1 . GRAPH <u:g> { <u:b> <u:p> 2 } }");
+    up("CREATE GRAPH <u:new>");
+    Assert::isTrue(graphs().index_of("<u:new>") >= 0);
+    Assert::isTrue(up_refused("CREATE GRAPH <u:new>"));
+    up("CREATE SILENT GRAPH <u:new>");
+    Assert::isTrue(up_refused("DROP GRAPH <u:absent>"));
+    up("DROP SILENT GRAPH <u:absent>");
+    up("ADD <u:g> TO DEFAULT");
+    Assert::equals(all_of("default").size(), 2);
+    up("COPY DEFAULT TO <u:new>");
+    Assert::equals(all_of("<u:new>").size(), 2);
+    up("MOVE <u:g> TO <u:new>");
+    Assert::equals(all_of("<u:new>").size(), 1);
+    Assert::isTrue(graphs().index_of("<u:g>") < 0);
+    up("CLEAR DEFAULT");
+    Assert::equals(all_of("default").size(), 0);
+    up("DROP ALL");
+    Assert::isTrue(graphs().index_of("<u:new>") < 0);
+    Assert::isTrue(up_refused("LOAD <http://example.org/doc.ttl>"));
+    up("LOAD SILENT <http://example.org/doc.ttl>");
+    update_reset();
+}
+
+@test
+fn test_a_malformed_update_is_refused() {
+    Assert::isTrue(up_refused("INSERT DATA { ?s <u:p> 1 }"));
+    Assert::isTrue(up_refused("DELETE DATA { _:b <u:p> 1 }"));
+    Assert::isTrue(up_refused("DELETE { _:b <u:p> 1 } WHERE { ?s ?p ?o }"));
+    Assert::isTrue(up_refused("INSERT { ?s ?p ?o }"));
+    Assert::isTrue(up_refused("DROP <u:g>"));
+    Assert::isTrue(up_refused("WITH <u:g> INSERT DATA { <u:a> <u:p> 1 }"));
+    Assert::isTrue(up_refused("INSERT DATA { <u:a> <u:p> 1 } extra"));
+    Assert::isFalse(up_refused(""));
+    Assert::isFalse(up_refused("PREFIX u: <u:> CLEAR SILENT GRAPH u:nothing ;"));
+}
+
+@test
+fn test_the_dataset_of_the_protocol_is_the_one_an_update_reads() {
+    update_reset();
+    up("INSERT DATA { GRAPH <u:a> { <u:x> <u:p> 1 } GRAPH <u:b> { <u:y> <u:p> 2 } }");
+    // the pattern is read in the graph the protocol names: only <u:x> is copied
+    SpUpdater::run("INSERT { GRAPH <u:c> { ?s <u:q> ?o } } WHERE { ?s <u:p> ?o }", false, "t", ["u:a"], Array<String> {});
+    Assert::equals(all_of("<u:c>").size(), 1);
+    Assert::isTrue(all_of("<u:c>")[0].contains("<u:x>"));
+    // the request cannot choose another dataset
+    var refused = false;
+    try {
+        SpUpdater::run("WITH <u:b> INSERT { ?s <u:q> ?o } WHERE { ?s <u:p> ?o }", false, "t", ["u:a"], Array<String> {});
+    } catch {
+        refused = true;
+    }
+    Assert::isTrue(refused);
+    update_reset();
+}
+
+@test
+fn test_what_an_update_cannot_do_is_an_execution_failure() {
+    update_reset();
+    try {
+        up("LOAD <http://example.org/x>");
+        Assert::isTrue(false);
+    } catch (e) {
+        Assert::isTrue("${e}".contains("execution:"));
+    }
+    // a missing graph, or one already there for CREATE, is a fault of the request: 400 from the bridge, as in the
+    // embedded Oxigraph architecture, and not a failure
+    for (_, text in ["DROP GRAPH <u:absent>", "CREATE GRAPH <u:n> ; CREATE GRAPH <u:n>"]) {
+        try {
+            up(text);
+            Assert::isTrue(false);
+        } catch (e) {
+            Assert::isFalse("${e}".contains("execution:"));
+            Assert::isTrue("${e}".contains("does not exist") || "${e}".contains("already exists"));
+        }
+    }
+    // SILENT hides the failure
+    Assert::isFalse(up_refused("DROP SILENT GRAPH <u:absent>"));
+    update_reset();
+}

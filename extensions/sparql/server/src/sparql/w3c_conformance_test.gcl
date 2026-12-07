@@ -1,0 +1,261 @@
+// Six dataset tests of the W3C conformance suite for the GreyCat-native architecture, and their neighbours. One
+// depends on the engine: sq16, through the ordering of IRIs. The other five depend on how the suite runner loads their
+// data (see w3c-conformance/README.md). The engine passes all six, and these tests pin that down without the suite.
+// The expected answers are the W3C's for the cases of the suite. For the neighbours: Oxigraph 0.5.13's when it passes
+// the W3C case (ordering of IRIs, dataset-11, dataset-12b), the standard's otherwise. Oxigraph fails sq15, sq16 and
+// the three graph-from-named, and does not remove the duplicates of a default graph made of several FROM.
+
+fn bw_clean() {
+    for (_, name in graphs()) {
+        if (name == "default" || name.startsWith("<bw:")) {
+            drop_graph(name);
+        }
+    }
+}
+
+/// The rows of the answer in TSV, separated by "|", without the header. `ordered` false: the rows are sorted, because
+/// the query does not fix their order. `closed`: the graphs the token cannot read.
+fn bw_answer(query: String, closed: Array<String>?, ordered: bool): String {
+    try {
+        var written = SpEngine::written_for("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ${query}", false, null, null, SpRights::of(null, closed, null, null, false), 0, 0, SpWriter::TSV, "");
+        var rows = Array<String> {};
+        for (i, line in written.split('\n')) {
+            // the first line is the content type, the second the header
+            if (i >= 2 && line != "") {
+                // an integer or a boolean is reduced to its text, for readable expected answers
+                rows.add(line.replace("^^<http://www.w3.org/2001/XMLSchema#integer>", "").replace("^^<http://www.w3.org/2001/XMLSchema#boolean>", "").replace("\"", ""));
+            }
+        }
+        if (!ordered) {
+            rows.sort(SortOrder::asc);
+        }
+        var b = Buffer {};
+        for (i, row in rows) {
+            if (i > 0) {
+                b.add(" | ");
+            }
+            b.add(row);
+        }
+        return b.toString();
+    } catch (e) {
+        return "EXC ${e.message}";
+    }
+}
+
+fn bw_rows(query: String): String {
+    return bw_answer(query, null, false);
+}
+
+fn bw_ordered(query: String): String {
+    return bw_answer(query, null, true);
+}
+
+/// The three graphs of sq16, and a graph of names one of which starts with another.
+fn bw_data_order() {
+    ingest("<bw:g1>", ["<bw:s> <bw:p> <bw:o> .", "<bw:s1> <bw:p> <bw:o1> .", "<bw:s1> <bw:p> <bw:o2> .", "<bw:s1> <bw:p> <bw:o3> ."]);
+    ingest("<bw:g2>", ["<bw:s> <bw:p> <bw:o> .", "<bw:s2> <bw:p> <bw:o1> .", "<bw:s2> <bw:p> <bw:o2> ."]);
+    ingest("<bw:g3>", ["<bw:s> <bw:p> <bw:o> ."]);
+    var names = Array<String> {};
+    for (_, n in ["n", "n1", "n/a", "n#a", "n-a", "nA", "na", "n~", "n=1", "n?x", "m", "o"]) {
+        names.add("<bw:${n}> <bw:p> <bw:v> .");
+    }
+    ingest("<bw:o>", names);
+}
+
+/// The four graphs of dataset-11, and their copies for dataset-12b. A blank node only holds within its file: each
+/// graph has its own, as after a load by the suite runner.
+fn bw_data_dataset() {
+    for (_, mark in ["", "b"]) {
+        ingest("<bw:d1${mark}>", ["<bw:x> <bw:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .", "<bw:a> <bw:p> \"9\"^^<http://www.w3.org/2001/XMLSchema#integer> ."]);
+        ingest("<bw:d2${mark}>", ["<bw:x> <bw:q> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> ."]);
+        ingest("<bw:d3${mark}>", ["_:x3${mark} <bw:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .", "_:a3${mark} <bw:p> \"9\"^^<http://www.w3.org/2001/XMLSchema#integer> ."]);
+        ingest("<bw:d4${mark}>", ["_:x4${mark} <bw:q> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> ."]);
+    }
+}
+
+/// The two graphs of graph-from-named.trig.
+fn bw_data_named() {
+    ingest("<bw:n1>", ["<bw:s> <bw:p> <bw:o> ."]);
+    ingest("<bw:n2>", ["<bw:s> <bw:p> <bw:o> ."]);
+}
+
+// ---------------------------------------------------------------- sq16: the ordering of IRIs
+
+@test
+fn test_bw_sq16_order_by_and_limit_of_a_subquery_apply_to_each_graph() {
+    // The W3C case. In each graph, the rows are ordered by ?s then ?o, the first is skipped, two are kept. `<bw:s>`
+    // sorts before `<bw:s1>` and `<bw:s2>`: sorted after them, other rows would be returned.
+    bw_clean();
+    bw_data_order();
+    var sq16 = bw_rows("SELECT ?s ?o FROM NAMED <bw:g1> FROM NAMED <bw:g2> FROM NAMED <bw:g3> { GRAPH ?g { SELECT ?s ?o { ?s <bw:p> ?o } ORDER BY ?s ?o OFFSET 1 LIMIT 2 } }");
+    bw_clean();
+    Assert::equals(sq16, "<bw:s1>\t<bw:o1> | <bw:s1>\t<bw:o2> | <bw:s2>\t<bw:o1> | <bw:s2>\t<bw:o2>");
+}
+
+@test
+fn test_bw_an_iri_that_starts_another_is_ordered_before_it() {
+    // SPARQL orders IRIs as strings: an IRI that starts another comes before it, whatever character follows, placed
+    // before `>` (`#`, `-`, `/`, the digits, `=`) or after it (`?`, the letters, `~`).
+    bw_clean();
+    bw_data_order();
+    var ascending = bw_ordered("SELECT ?s { GRAPH <bw:o> { ?s <bw:p> ?v } } ORDER BY ?s");
+    var descending = bw_ordered("SELECT ?s { GRAPH <bw:o> { ?s <bw:p> ?v } } ORDER BY DESC(?s)");
+    var ends = bw_ordered("SELECT (MIN(?s) AS ?a) (MAX(?s) AS ?b) { GRAPH <bw:o> { ?s <bw:p> ?v } }");
+    var short = bw_ordered("SELECT (MIN(?s) AS ?a) (MAX(?s) AS ?b) { GRAPH <bw:o> { ?s <bw:p> ?v FILTER(?s = <bw:n> || ?s = <bw:n1>) } }");
+    var top = bw_ordered("SELECT ?s ?o { GRAPH <bw:g1> { ?s <bw:p> ?o } } ORDER BY DESC(?o) ?s LIMIT 2");
+    bw_clean();
+    Assert::equals(ascending, "<bw:m> | <bw:n> | <bw:n#a> | <bw:n-a> | <bw:n/a> | <bw:n1> | <bw:n=1> | <bw:n?x> | <bw:nA> | <bw:na> | <bw:n~> | <bw:o>");
+    Assert::equals(descending, "<bw:o> | <bw:n~> | <bw:na> | <bw:nA> | <bw:n?x> | <bw:n=1> | <bw:n1> | <bw:n/a> | <bw:n-a> | <bw:n#a> | <bw:n> | <bw:m>");
+    Assert::equals(ends, "<bw:m>\t<bw:o>");
+    Assert::equals(short, "<bw:n>\t<bw:n1>");
+    Assert::equals(top, "<bw:s1>\t<bw:o3> | <bw:s1>\t<bw:o2>");
+}
+
+@test
+fn test_bw_order_names_in_both_directions_and_for_blank_nodes() {
+    Assert::isTrue(SpEngine::order_names("<e:s>", "<e:s1>") < 0);
+    Assert::isTrue(SpEngine::order_names("<e:s1>", "<e:s>") > 0);
+    Assert::isTrue(SpEngine::order_names("<e:s>", "<e:s/a>") < 0);
+    Assert::isTrue(SpEngine::order_names("<e:s#a>", "<e:s>") > 0);
+    Assert::equals(SpEngine::order_names("<e:s>", "<e:s>"), 0);
+    // nothing in common beyond the start: the order of the texts is the right one
+    Assert::isTrue(SpEngine::order_names("<e:t>", "<e:s1>") > 0);
+    Assert::isTrue(SpEngine::order_names("<e:s1>", "<e:t>") < 0);
+    Assert::isTrue(SpEngine::order_names("<e:a>", "<e:s1>") < 0);
+    Assert::isTrue(SpEngine::order_names("<e:s>", "<e:sa>") < 0);
+    Assert::isTrue(SpEngine::order_names("<e:s~>", "<e:s>") > 0);
+    Assert::isTrue(SpEngine::order_names("<>", "<e:s>") < 0);
+    // a blank node has no closing sign: its label is compared as it is
+    Assert::isTrue(SpEngine::order_names("_:b", "_:b1") < 0);
+    Assert::isTrue(SpEngine::order_names("_:b1", "_:b") > 0);
+    // ORDER BY goes through here, and keeps blank nodes, IRIs then literals in this order
+    Assert::isTrue(SpEngine::order_terms("<e:s>", "<e:s1>") < 0);
+    Assert::isTrue(SpEngine::order_terms("_:z", "<e:a>") < 0);
+    Assert::isTrue(SpEngine::order_terms("<e:z>", "\"a\"") < 0);
+}
+
+@test
+fn test_bw_sq15_a_subquery_without_a_pattern_is_evaluated_once_per_graph() {
+    // The W3C case (sq15): the subquery does not depend on the graph, yet it is
+    // evaluated in each one. Oxigraph returns a single row.
+    bw_clean();
+    bw_data_named();
+    var sq15 = bw_rows("SELECT ?x FROM NAMED <bw:n1> FROM NAMED <bw:n2> { GRAPH ?g { SELECT ?x { VALUES ?x { 1 2 3 } } ORDER BY ?x OFFSET 1 LIMIT 1 } }");
+    var named = bw_rows("SELECT ?g ?s FROM NAMED <bw:n1> { GRAPH ?g { SELECT ?s { ?s ?p ?o } } }");
+    bw_clean();
+    Assert::equals(sq15, "2 | 2");
+    Assert::equals(named, "<bw:n1>\t<bw:s>");
+}
+
+// ---------------------------------------------------------------- dataset-11, dataset-12b: FROM and FROM NAMED
+
+@test
+fn test_bw_dataset_11_one_default_graph_and_several_named_graphs() {
+    // The W3C case: the same graph is the default graph (FROM) and a named graph (FROM NAMED).
+    bw_clean();
+    bw_data_dataset();
+    var all = bw_rows("SELECT ?g (isBlank(?s) AS ?b) ?p ?o FROM <bw:d1> FROM NAMED <bw:d1> FROM NAMED <bw:d2> FROM NAMED <bw:d3> FROM NAMED <bw:d4> { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } }");
+    bw_clean();
+    Assert::equals(all, "\tfalse\t<bw:p>\t1 | \tfalse\t<bw:p>\t9 | <bw:d1>\tfalse\t<bw:p>\t1 | <bw:d1>\tfalse\t<bw:p>\t9 | <bw:d2>\tfalse\t<bw:q>\t2 | <bw:d3>\ttrue\t<bw:p>\t1 | <bw:d3>\ttrue\t<bw:p>\t9 | <bw:d4>\ttrue\t<bw:q>\t2");
+}
+
+@test
+fn test_bw_dataset_12b_several_default_graphs_and_several_named_graphs() {
+    // The W3C case: the default graph is the union of four graphs, and the named graphs are four others.
+    bw_clean();
+    bw_data_dataset();
+    var all = bw_rows("SELECT ?g (isBlank(?s) AS ?b) ?p ?o FROM <bw:d1b> FROM <bw:d2b> FROM <bw:d3b> FROM <bw:d4b> FROM NAMED <bw:d1> FROM NAMED <bw:d2> FROM NAMED <bw:d3> FROM NAMED <bw:d4> { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } }");
+    bw_clean();
+    Assert::equals(all, "\tfalse\t<bw:p>\t1 | \tfalse\t<bw:p>\t9 | \tfalse\t<bw:q>\t2 | \ttrue\t<bw:p>\t1 | \ttrue\t<bw:p>\t9 | \ttrue\t<bw:q>\t2 | <bw:d1>\tfalse\t<bw:p>\t1 | <bw:d1>\tfalse\t<bw:p>\t9 | <bw:d2>\tfalse\t<bw:q>\t2 | <bw:d3>\ttrue\t<bw:p>\t1 | <bw:d3>\ttrue\t<bw:p>\t9 | <bw:d4>\ttrue\t<bw:q>\t2");
+}
+
+@test
+fn test_bw_neighbours_of_from_and_from_named() {
+    bw_clean();
+    bw_data_dataset();
+    // the same graph named twice by FROM: it is read only once (the standard: a union of graphs)
+    var twice = bw_rows("SELECT (COUNT(*) AS ?n) FROM <bw:d3> FROM <bw:d3> { ?s ?p ?o }");
+    // two graphs that hold the same triples: each counts once; the blank nodes stay distinct
+    var merged = bw_rows("SELECT (COUNT(*) AS ?n) FROM <bw:d1> FROM <bw:d1b> FROM <bw:d3> FROM <bw:d3b> { ?s ?p ?o }");
+    // FROM alone: no named graph. FROM NAMED alone: an empty default graph.
+    var from_only = bw_rows("SELECT ?g FROM <bw:d1> { GRAPH ?g { ?s ?p ?o } }");
+    var named_only = bw_rows("SELECT ?s FROM NAMED <bw:d2> { ?s ?p ?o }");
+    // a subquery reads the dataset of the query, outside GRAPH as inside it
+    var inner = bw_rows("SELECT ?s ?g FROM <bw:d1> FROM NAMED <bw:d2> { { SELECT ?s { ?s <bw:p> ?o } ORDER BY ?s LIMIT 1 } GRAPH ?g { SELECT ?x { ?x ?q ?v } } }");
+    bw_clean();
+    Assert::equals(twice, "2");
+    Assert::equals(merged, "6");
+    Assert::equals(from_only, "");
+    Assert::equals(named_only, "");
+    Assert::equals(inner, "<bw:a>\t<bw:d2>");
+}
+
+// ---------------------------------------------------------------- graph-from-named-1, 2 and 3: GRAPH, VALUES and FROM NAMED
+
+@test
+fn test_bw_graph_from_named_the_three_w3c_cases() {
+    bw_clean();
+    bw_data_named();
+    // 1: VALUES inside GRAPH binds the graph variable. Only the graph of FROM NAMED is walked.
+    var first = bw_rows("SELECT ?g ?x FROM NAMED <bw:n1> { GRAPH ?g { VALUES (?g ?x) { (UNDEF 1) (<bw:n1> 2) (<bw:n2> 3) (<bw:unknown> 4) } } }");
+    // 2: the variable is bound outside GRAPH to graphs outside the dataset.
+    var second = bw_rows("SELECT ?g ?x FROM NAMED <bw:n1> { VALUES ?g { <bw:n1> <bw:n2> <bw:unknown> } GRAPH ?g { VALUES ?x { 1 } } }");
+    // 3: GRAPH with a fixed IRI outside the dataset returns nothing, even without a triple pattern.
+    var third = bw_rows("SELECT ?x FROM NAMED <bw:n1> { { GRAPH <bw:n1> { VALUES ?x { 1 } } } UNION { GRAPH <bw:n2> { VALUES ?x { 2 } } } UNION { GRAPH <bw:unknown> { VALUES ?x { 3 } } } }");
+    bw_clean();
+    Assert::equals(first, "<bw:n1>\t1 | <bw:n1>\t2");
+    Assert::equals(second, "<bw:n1>\t1");
+    Assert::equals(third, "1");
+}
+
+@test
+fn test_bw_neighbours_of_graph_with_values() {
+    bw_clean();
+    bw_data_named();
+    // without FROM NAMED, every named graph is walked; an IRI that names no graph returns nothing
+    var every = bw_rows("SELECT ?g ?x { GRAPH ?g { VALUES (?g ?x) { (UNDEF 1) (<bw:n1> 2) (<bw:unknown> 4) } } }");
+    // an empty group returns one row per graph of the dataset
+    var empty = bw_rows("SELECT ?g FROM NAMED <bw:n1> { GRAPH ?g { } }");
+    // under OPTIONAL, a graph outside the dataset leaves the row, without ?x
+    var optional = bw_rows("SELECT ?g ?x FROM NAMED <bw:n1> { VALUES ?g { <bw:n1> <bw:n2> } OPTIONAL { GRAPH ?g { VALUES ?x { 1 } } } }");
+    bw_clean();
+    Assert::equals(every, "<bw:n1>\t1 | <bw:n1>\t2 | <bw:n2>\t1");
+    Assert::equals(empty, "<bw:n1>");
+    Assert::equals(optional, "<bw:n1>\t1 | <bw:n2>\t");
+}
+
+// ---------------------------------------------------------------- the rights of a token
+
+@test
+fn test_bw_a_forbidden_graph_stays_invisible_through_from_from_named_and_subqueries() {
+    bw_clean();
+    bw_data_order();
+    var closed = Array<String> {};
+    closed.add("bw:g1");
+    var seen = Array<String> {};
+    // through FROM, alone or with a permitted graph
+    seen.add(bw_answer("SELECT ?s ?o FROM <bw:g1> { ?s ?p ?o }", closed, false));
+    seen.add(bw_answer("SELECT ?s ?o FROM <bw:g1> FROM <bw:g3> { { SELECT ?s ?o { ?s ?p ?o } ORDER BY ?s } }", closed, false));
+    // through FROM NAMED, with GRAPH and a variable, a fixed IRI, or a variable bound by VALUES
+    seen.add(bw_answer("SELECT ?g ?s FROM NAMED <bw:g1> FROM NAMED <bw:g3> { GRAPH ?g { ?s ?p ?o } }", closed, false));
+    seen.add(bw_answer("SELECT ?x FROM NAMED <bw:g1> { GRAPH <bw:g1> { VALUES ?x { 1 } } }", closed, false));
+    seen.add(bw_answer("SELECT ?g FROM NAMED <bw:g1> FROM NAMED <bw:g3> { VALUES ?g { <bw:g1> <bw:g3> } GRAPH ?g { SELECT ?x { VALUES ?x { 1 } } } }", closed, false));
+    // through a subquery inside GRAPH, sorted and cut: the case of sq16
+    seen.add(bw_answer("SELECT ?s ?o { GRAPH ?g { SELECT ?s ?o { ?s <bw:p> ?o } ORDER BY ?s ?o OFFSET 1 LIMIT 2 } }", closed, false));
+    seen.add(bw_answer("SELECT ?g { GRAPH ?g { SELECT (COUNT(*) AS ?n) { ?s ?p ?o } } }", closed, false));
+    // without a ban, the graph is read
+    var open = bw_rows("SELECT ?s ?o FROM <bw:g1> { ?s ?p ?o }");
+    bw_clean();
+    Assert::equals(seen[0], "");
+    Assert::equals(seen[1], "<bw:s>\t<bw:o>");
+    Assert::equals(seen[2], "<bw:g3>\t<bw:s>");
+    Assert::equals(seen[3], "");
+    Assert::equals(seen[4], "<bw:g3>");
+    // (the graph <bw:o> is permitted: its ordered names are m, n, n#a, and the first is skipped)
+    Assert::equals(seen[5], "<bw:n#a>\t<bw:v> | <bw:n>\t<bw:v> | <bw:s2>\t<bw:o1> | <bw:s2>\t<bw:o2>");
+    Assert::equals(seen[6], "<bw:g2> | <bw:g3> | <bw:o>");
+    for (_, answer in seen) {
+        Assert::isFalse(answer.contains("bw:s1") || answer.contains("bw:g1") || answer.contains("bw:o3") || answer.startsWith("EXC"));
+    }
+    Assert::equals(open, "<bw:s1>\t<bw:o1> | <bw:s1>\t<bw:o2> | <bw:s1>\t<bw:o3> | <bw:s>\t<bw:o>");
+}

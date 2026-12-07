@@ -1,0 +1,134 @@
+# Security checks of the code on every pull request into develop or main and every push to develop or main.
+#
+# The job asks for its runner by CHECKS_RUNNER_TAG, a variable of the repository, as the verification jobs of ci.yml;
+# without SECRETS_RUNNER_TAG or CHECKS_RUNNER_TAG, Forgejo creates the run as failed (the matrix below, the one of
+# ci.yml). The tools are pinned, never checked against a checksum fetched at run time: trivy against the SHA-256
+# checksum written in this file, taken once from its release page; uv against the release and checksum written in
+# scripts/platform/verify_on_platform.sh; shellcheck-py and bandit by version. The token of the run reaches git through
+# its environment, never a command line.
+#
+#   files       no configuration, state, plan, key or environment file is tracked, in any commit of any branch;
+#   shell       shellcheck on every tracked shell script and on the git hooks scripts/hooks/pre-commit and pre-push
+#               (warnings and errors);
+#   python      bandit on every tracked Python file outside the tests (medium severity and above);
+#   opentofu    trivy configuration scan of the OpenTofu code (medium severity and above), with the checks embedded
+#               in the binary of the pinned release: no rule is fetched at run time. The Kubernetes manifests of
+#               deploy/cke/k8s/ are templates of templatefile (`${...}`), not YAML until OpenTofu renders them: trivy
+#               does not read them, and its Kubernetes checks do not cover them.
+#
+# No gitleaks here: the `secrets` job of ci.yml reads every commit when it arrives, and leak-scan-schedule.yml every
+# day the commits of the branches and tags that develop and main do not have (scripts/ci/leak_scan.sh).
+# The job uses no secret, only the read token that the forge gives to each run.
+name: security checks
+
+on:
+  pull_request:
+    branches: [develop, main]
+  push:
+    branches: [develop, main]
+
+jobs:
+  checks:
+    name: security checks
+    strategy:
+      matrix:
+        runner_tags:
+          - "${{ vars.SECRETS_RUNNER_TAG && vars.CHECKS_RUNNER_TAG && 'set' || format('{0}: {Set the repository variables SECRETS_RUNNER_TAG and CHECKS_RUNNER_TAG in Settings, Actions, Variables: the jobs choose their runners by these tags}', 'Missing runner tags') }}"
+    runs-on: ${{ vars.CHECKS_RUNNER_TAG }}
+    timeout-minutes: 30
+    steps:
+      - name: Check out the whole history
+        env:
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          EVENT_REF: ${{ github.ref }}
+          EVENT_SHA: ${{ github.sha }}
+          # the token reaches git through its environment only: never on a command line, never on the disk
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: http.extraHeader
+          GIT_CONFIG_VALUE_0: "Authorization: token ${{ github.token }}"
+          # a forge that stops answering fails the step at once: under 1 KiB/s for 60 s, git aborts the transfer
+          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
+        run: |
+          set -euo pipefail
+          export GIT_CONFIG_GLOBAL=/dev/null
+          # a folder of this job alone: a runner that serves several jobs never shares it or removes another job's
+          work="$(mktemp -d "$HOME/ci-job.XXXXXXXX")"
+          echo "CI_WORK=$work" >> "$GITHUB_ENV"
+          checkout="$work/repository"
+          mkdir -p "$work/bin"
+          git clone --quiet --no-checkout "$SERVER_URL/$REPOSITORY.git" "$checkout"
+          git -C "$checkout" fetch --quiet origin "$EVENT_REF" '+refs/heads/*:refs/remotes/origin/*'
+          git -C "$checkout" checkout --quiet --detach "$EVENT_SHA"
+          git -C "$checkout" rev-parse HEAD
+
+      - name: Install the tools
+        env:
+          TRIVY_VERSION: "0.76.2"
+          TRIVY_SHA256: "bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf"
+        run: |
+          set -euo pipefail
+          platform="$CI_WORK/repository/scripts/platform/verify_on_platform.sh"
+          UV_VERSION="$(sed -n 's/^UV_VERSION=\([0-9.]*\)$/\1/p' "$platform")"
+          UV_SHA256="$(sed -n 's/^UV_SHA256=\([0-9a-f]*\)$/\1/p' "$platform")"
+          [ -n "$UV_VERSION" ] && [ -n "$UV_SHA256" ] || { echo "ERROR: $platform names no uv release" >&2; exit 1; }
+          cd "$CI_WORK/bin"
+          fetch() {  # fetch <url> <sha256>: downloads an archive and checks it against its checksum
+            curl -q -sfL --max-time 300 -o "$(basename "$1")" "$1"
+            echo "$2  $(basename "$1")" | sha256sum -c - >/dev/null
+          }
+          fetch "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" "$TRIVY_SHA256"
+          tar -xzf "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" trivy
+          fetch "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz" "$UV_SHA256"
+          tar -xzf uv-x86_64-unknown-linux-gnu.tar.gz --strip-components=1
+          ./trivy --version | head -1
+          ./uv --version
+
+      - name: Forbidden files in any commit
+        run: |
+          set -euo pipefail
+          cd "$CI_WORK/repository"
+          forbidden='(^|/)(\.env(\..*)?|.*\.tfstate(\..*)?|.*\.tfplan|.*\.tfvars|.*_override\.tf|.*\.pem|.*\.key|.*\.p12|id_(rsa|ed25519|ecdsa)(\.pub)?|\.netrc|clever-tools\.json|allowed_signers)$'
+          found=$(git log --all --format= --name-only | sort -u | grep -E "$forbidden" | grep -vE '\.tfvars\.example$' || true)
+          if [ -n "$found" ]; then
+            echo "Forbidden files in the history:"
+            echo "$found"
+            exit 1
+          fi
+          echo "No forbidden file in the history."
+
+      - name: Shell scripts
+        env:
+          SHELLCHECK_PY_VERSION: "0.11.0.1"
+        run: |
+          set -euo pipefail
+          export PATH="$CI_WORK/bin:$PATH"
+          cd "$CI_WORK/repository"
+          files=$(git ls-files '*.sh' scripts/hooks/pre-commit scripts/hooks/pre-push)
+          if [ -z "$files" ]; then echo "No shell script."; exit 0; fi
+          # shellcheck disable=SC2086 # one argument per file; tracked names hold no space
+          timeout 600 uvx --quiet --from "shellcheck-py==${SHELLCHECK_PY_VERSION}" shellcheck --severity=warning $files
+
+      - name: Python code
+        env:
+          BANDIT_VERSION: "1.9.4"
+        run: |
+          set -euo pipefail
+          export PATH="$CI_WORK/bin:$PATH"
+          cd "$CI_WORK/repository"
+          files=$(git ls-files '*.py' | grep -vE '(^|/)(tests?/|test_[^/]*\.py$|conftest\.py$)' || true)
+          if [ -z "$files" ]; then echo "No Python file outside the tests."; exit 0; fi
+          # shellcheck disable=SC2086 # one argument per file; tracked names hold no space
+          timeout 600 uvx --quiet --python 3.13 "bandit==${BANDIT_VERSION}" --quiet --severity-level medium $files
+
+      - name: OpenTofu code
+        run: |
+          set -euo pipefail
+          cd "$CI_WORK/repository"
+          timeout 600 "$CI_WORK/bin/trivy" config --skip-check-update --quiet --exit-code 1 --severity MEDIUM,HIGH,CRITICAL --skip-dirs .terraform .
+
+      - name: Remove the folder of the job
+        if: always()
+        run: |
+          [ -z "${CI_WORK:-}" ] || rm -rf "$CI_WORK"

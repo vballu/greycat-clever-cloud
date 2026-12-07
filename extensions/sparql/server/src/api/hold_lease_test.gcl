@@ -1,0 +1,194 @@
+/// The hold of a graph with heartbeats: another launch takes it over only once its loader stayed silent longer
+/// than its lease, or when the operator asks for it, and a proof under way survives. Then the duplicate search through
+/// the value index and the grouped removals, as the server calls them (`add_within` with a cache, `remove_grouped` with
+/// a batch), on a subject large enough for the index to be asked, with long literals that share their first 400
+/// characters (kept in a node of their own, keyed by a hash).
+
+fn lease_hub(graph: String, count: int): Graph {
+    drop_graph(graph);
+    var g = Graph::get_or_create(graph, 0, 256, null, 2000000).resolve();
+    for (var i = 0; i < count; i++) {
+        g.add("<e:hub>", "<e:v>", "\"v${i}\"");
+    }
+    return g;
+}
+
+@test
+fn test_grouped_removals_and_cached_adds_agree_with_the_value_index_on_a_large_subject() {
+    var graph = "fb_batch";
+    var g = lease_hub(graph, 300);
+    var long = "";
+    for (var i = 0; i < 40; i++) {
+        long = "${long}0123456789";
+    }
+    var cache = SubjectCache::new();
+    for (var i = 0; i < 40; i++) {
+        Assert::isTrue(g.add_within("<e:hub>", "<e:v>", "\"${long}${i}\"", cache, null));
+    }
+    for (var round = 0; round < 3; round++) {
+        // duplicates, through a new cache: none is accepted
+        cache = SubjectCache::new();
+        for (var i = 0; i < 40; i++) {
+            Assert::isFalse(g.add_within("<e:hub>", "<e:v>", "\"${long}${i}\"", cache, null));
+        }
+        Assert::isFalse(g.add_within("<e:hub>", "<e:v>", "\"v${round}\"", cache, null));
+        Assert::equals(g.values, 340);
+        // grouped removal of the 40 long literals, and of 3 the subject does not hold
+        var batch = Removals::new();
+        for (var i = 0; i < 40; i++) {
+            g.remove_grouped("<e:hub>", "<e:v>", "\"${long}${i}\"", batch, null);
+        }
+        for (var i = 0; i < 3; i++) {
+            g.remove_grouped("<e:hub>", "<e:v>", "\"absent${i}\"", batch, null);
+        }
+        Assert::equals(batch.flush(null), 40);
+        Assert::equals(g.values, 300);
+        // removed once: a second removal finds nothing, and no search by value finds them
+        batch = Removals::new();
+        for (var i = 0; i < 40; i++) {
+            g.remove_grouped("<e:hub>", "<e:v>", "\"${long}${i}\"", batch, null);
+        }
+        Assert::equals(batch.flush(null), 0);
+        for (var i = 0; i < 40; i++) {
+            Assert::equals(match(graph, null, "<e:v>", "\"${long}${i}\"", 0, 10).rows.size(), 0);
+        }
+        // added again through one cache: each accepted once, over the ghost its removal left
+        cache = SubjectCache::new();
+        for (var i = 0; i < 40; i++) {
+            Assert::isTrue(g.add_within("<e:hub>", "<e:v>", "\"${long}${i}\"", cache, null));
+            Assert::isFalse(g.add_within("<e:hub>", "<e:v>", "\"${long}${i}\"", cache, null));
+        }
+        Assert::equals(g.values, 340);
+        for (var i = 0; i < 40; i++) {
+            Assert::equals(match(graph, null, "<e:v>", "\"${long}${i}\"", 0, 10).rows.size(), 1);
+        }
+    }
+    Assert::equals(match(graph, "<e:hub>", null, null, 0, 100000).rows.size(), 340);
+    Assert::equals(g.triples, 340);
+    drop_graph(graph);
+}
+
+/// What `bulk_hold` returns: "held" when it holds, else the refusal.
+fn lease_hold(graph: String, stamp: int, mark: int, lease: int, force: bool): String {
+    try {
+        if (bulk_hold(graph, stamp, mark, lease, force)) {
+            return "held";
+        }
+        return "no graph";
+    } catch (ex) {
+        return ex.message ?? "error";
+    }
+}
+
+fn lease_write(graph: String): String {
+    try {
+        ingest(graph, ["<e:b> <e:p> \"beta\" ."]);
+        return "written";
+    } catch (ex) {
+        return ex.message ?? "error";
+    }
+}
+
+/// A hold with heartbeats. While its loader sends heartbeats, any other launch is refused: two living
+/// loaders on one graph stay impossible. Once it stayed silent longer than its lease, another launch takes the
+/// hold over, and the graph never opens meanwhile: no write gets in.
+@test
+fn test_a_hold_is_taken_over_only_once_its_loader_stayed_silent_longer_than_its_lease() {
+    var graph = "fb_lease";
+    drop_graph(graph);
+    ingest(graph, ["<e:a> <e:p> \"alpha\" ."]);
+    Assert::equals(lease_hold("fb_absent", 1, 11, 60, false), "no graph");
+    Assert::equals(lease_hold(graph, 1, 11, 60, false), "held");
+    var g = Graph::by_name(graph)!!.resolve();
+    Assert::equals(g.closed, 1);
+    Assert::equals(g.closed_lease, 60);
+    Assert::isTrue(g.closed_seen != null);
+    // a second loader, of the same sorted set or of another, while the first sends heartbeats
+    var second = lease_hold(graph, 1, 12, 60, false);
+    Assert::isTrue(second.contains("held by another loader") && second.contains("after 60 s of silence"));
+    Assert::isTrue(lease_hold(graph, 2, 22, 1, false).contains("held by another loader"));
+    Assert::equals(g.closed_mark, 11);
+    Assert::isTrue(lease_write(graph).contains("closed to writes"));
+    // the holder itself holds again (its launch waited for GreyCat to come back), and sends a heartbeat
+    Assert::equals(lease_hold(graph, 1, 11, 60, false), "held");
+    Assert::isTrue(bulk_beat(graph, 1, 11));
+    Assert::isFalse(bulk_beat(graph, 1, 12));
+    // silent for less than its lease: still its own
+    var now = time::now().to(DurationUnit::seconds);
+    g.closed_seen = now - 30;
+    Assert::isTrue(lease_hold(graph, 1, 12, 60, false).contains("held by another loader"));
+    // silent longer than its lease: the second launch takes the hold over, the graph stayed held
+    g.closed_seen = now - 600;
+    Assert::equals(lease_hold(graph, 1, 12, 45, false), "held");
+    Assert::equals(g.closed, 1);
+    Assert::equals(g.closed_mark, 12);
+    Assert::equals(g.closed_lease, 45);
+    Assert::isTrue(g.closed_seen!! >= now);
+    Assert::isTrue(lease_write(graph).contains("closed to writes"));
+    // the first loader was only slow: its heartbeat says the hold is gone, and its release opens nothing
+    Assert::isFalse(bulk_beat(graph, 1, 11));
+    Assert::isFalse(bulk_release(graph, 1, 11));
+    Assert::equals(stats(graph)!!.closed, 1);
+    Assert::isTrue(lease_hold(graph, 1, 11, 60, false).contains("held by another loader"));
+    // the holder ends: the graph opens, and nothing of the lease is left
+    Assert::isTrue(bulk_release(graph, 1, 12));
+    Assert::isTrue(g.closed == null && g.closed_mark == null && g.closed_seen == null && g.closed_lease == null);
+    Assert::equals(lease_write(graph), "written");
+    drop_graph(graph);
+}
+
+/// The operator says the holder is dead (`force`, TAKE_OVER_HOLD=1): the hold passes to the new launch at once,
+/// whatever its lease, without the graph ever opening.
+@test
+fn test_a_living_hold_is_taken_over_at_once_when_the_operator_says_so() {
+    var graph = "fb_forced";
+    drop_graph(graph);
+    ingest(graph, ["<e:a> <e:p> \"alpha\" ."]);
+    Assert::equals(lease_hold(graph, 1, 11, 60, false), "held");
+    var g = Graph::by_name(graph)!!.resolve();
+    Assert::isTrue(lease_hold(graph, 1, 12, 60, false).contains("held by another loader"));
+    Assert::equals(g.closed_mark, 11);
+    Assert::equals(lease_hold(graph, 1, 12, 60, true), "held");
+    Assert::equals(g.closed_mark, 12);
+    Assert::isTrue(lease_write(graph).contains("closed to writes"));
+    // the launch it was taken from opens nothing, and its heartbeat says the hold is gone
+    Assert::isFalse(bulk_release(graph, 1, 11));
+    Assert::isFalse(bulk_beat(graph, 1, 11));
+    Assert::isTrue(bulk_open(graph));
+    Assert::isTrue(g.closed == null && g.closed_seen == null && g.closed_lease == null);
+    Assert::isTrue(lease_hold(graph, 1, 14, 0, false).contains("between 1 and 86400"));
+    Assert::isTrue(g.closed == null);
+    drop_graph(graph);
+}
+
+/// A proof under way survives the taking over of its hold: nothing was written since its last slice.
+/// It is still cancelled by a write, which can only come through an open graph.
+@test
+fn test_a_proof_under_way_stays_valid_when_its_hold_is_taken_over() {
+    var graph = "fb_proof";
+    drop_graph(graph);
+    ingest(graph, ["<e:a> <e:p> \"alpha\" ."]);
+    var g = Graph::by_name(graph)!!.resolve();
+    Assert::equals(lease_hold(graph, 7, 1, 60, false), "held");
+    // a proof under way, as its last slice left it
+    var progress = Bulk::progress(g);
+    progress.set("adopt_sort", 7);
+    progress.set("adopt_terms", 2);
+    progress.set("adopt_guard", Bulk::guard(g));
+    Assert::equals(bulk_progress(graph).adopting, 7);
+    // its loader dies; another launch takes the hold over
+    g.closed_seen = time::now().to(DurationUnit::seconds) - 600;
+    Assert::equals(lease_hold(graph, 7, 2, 60, false), "held");
+    Assert::equals(bulk_progress(graph).adopting, 7);
+    Assert::equals(bulk_progress(graph).adopt_terms, 2);
+    // heartbeats change nothing to it either
+    Assert::isTrue(bulk_beat(graph, 7, 2));
+    Assert::equals(bulk_progress(graph).adopting, 7);
+    // the other way out: opened by hand, one write, held again: the proof is gone
+    Assert::isTrue(bulk_open(graph));
+    Assert::equals(lease_write(graph), "written");
+    Assert::equals(lease_hold(graph, 7, 3, 60, false), "held");
+    Assert::equals(bulk_progress(graph).adopting, 0);
+    Assert::isTrue(bulk_release(graph, 7, 3));
+    drop_graph(graph);
+}

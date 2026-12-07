@@ -1,0 +1,15 @@
+# The tests of the SPARQL example, at pinned versions. uv.lock carries their hashes.
+# Run them with: uv run --locked pytest -n 4
+# pyoxigraph is the version the tools of the extension pin (extensions/sparql/tools/pyproject.toml):
+# fetch_eurovoc.py reads its download back with it.
+[project]
+name = "greycat-sparql-example"
+version = "0"
+requires-python = ">=3.13"
+dependencies = ["pyoxigraph==0.5.13"]
+
+[dependency-groups]
+dev = ["pytest==9.2.0", "pytest-timeout==2.4.0", "pytest-xdist==3.8.0"]
+
+[tool.uv]
+package = false

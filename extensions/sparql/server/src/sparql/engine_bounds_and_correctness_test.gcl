@@ -1,0 +1,919 @@
+// Bounds and correctness of the SPARQL engine in GCL: cost of REPLACE and REGEX, ceiling of a value at any depth,
+// deadline and total budget of what a query builds, fresh nodes of templates, exact decimals, INF and NaN, ASK and
+// NOW, argument types, dates, and XML and RDF/XML documents that are well formed or refused.
+// Each test in the "robustness", "correctness" and "formats" parts asserts what SPARQL 1.1 (or XML, RDF/XML) requires
+// in one case. Each test first prints what it observes.
+// The tests in the "families" part, at the end of the file, cover the other cases of each rule.
+// The tests in the "what holds" part assert behaviours that hold.
+
+fn bounds_ms(): int {
+    return time::now().to(DurationUnit::milliseconds);
+}
+
+/// BIND clauses that double a text of one character `c` up to 2^n characters, in ?t{n}.
+fn bounds_doubling(c: String, n: int): String {
+    var b = Buffer {};
+    b.add("BIND(\"${c}\" AS ?t0) ");
+    for (var i = 1; i <= n; i++) {
+        b.add("BIND(CONCAT(?t${i - 1}, ?t${i - 1}) AS ?t${i}) ");
+    }
+    return b.toString();
+}
+
+fn bounds_values(n: int): String {
+    var b = Buffer {};
+    for (var i = 0; i < n; i++) {
+        b.add("${i} ");
+    }
+    return b.toString();
+}
+
+fn bounds_short(text: String): String {
+    if (text.size() > 240) {
+        return "${text.slice(0, 240)}... (${text.size()} bytes)";
+    }
+    return text;
+}
+
+fn bounds_rights(): SpRights {
+    return SpRights::of(null, null, null, null, false);
+}
+
+// ------------------------------------------------------------------ robustness
+
+@test
+fn test_replace_output_is_bounded_in_time_and_in_memory() {
+    // a text of 128 Ki characters (under the ceiling of a value), a replacement of 200 `$0`: 26 MB to write, under a
+    // deadline of 1 s. The writing reads the clock and stops at the deadline.
+    var t0 = bounds_ms();
+    var answer = conf_within("SELECT (STRLEN(REPLACE(?t17, \"a\", \"${conf_rep("$0", 200)}\")) AS ?n) { ${bounds_doubling("a", 17)} }", false, SpLimits::of(1, 0));
+    var spent = bounds_ms() - t0;
+    println("REPLACE: ${spent} ms under a 1 s deadline: ${bounds_short(answer)}");
+    Assert::isTrue(spent < 1500);
+    Assert::isTrue(answer.startsWith("ERR"));
+}
+
+@test
+fn test_the_ceiling_of_a_value_holds_under_a_function() {
+    // TRIPLESTORE_VALUE_MAX_KIB (1 MB): a 100 MB value is refused under a function as it is at the top
+    var concat = conf_within("SELECT (STRLEN(CONCAT(${conf_rep("?t19, ", 199)}?t19)) AS ?n) { ${bounds_doubling("a", 19)} }", false, SpLimits::of(120, 0));
+    var gc = conf_within("SELECT (STRLEN(GROUP_CONCAT(?t18)) AS ?n) { ${bounds_doubling("a", 18)} VALUES ?k { ${bounds_values(300)} } }", false, SpLimits::of(120, 0));
+    var top = conf_within("SELECT (CONCAT(?t19, ?t19) AS ?n) { ${bounds_doubling("a", 19)} }", false, SpLimits::of(120, 0));
+    println("ceiling of a value: CONCAT under STRLEN ${bounds_short(concat)}");
+    println("ceiling of a value: GROUP_CONCAT under STRLEN ${bounds_short(gc)}");
+    println("ceiling of a value: CONCAT alone ${bounds_short(top)}");
+    Assert::isTrue(top.startsWith("ERR"));
+    Assert::isTrue(concat.startsWith("ERR"));
+    Assert::isTrue(gc.startsWith("ERR"));
+}
+
+@test
+fn test_a_pattern_with_many_groups_stops_at_the_deadline() {
+    // 32 Ki positions, 2,000 groups: each position allocates the slots of every group and counts them
+    var t0 = bounds_ms();
+    var answer = conf_within("SELECT (REGEX(?t15, \"x${conf_rep("()", 2000)}\") AS ?n) { ${bounds_doubling("b", 15)} }", false, SpLimits::of(1, 0));
+    var spent = bounds_ms() - t0;
+    println("REGEX with 2,000 groups: ${spent} ms under a 1 s deadline: ${bounds_short(answer)}");
+    Assert::isTrue(spent < 1500);
+}
+
+@test
+fn test_construct_is_bounded_by_the_ceiling_of_rows_and_by_the_deadline() {
+    var template = Buffer {};
+    for (var i = 0; i < 300; i++) {
+        template.add("[] <e:p${i}> ?a . ");
+    }
+    // 10,000 solutions under a ceiling of 20,000: 3 million triples written, deadline of 1 s
+    var t0 = bounds_ms();
+    var graph = conf_within("CONSTRUCT { ${template.toString()} } WHERE { VALUES ?a { ${bounds_values(100)} } VALUES ?b { ${bounds_values(100)} } }", false, SpLimits::of(1, 20000));
+    var spent = bounds_ms() - t0;
+    var lines = graph.split('\n').size() - 1;
+    println("CONSTRUCT: ${spent} ms under a 1 s deadline, ${lines} triples under a ceiling of 20,000, ${graph.size()} bytes");
+    Assert::isTrue(spent < 1500);
+    Assert::isTrue(lines <= 20000);
+}
+
+// ------------------------------------------------------------------ correctness
+
+@test
+fn test_a_blank_node_of_a_template_is_fresh_when_the_pattern_uses_its_label() {
+    // SPARQL 1.1 Query 16.2.1: the labels of a template belong to the template, a fresh node per solution.
+    // SPARQL 1.1 Update 3.1.3: the blank nodes of an INSERT template are fresh.
+    conf_clean();
+    ingest("default", ["<e:x> <e:p> <e:y> ."]);
+    var constructed = conf_answer("CONSTRUCT { _:b <e:q> <e:z> } WHERE { _:b <e:p> ?o }", false);
+    SpUpdater::run("INSERT { _:b <e:q> <e:z> } WHERE { _:b <e:p> ?o }", false, "m", null, null);
+    var inserted = column("SELECT ?s { ?s <e:q> <e:z> }", "s", false);
+    conf_clean();
+    println("label of the template and of the pattern: CONSTRUCT returns ${constructed.replace("\n", " ")}; INSERT writes ${inserted}");
+    Assert::isTrue(constructed.startsWith("_:"));
+    Assert::equals(inserted.size(), 1);
+    Assert::isTrue(inserted[0] != "e:x");
+}
+
+@test
+fn test_a_path_in_a_construct_template_is_refused() {
+    // SPARQL 1.1, 19.8, ConstructTemplate: TriplesSameSubject, without a path. The query must be refused.
+    conf_clean();
+    ingest("default", ["<e:x> <e:p> <e:y> ."]);
+    var a = conf_answer("CONSTRUCT { <e:s> <e:a>/<e:b> <e:o> } WHERE {}", false);
+    var b = conf_answer("CONSTRUCT { ?s <e:p>* ?o } WHERE { ?s <e:p> ?o }", false);
+    conf_clean();
+    println("path in a template: ${a.replace("\n", " ")}; ${b.replace("\n", " ")}");
+    Assert::isTrue(a.startsWith("ERR"));
+    Assert::isTrue(b.startsWith("ERR"));
+}
+
+@test
+fn test_decimals_are_compared_exactly() {
+    // XML Schema 3.2.3: a decimal is exact, 18 digits at least. XPath op:numeric-equal, op:numeric-less-than.
+    var eq = conf_value("0.3 = 0.30000000000000001");
+    var gt = conf_value("0.30000000000000001 > 0.3");
+    var lt = conf_value("12345678901234567 < 12345678901234567.5");
+    var sorted = column("SELECT ?x { VALUES ?x { 0.30000000000000002 0.30000000000000001 0.3 } } ORDER BY ?x", "x", false);
+    println("decimals: 0.3 = 0.30000000000000001 → ${eq}; 0.30000000000000001 > 0.3 → ${gt}; 12345678901234567 < 12345678901234567.5 → ${lt}; sorted ${sorted}");
+    Assert::equals(eq, "false");
+    Assert::equals(gt, "true");
+    Assert::equals(lt, "true");
+    Assert::equals(sorted, ["0.3", "0.30000000000000001", "0.30000000000000002"]);
+}
+
+@test
+fn test_infinity_is_greater_than_the_largest_double() {
+    // XML Schema 3.2.5: INF is greater than any finite double; XPath: INF + 1 = INF
+    var d = "<http://www.w3.org/2001/XMLSchema#double>";
+    var eq = conf_value("\"INF\"^^${d} = \"1.7976931348623157E308\"^^${d}");
+    var plus = conf_value("STR(\"INF\"^^${d} + 1)");
+    var minus = conf_value("STR(\"-INF\"^^${d} - 1)");
+    println("INF: INF = 1.7976931348623157E308 → ${eq}; INF + 1 → ${plus}; -INF - 1 → ${minus}");
+    Assert::equals(eq, "false");
+    Assert::equals(plus, "INF");
+    Assert::equals(minus, "-INF");
+}
+
+@test
+fn test_nan_makes_comparisons_false_and_arithmetic_nan() {
+    // XPath op:numeric-less-than / greater-than: false when an argument is NaN; op:numeric-add: NaN
+    var d = "<http://www.w3.org/2001/XMLSchema#double>";
+    var le = conf_value("\"NaN\"^^${d} <= 1");
+    var ge = conf_value("0.0e0 / 0.0e0 >= 0.0e0 / 0.0e0");
+    var add = conf_value("STR(\"NaN\"^^${d} + 1)");
+    var kept = column("SELECT ?x { VALUES ?x { \"NaN\"^^${d} 5.0e0 } FILTER(!(?x <= 1)) }", "x", false);
+    println("NaN: NaN <= 1 → ${le}; NaN >= NaN → ${ge}; NaN + 1 → ${add}; FILTER(!(?x <= 1)) keeps ${kept}");
+    Assert::equals(le, "false");
+    Assert::equals(ge, "false");
+    Assert::equals(add, "NaN");
+    Assert::equals(kept, ["NaN", "5.0e0"]);
+}
+
+@test
+fn test_ask_follows_limit_and_offset() {
+    // SPARQL 1.1, 18.2.5.6 (Slice) and 18.5.2 (ASK): the answer says whether the sequence, modifiers applied, is empty
+    var zero = conf_answer("ASK { VALUES ?x { 1 } } LIMIT 0", false);
+    var past = conf_answer("ASK { VALUES ?x { 1 } } OFFSET 5", false);
+    println("ASK: LIMIT 0 → ${zero}; OFFSET 5 → ${past}");
+    Assert::isTrue(zero.contains("\"boolean\":false"));
+    Assert::isTrue(past.contains("\"boolean\":false"));
+}
+
+@test
+fn test_now_stays_the_same_during_one_query() {
+    // SPARQL 1.1, 17.4.5.1: every call of NOW() within one execution returns the same value
+    var now = column("SELECT DISTINCT ?n { ${bounds_doubling("a", 19)} VALUES ?x { 1 2 3 4 5 6 } BIND(IF(REGEX(?t19, \"x\"), 1, NOW()) AS ?n) }", "n", false);
+    println("NOW: values of NOW() in one query: ${now}");
+    Assert::equals(now.size(), 1);
+}
+
+@test
+fn test_substr_refuses_a_string_as_its_length() {
+    // SPARQL 1.1, 17.4.3.3: SUBSTR(string, xsd:integer, xsd:integer); a string as the length is an error
+    var v = conf_value("SUBSTR(\"abc\", 1, \"2\")");
+    println("SUBSTR: SUBSTR(\"abc\", 1, \"2\") → ${v}");
+    Assert::equals(v, "UNBOUND");
+}
+
+@test
+fn test_avg_of_decimals_stays_a_decimal() {
+    // SPARQL 1.1, 18.5.1.4: Avg = Sum / Count, in decimal (op:numeric-divide on xs:decimal)
+    var avg = column("SELECT (AVG(?x) AS ?a) { VALUES ?x { 0.1 0.2 } }", "a", false);
+    println("AVG: AVG(0.1, 0.2) → ${avg}");
+    Assert::equals(avg, ["0.15"]);
+}
+
+@test
+fn test_an_invalid_pattern_from_the_data_rejects_only_its_solution() {
+    // SPARQL 1.1, 17.3 and 17.4.3.14: an invalid pattern or invalid flags are an error of the expression;
+    // the FILTER rejects that solution, the others stay
+    var pattern = conf_answer("SELECT ?p { VALUES ?p { \"(\" \"a\" } FILTER(REGEX(\"a\", ?p)) }", false);
+    var flag = conf_answer("SELECT ?f { VALUES ?f { \"z\" \"i\" } FILTER(REGEX(\"A\", \"a\", ?f)) }", false);
+    println("pattern from the data: ${pattern}; ${flag}");
+    Assert::isTrue(pattern.contains("\"value\":\"a\""));
+    Assert::isTrue(flag.contains("\"value\":\"i\""));
+}
+
+@test
+fn test_patterns_are_read_as_xpath_says() {
+    // XPath F&O 3.1, 5.6.1: with the x flag, whitespace is removed before anything else; `{3,1}` is an error;
+    // 5.6.3: in the replacement, a lone `$` is an error
+    var x = conf_value("REGEX(\"aaa\", \"^a +$\", \"x\")");
+    var reversed = conf_value("REGEX(\"aaa\", \"a{3,1}\")");
+    var dollar = conf_value("REPLACE(\"abc\", \"b\", \"$\")");
+    println("XPath patterns: x → ${x}; a{3,1} → ${reversed}; REPLACE with a lone $ → ${dollar}");
+    Assert::equals(x, "true");
+    Assert::isTrue(reversed.startsWith("ERR") || reversed == "UNBOUND");
+    Assert::isTrue(dollar.startsWith("ERR") || dollar == "UNBOUND");
+}
+
+@test
+fn test_year_of_a_negative_year() {
+    // XML Schema 3.2.7: a negative year is written with a minus sign; YEAR returns -10
+    var y = conf_value("YEAR(\"-0010-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>)");
+    println("negative year: YEAR(-0010-…) → ${y}");
+    Assert::equals(y, "-10");
+}
+
+@test
+fn test_a_template_node_differs_from_a_stored_node_of_the_same_label() {
+    // 16.2.1: a template node is fresh, even when its label is that of a node in the data
+    conf_clean();
+    ingest("default", ["_:c0u_x <e:p> <e:y> ."]);
+    var g = conf_answer("CONSTRUCT { ?s <e:q> _:x } WHERE { ?s <e:p> ?o }", false);
+    conf_clean();
+    println("label of a stored node: ${g.replace("\n", " ")}");
+    var line = g.split('\n')[0];
+    var parts = line.split(' ');
+    Assert::isTrue(parts[0] != parts[2]);
+}
+
+// ------------------------------------------------------------------ formats
+
+/// The text written in a format, or the bare message of the refusal.
+fn bounds_written(query: String, results: String, graph: String): String {
+    try {
+        return SpEngine::written_for(query, false, null, null, bounds_rights(), 0, 0, results, graph);
+    } catch (e) {
+        return e.message ?? "no message";
+    }
+}
+
+// (The three tests below: XML 1.0 cannot carry these values. The answer is a "format: " refusal that says which one
+// and suggests another format, never a malformed document nor a value silently changed.)
+
+@test
+fn test_xml_refuses_a_control_character() {
+    // XML 1.0, 2.2 and 4.1 (WFC Legal Character): &#x1; &#x8; &#xC; are not permitted characters.
+    // Read back by xmllint: "xmlParseCharRef: invalid xmlChar value 1".
+    var xml = bounds_written("SELECT ?x { VALUES ?x { \"a\\u0001b\\bc\\fd\" } }", SpWriter::XML, "");
+    var rdf = bounds_written("CONSTRUCT { <e:s> <http://example.org/p> \"a\\u0002b\" } WHERE {}", "", SpWriter::RDFXML);
+    println("control character in XML: ${xml.replace("\n", " ")}");
+    println("control character in XML: ${rdf.replace("\n", " ")}");
+    Assert::isFalse(xml.contains("&#x0001;") || xml.contains("&#x8;") || xml.contains("&#xC;"));
+    Assert::isFalse(rdf.contains("&#x0002;"));
+    Assert::isTrue(xml.startsWith("format: ") && xml.contains("U+0001") && xml.contains(SpWriter::JSON));
+    Assert::isTrue(rdf.startsWith("format: ") && rdf.contains("U+0002") && rdf.contains(SpWriter::NTRIPLES));
+}
+
+@test
+fn test_rdfxml_splits_a_predicate_at_a_valid_xml_name() {
+    // XML 1.0, 2.3 (NameChar): U+00D7 is not one. Read back by xmllint: "error parsing attribute name".
+    var rdf = bounds_written("CONSTRUCT { <e:s> <http://example.org/a×b> \"v\" } WHERE {}", "", SpWriter::RDFXML);
+    println("XML name: ${rdf.replace("\n", " ")}");
+    Assert::isFalse(rdf.contains("<p:a×b"));
+    Assert::isTrue(rdf.contains("<p:b xmlns:p=\"http://example.org/a×\">v</p:b>"));
+}
+
+@test
+fn test_rdfxml_refuses_rdf_syntax_names_as_properties() {
+    // RDF 1.1 XML Syntax, 7.2.2 (coreSyntaxTerms) and 7.2.5 (propertyElementURIs): rdf:about, rdf:Description,
+    // rdf:nodeID… are not property elements; 7.4 (List Expand): rdf:li is read back as rdf:_1.
+    var about = bounds_written("CONSTRUCT { <e:s> <http://www.w3.org/1999/02/22-rdf-syntax-ns#about> \"v\" } WHERE {}", "", SpWriter::RDFXML);
+    var li = bounds_written("CONSTRUCT { <e:s> <http://www.w3.org/1999/02/22-rdf-syntax-ns#li> \"v\" } WHERE {}", "", SpWriter::RDFXML);
+    println("RDF/XML syntax names: ${about.replace("\n", " ")}");
+    println("RDF/XML syntax names: ${li.replace("\n", " ")}");
+    Assert::isFalse(about.contains("<p:about xmlns:p=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\""));
+    Assert::isFalse(li.contains("<p:li xmlns:p=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\""));
+    Assert::isTrue(about.startsWith("format: ") && li.startsWith("format: "));
+}
+
+// ------------------------------------------------------------------ what holds
+
+@test
+fn test_deep_expressions_class_subtractions_limits_paths_and_nan_answer_in_their_variants() {
+    conf_clean();
+    engine_data();
+    // the family of `test_a_long_expression_in_a_grouped_query_is_answered`: an expression of 20 nested calls and 30 operators in a grouped query, EXISTS in HAVING
+    var deep = conf_answer("SELECT ?c (STR(${conf_rep("STR(", 20)}?c${conf_rep(")", 20)}) AS ?y) (COUNT(*)${conf_rep(" + 1", 30)} AS ?n) { ?s <e:country> ?c } GROUP BY ?c HAVING (EXISTS { ?c <e:capital> ?k } && COUNT(*) > 0)", false);
+    println("holds, deep expression: ${bounds_short(deep)}");
+    Assert::isTrue(deep.contains("\"value\":\"e:France\"") && deep.contains("\"value\":\"32\""));
+    // the family of `test_a_class_subtraction_is_read_or_refused`: nested subtraction
+    Assert::equals(conf_value("REGEX(\"e\", \"^[a-z-[aeiou-[e]]]$\")"), "true");
+    Assert::equals(conf_value("REGEX(\"a\", \"^[a-z-[aeiou-[e]]]$\")"), "false");
+    // the family of `test_a_limit_on_one_pattern_that_repeats_a_variable_keeps_its_answers`: LIMIT and a repeated variable, read over every graph
+    ingest("<e:g2>", ["<e:Lyon> <e:same> <e:Lyon> .", "<e:a> <e:same> <e:b> ."]);
+    Assert::equals(column("SELECT ?s { ?s <e:same> ?s } LIMIT 1", "s", true), ["e:Lyon"]);
+    // the family of `test_the_ceiling_on_solutions_holds_inside_a_path`: an alternative path under a star is counted
+    var paths = conf_within("SELECT * { ?a (<e:country>|^<e:country>|<e:capital>|^<e:capital>)* ?b }", false, SpLimits::of(60, 10));
+    Assert::isTrue(paths.contains("execution: limit exceeded"));
+    // the family of `test_ask_and_limit_zero_read_no_more_than_they_need`: ASK stops, LIMIT 0 reads nothing
+    Assert::isTrue(conf_answer("SELECT * { ?s ?p ?o } LIMIT 0", false).contains("\"bindings\":[]"));
+    // the family of `test_nan_and_infinity_compare_as_xpath_says`: NaN equals nothing
+    Assert::equals(conf_value("0.0e0 / 0.0e0 = 0.0e0 / 0.0e0"), "false");
+    Assert::equals(conf_value("1.0e0 != 0.0e0 / 0.0e0"), "true");
+    conf_clean();
+    drop_graph("<e:g2>");
+}
+
+@test
+fn test_rights_hold_in_every_writer_and_path() {
+    // SpRights through query_as and its writers: hidden graph, hidden predicate, word search
+    conf_clean();
+    engine_data();
+    var closed = ["e:g"];
+    var hidden = ["<e:pop>"];
+    var names = SpEngine::written_for("SELECT ?g { GRAPH ?g { } }", true, null, null, SpRights::of(null, closed, null, null, false), 0, 0, SpWriter::CSV, "");
+    var counted = SpEngine::written_for("SELECT (COUNT(*) AS ?n) { GRAPH <e:g> { ?s ?p ?o } }", true, null, null, SpRights::of(null, closed, null, null, false), 0, 0, SpWriter::TSV, "");
+    var described = SpEngine::written_for("DESCRIBE <e:Paris>", false, null, null, SpRights::of(null, null, null, hidden, false), 0, 0, "", SpWriter::RDFXML);
+    var path = SpEngine::written_for("SELECT ?o { <e:Paris> !(<e:label>|<e:country>) ?o }", false, null, null, SpRights::of(null, null, null, hidden, false), 0, 0, SpWriter::XML, "");
+    var star = SpEngine::written_for("SELECT (COUNT(*) AS ?n) { ?a <e:pop>* ?b }", false, null, null, SpRights::of(null, null, null, hidden, false), 0, 0, SpWriter::CSV, "");
+    var all = SpEngine::written_for("SELECT (COUNT(*) AS ?n) { ?a ?p ?b }", false, null, null, SpRights::of(null, null, null, hidden, false), 0, 0, SpWriter::CSV, "");
+    println("holds, rights: ${names.replace("\r\n", " | ")}; ${counted.replace("\n", " | ")}; ${star.replace("\r\n", " | ")}; ${all.replace("\r\n", " | ")}");
+    conf_clean();
+    Assert::isFalse(names.contains("e:g"));
+    Assert::isTrue(counted.contains("\"0\"^^"));
+    Assert::isFalse(described.contains("2100000"));
+    Assert::isFalse(path.contains("2100000"));
+    // 6 visible triples out of 9
+    Assert::isTrue(all.contains("\r\n6\r\n"));
+    // the nodes of zero-length paths are those of the visible triples: Brest, which only has <e:pop>, is not among them
+    Assert::isTrue(star.contains("\r\n6\r\n"));
+}
+
+// ------------------------------------------------------------------ families
+
+/// Generous time limits, with a given ceiling on what the query builds.
+fn bounds_budget(bytes: int): SpLimits {
+    var limits = SpLimits::of(60, 0);
+    limits.made_max = bytes;
+    limits.read_share = 0; // what the query builds, not what it reads (TRIPLESTORE_READ_WEIGHT_PERCENT)
+    return limits;
+}
+
+@test
+fn test_every_value_made_at_any_depth_meets_the_ceiling_of_a_value() {
+    // the family of `test_the_ceiling_of_a_value_holds_under_a_function`: every function that returns a text, under another function, in an aggregate, a filter, a sort
+    var L = SpLimits::of(120, 0);
+    var big = bounds_doubling("a", 19);
+    var spaces = bounds_doubling(" ", 19);
+    var answers = Array<String> {};
+    // a 512 KiB text whose every space becomes `%20`: 1.5 MiB under STRLEN
+    answers.add(conf_within("SELECT (STRLEN(ENCODE_FOR_URI(?t19)) AS ?n) { ${spaces} }", false, L));
+    answers.add(conf_within("SELECT (STRLEN(REPLACE(?t19, \"a\", \"aaa\")) AS ?n) { ${big} }", false, L));
+    answers.add(conf_within("SELECT (STRLEN(UCASE(CONCAT(?t19, ?t19, ?t19))) AS ?n) { ${big} }", false, L));
+    answers.add(conf_within("SELECT (STRLEN(STR(CONCAT(?t19, ?t18, ?t18, \"a\"))) AS ?n) { ${big} }", false, L));
+    answers.add(conf_within("SELECT (SUBSTR(CONCAT(?t19, ?t19, ?t19), 1, 2) AS ?n) { ${big} }", false, L));
+    answers.add(conf_within("SELECT (STRLEN(STRBEFORE(CONCAT(?t19, ?t19, \"b\"), \"b\")) AS ?n) { ${big} }", false, L));
+    answers.add(conf_within("SELECT (IF(STRLEN(CONCAT(?t19, ?t19, ?t19)) > 0, 1, 2) AS ?n) { ${big} }", false, L));
+    answers.add(conf_within("SELECT (COALESCE(STRLEN(CONCAT(?t19, ?t19, ?t19)), 2) AS ?n) { ${big} }", false, L));
+    answers.add(conf_within("SELECT ?t0 { ${big} FILTER(STRLEN(CONCAT(?t19, ?t19, ?t19)) > 0) }", false, L));
+    answers.add(conf_within("SELECT ?t0 { ${big} } ORDER BY STRLEN(CONCAT(?t19, ?t19, ?t19))", false, L));
+    answers.add(conf_within("SELECT (COUNT(*) AS ?n) { ${big} } GROUP BY (STRLEN(CONCAT(?t19, ?t19, ?t19))) ", false, L));
+    answers.add(conf_within("SELECT (COUNT(*) AS ?n) { ${big} } HAVING (STRLEN(CONCAT(SAMPLE(?t19), SAMPLE(?t19), \"abc\")) > 0)", false, L));
+    answers.add(conf_within("SELECT (MAX(STRLEN(CONCAT(?t19, ?t19, ?t19))) AS ?n) { ${big} }", false, L));
+    answers.add(conf_within("SELECT (STRLEN(GROUP_CONCAT(DISTINCT CONCAT(?t18, STR(?k)); SEPARATOR=\"\")) AS ?n) { ${bounds_doubling("a", 18)} VALUES ?k { ${bounds_values(300)} } }", false, L));
+    answers.add(conf_within("CONSTRUCT { <e:s> <e:p> ?t0 } WHERE { ${big} FILTER(STRLEN(CONCAT(?t19, ?t19, ?t19)) > 0) }", false, L));
+    for (i, answer in answers) {
+        if (!(answer.startsWith("ERR") && answer.contains("execution: limit exceeded") && answer.contains("TRIPLESTORE_VALUE_MAX_KIB"))) {
+            println("ceiling at any depth, case ${i}: ${bounds_short(answer)}");
+        }
+        Assert::isTrue(answer.startsWith("ERR") && answer.contains("execution: limit exceeded") && answer.contains("TRIPLESTORE_VALUE_MAX_KIB"));
+    }
+    // under the ceiling, everything answers
+    Assert::isTrue(conf_within("SELECT (STRLEN(UCASE(CONCAT(?t18, ?t18))) AS ?n) { ${bounds_doubling("a", 18)} }", false, L).contains("\"value\":\"524288\""));
+    // in an update too
+    update_reset();
+    var told = "";
+    try {
+        SpUpdater::run_within("INSERT { <u:s> <u:p> ?n } WHERE { ${big} BIND(STRLEN(CONCAT(?t19, ?t19, ?t19)) AS ?n) }", false, "m", null, null, L);
+    } catch (e) {
+        told = e.message ?? "";
+    }
+    update_reset();
+    Assert::isTrue(told.startsWith("execution: limit exceeded") && told.contains("TRIPLESTORE_VALUE_MAX_KIB"));
+}
+
+@test
+fn test_every_loop_of_a_pattern_counts_and_reads_the_clock() {
+    // the family of `test_replace_output_is_bounded_in_time_and_in_memory` and `test_a_pattern_with_many_groups_stops_at_the_deadline`: REPLACE and REGEX in all their costly forms, under a 1 s deadline
+    var cases = Array<String> {};
+    // 800 times `$0`, 400 times `$1`, a replacement of 4,000 characters, over 128 Ki positions
+    cases.add("SELECT (STRLEN(REPLACE(?t17, \"a\", \"${conf_rep("$0", 800)}\")) AS ?n) { ${bounds_doubling("a", 17)} }");
+    cases.add("SELECT (STRLEN(REPLACE(?t17, \"(a)\", \"${conf_rep("$1", 400)}\")) AS ?n) { ${bounds_doubling("a", 17)} }");
+    cases.add("SELECT (STRLEN(REPLACE(?t17, \"a\", \"${conf_rep("xyzt", 1000)}\")) AS ?n) { ${bounds_doubling("a", 17)} }");
+    // 2,000 groups that capture something at every position
+    cases.add("SELECT (REGEX(?t15, \"${conf_rep("(b?)", 2000)}x\") AS ?n) { ${bounds_doubling("b", 15)} }");
+    cases.add("SELECT (REPLACE(?t15, \"x${conf_rep("()", 2000)}\", \"y\") AS ?n) { ${bounds_doubling("b", 15)} }");
+    for (i, query in cases) {
+        var t0 = bounds_ms();
+        var answer = conf_within(query, false, SpLimits::of(1, 0));
+        var spent = bounds_ms() - t0;
+        println("loops of a pattern, case ${i}: ${spent} ms: ${bounds_short(answer)}");
+        Assert::isTrue(spent < 1500);
+        Assert::isTrue(!answer.startsWith("ERR") || answer.contains("execution: "));
+    }
+    // outside a query, a pattern keeps its step ceiling
+    Assert::isTrue(Regex::compile("x${conf_rep("()", 50)}", "").found("${conf_rep("b", 1000)}x"));
+    Assert::equals(Regex::compile("(a)(b)?", "").replaced("ab-a-ab", "[$1$2]"), "[ab]-[a]-[ab]");
+}
+
+@test
+fn test_what_a_query_makes_has_a_total_budget() {
+    // `test_construct_is_bounded_by_the_ceiling_of_rows_and_by_the_deadline` and the total budget: graph returned, values kept, text of the answer, update
+    conf_clean();
+    engine_data();
+    var template = Buffer {};
+    for (var i = 0; i < 300; i++) {
+        template.add("[] <e:p${i}> ?a . ");
+    }
+    var pairs = "VALUES ?a { ${bounds_values(100)} } VALUES ?b { ${bounds_values(100)} }";
+    // the solutions ceiling applies to the triples of a returned graph, DESCRIBE included
+    var described = conf_within("DESCRIBE ?s { ?s ?p ?o }", false, SpLimits::of(60, 5));
+    Assert::isTrue(described.contains("execution: limit exceeded") && described.contains("TRIPLESTORE_SOLUTIONS_MAX"));
+    // the budget: 1 MB for 3,000,000 triples
+    var built = conf_within("CONSTRUCT { ${template.toString()} } WHERE { ${pairs} }", false, bounds_budget(1048576));
+    println("total budget: ${bounds_short(built)}");
+    Assert::isTrue(built.startsWith("ERR") && built.contains("execution: limit exceeded") && built.contains("TRIPLESTORE_QUERY_MEMORY_MAX_MIB"));
+    // computed values kept in the solutions: 2 MB in twenty BIND, then 10,000 values of 600 bytes
+    var kept = conf_within("SELECT (1 AS ?x) { ${bounds_doubling("a", 19)} }", false, bounds_budget(1048576));
+    var projected = conf_within("SELECT (CONCAT(?t9, STR(?a), STR(?b)) AS ?x) { ${bounds_doubling("a", 9)} ${pairs} }", false, bounds_budget(1048576));
+    var keyed = conf_within("SELECT (COUNT(*) AS ?n) { ${bounds_doubling("a", 9)} ${pairs} } GROUP BY (CONCAT(?t9, STR(?a), STR(?b)))", false, bounds_budget(1048576));
+    Assert::isTrue(kept.contains("TRIPLESTORE_QUERY_MEMORY_MAX_MIB"));
+    Assert::isTrue(projected.contains("TRIPLESTORE_QUERY_MEMORY_MAX_MIB"));
+    Assert::isTrue(keyed.contains("TRIPLESTORE_QUERY_MEMORY_MAX_MIB"));
+    // the text of the response, in every format
+    var formats = [SpWriter::JSON, SpWriter::XML, SpWriter::CSV, SpWriter::TSV];
+    for (_, format in formats) {
+        var L = bounds_budget(30000);
+        var told = "";
+        try {
+            SpWriter::write_within(SpEngine::answer_within("SELECT ?a ?b { ${pairs} }", false, null, null, L), format, "", L);
+        } catch (e) {
+            told = e.message ?? "";
+        }
+        Assert::isTrue(told.startsWith("execution: limit exceeded") && told.contains("TRIPLESTORE_QUERY_MEMORY_MAX_MIB"));
+    }
+    var G = bounds_budget(30000);
+    var as_rdf = "";
+    try {
+        SpWriter::write_within(SpEngine::answer_within("CONSTRUCT { <http://example.org/s> <http://example.org/p> ?a , ?b } WHERE { ${pairs} }", false, null, null, G), "", SpWriter::RDFXML, G);
+    } catch (e) {
+        as_rdf = e.message ?? "";
+    }
+    Assert::isTrue(as_rdf.contains("TRIPLESTORE_QUERY_MEMORY_MAX_MIB"));
+    // the clock is read during the writing: an answer whose deadline falls after the computation is not written
+    for (_, format in formats) {
+        var L = SpLimits::of(60, 0);
+        var answer = SpEngine::answer_within("SELECT ?a ?b { ${pairs} }", false, null, null, L);
+        L.deadline = time::now() - duration::new(1, DurationUnit::seconds);
+        var told = "";
+        try {
+            SpWriter::write_within(answer, format, "", L);
+        } catch (e) {
+            told = e.message ?? "";
+        }
+        Assert::isTrue(told.startsWith("execution: deadline exceeded"));
+    }
+    // under the budget, the same query answers
+    Assert::isTrue(SpWriter::write_within(SpEngine::answer_within("SELECT ?a ?b { ${pairs} }", false, null, null, bounds_budget(64000000)), SpWriter::CSV, "", bounds_budget(64000000)).contains("\r\n99,99\r\n"));
+    conf_clean();
+    // an update: template × solutions, under the solutions ceiling then under the budget
+    update_reset();
+    var over_rows = "";
+    try {
+        SpUpdater::run_within("INSERT { ${template.toString().replace("<e:p", "<u:p")} } WHERE { ${pairs} }", false, "m", null, null, SpLimits::of(60, 20000));
+    } catch (e) {
+        over_rows = e.message ?? "";
+    }
+    var over_budget = "";
+    try {
+        SpUpdater::run_within("INSERT { ${template.toString().replace("<e:p", "<u:p")} } WHERE { ${pairs} }", false, "m", null, null, bounds_budget(1048576));
+    } catch (e) {
+        over_budget = e.message ?? "";
+    }
+    var over_delete = "";
+    try {
+        SpUpdater::run_within("DELETE { <u:s> <u:p> ?a . <u:t> <u:p> ?b } WHERE { ${pairs} }", false, "m", null, null, SpLimits::of(60, 15000));
+    } catch (e) {
+        over_delete = e.message ?? "";
+    }
+    var written = all_of("default").size();
+    update_reset();
+    Assert::isTrue(over_rows.startsWith("execution: limit exceeded") && over_rows.contains("TRIPLESTORE_SOLUTIONS_MAX"));
+    Assert::isTrue(over_budget.startsWith("execution: limit exceeded") && over_budget.contains("TRIPLESTORE_QUERY_MEMORY_MAX_MIB"));
+    Assert::isTrue(over_delete.startsWith("execution: limit exceeded"));
+    Assert::equals(written, 0);
+}
+
+/// The first term of each line of a returned graph.
+fn bounds_subjects(graph: String): Array<String> {
+    var out = Array<String> {};
+    for (_, line in graph.split('\n')) {
+        if (line.size() > 0) {
+            out.add(line.slice(0, line.indexOf(' ')));
+        }
+    }
+    return out;
+}
+
+@test
+fn test_the_blank_nodes_of_a_template_are_its_own() {
+    // the family of `test_a_blank_node_of_a_template_is_fresh_when_the_pattern_uses_its_label` and `test_a_template_node_differs_from_a_stored_node_of_the_same_label`: label, `[]` and `[ … ]`, as subject and object, in CONSTRUCT and in
+    // every form of INSERT; the label made is neither the pattern's, nor that of a stored node, nor guessable
+    conf_clean();
+    ingest("default", ["<e:x> <e:p> <e:y> .", "<e:x2> <e:p> <e:y2> .", "_:b <e:r> <e:y> ."]);
+    var as_object = conf_answer("CONSTRUCT { ?o <e:q> _:b } WHERE { _:b <e:p> ?o }", false);
+    var both = conf_answer("CONSTRUCT { _:b <e:q> _:c . _:c <e:q> ?o } WHERE { _:b <e:p> _:c . _:c ?any ?o }", false);
+    var anonymous = conf_answer("CONSTRUCT { [] <e:q> [ <e:q> ?o ] } WHERE { [] <e:p> ?o }", false);
+    // the pattern's variable keeps its value beside the template's node
+    var beside = conf_answer("CONSTRUCT { _:b <e:from> ?s } WHERE { ?s <e:p> ?o . _:b <e:r> ?z }", false);
+    var once = conf_answer("CONSTRUCT { _:x <e:q> ?o } WHERE { ?s <e:p> ?o }", false);
+    var again = conf_answer("CONSTRUCT { _:x <e:q> ?o } WHERE { ?s <e:p> ?o }", false);
+    conf_clean();
+    println("template nodes: ${as_object.replace("\n", " ")}; ${both.replace("\n", " ")}; ${beside.replace("\n", " ")}");
+    Assert::isTrue(as_object.contains(" <e:q> _:g") && !as_object.contains("<e:q> <e:x>"));
+    Assert::isFalse(both.contains("<e:x") || both.contains("_:b ") || both.contains("<e:y> <e:q>"));
+    Assert::isFalse(anonymous.contains("<e:x"));
+    Assert::equals(bounds_subjects(anonymous).size(), 4);
+    Assert::isTrue(beside.contains(" <e:from> <e:x> .") && beside.contains(" <e:from> <e:x2> .") && !beside.contains("_:b "));
+    // one node per solution, and never the same ones from one query to the next: nothing can target a stored node
+    Assert::isTrue(bounds_subjects(once)[0] != bounds_subjects(once)[1]);
+    Assert::isTrue(bounds_subjects(once)[0] != bounds_subjects(again)[0]);
+    Assert::isTrue(bounds_subjects(once)[0].size() > 34);
+    // the updates
+    update_reset();
+    up("INSERT DATA { <u:x> <u:p> <u:y> . _:b <u:r> <u:y> }");
+    var stored = all_of("default")[1].split(' ')[0];
+    up("INSERT { GRAPH <u:g> { _:b <u:q> ?o . ?o <u:q> _:b . [] <u:q> [ <u:q> ?o ] } } WHERE { _:b <u:p> ?o }");
+    up("DELETE { ?s <u:never> ?o } INSERT { GRAPH <u:h> { _:b <u:q> ?o } } WHERE { _:b <u:r> ?o . ?s <u:p> ?o }");
+    var written = all_of("<u:g>");
+    var other = all_of("<u:h>");
+    update_reset();
+    println("template nodes, updates: ${written}; ${other}");
+    Assert::equals(written.size(), 4);
+    for (_, row in written) {
+        Assert::isFalse(row.contains("<u:x>") || row.contains(stored));
+    }
+    Assert::equals(other.size(), 1);
+    Assert::isTrue(other[0].startsWith("_:") && !other[0].startsWith(stored));
+}
+
+@test
+fn test_a_template_takes_no_path() {
+    // the family of `test_a_path_in_a_construct_template_is_refused`: every form of path, in every template
+    Assert::isTrue(parse_refused("CONSTRUCT { ?s ^<e:p> ?o } WHERE { ?s <e:p> ?o }"));
+    Assert::isTrue(parse_refused("CONSTRUCT { ?s <e:a>|<e:b> ?o } WHERE { ?s <e:p> ?o }"));
+    Assert::isTrue(parse_refused("CONSTRUCT { ?s !<e:a> ?o } WHERE { ?s <e:p> ?o }"));
+    Assert::isTrue(parse_refused("CONSTRUCT { ?s <e:p>? ?o } WHERE { ?s <e:p> ?o }"));
+    Assert::isTrue(parse_refused("CONSTRUCT { ?s <e:p>+ ?o } WHERE { ?s <e:p> ?o }"));
+    Assert::isTrue(parse_refused("CONSTRUCT { ?s <e:q> [ <e:a>/<e:b> ?o ] } WHERE { ?s <e:p> ?o }"));
+    Assert::isTrue(parse_refused("CONSTRUCT WHERE { ?s <e:a>/<e:b> ?o }"));
+    Assert::isTrue(parse_refused("CONSTRUCT WHERE { ?s <e:p>* ?o }"));
+    Assert::isTrue(up_refused("INSERT { ?s <e:a>/<e:b> ?o } WHERE { ?s <e:p> ?o }"));
+    Assert::isTrue(up_refused("DELETE { ?s <e:p>* ?o } WHERE { ?s <e:p> ?o }"));
+    Assert::isTrue(up_refused("INSERT DATA { <e:s> ^<e:p> <e:o> }"));
+    Assert::isTrue(up_refused("DELETE WHERE { ?s <e:a>|<e:b> ?o }"));
+    // what is not a path is still read: `a`, a predicate in brackets
+    Assert::isFalse(parse_refused("CONSTRUCT { ?s a <e:T> ; (<e:q>) ?o } WHERE { ?s <e:p> ?o }"));
+    Assert::isFalse(parse_refused("CONSTRUCT WHERE { ?s a ?o }"));
+}
+
+@test
+fn test_decimals_are_exact_wherever_they_are_read() {
+    // the family of `test_decimals_are_compared_exactly` and `test_avg_of_decimals_stays_a_decimal`: equality, order, sorting, MIN, MAX, IN, DISTINCT by value, division and average
+    var X = "http://www.w3.org/2001/XMLSchema#";
+    Assert::equals(conf_value("0.3 != 0.30000000000000001"), "true");
+    Assert::equals(conf_value("0.30000000000000001 <= 0.3"), "false");
+    Assert::equals(conf_value("0.3 IN (0.30000000000000001, 0.30000000000000002)"), "false");
+    Assert::equals(conf_value("0.30 = 0.3"), "true");
+    Assert::equals(conf_value("+00.300 = .3"), "true");
+    Assert::equals(conf_value("-0.0 = 0.0"), "true");
+    Assert::equals(conf_value("-0.30000000000000001 < -0.3"), "true");
+    Assert::equals(conf_value("-1.5 < 0.5"), "true");
+    Assert::equals(conf_value("-0.30000000000000001"), "-0.30000000000000001");
+    Assert::equals(conf_value("ABS(-0.30000000000000001)"), "0.30000000000000001");
+    Assert::equals(conf_value("- -1.50"), "1.5");
+    // (`-0.0` is a term, kept as written; computed, it is 0.0)
+    Assert::equals(conf_value("-0.0"), "-0.0");
+    Assert::equals(conf_value("-0.0 + 0"), "0.0");
+    Assert::equals(conf_value("- 0.0"), "0.0");
+    Assert::equals(conf_value("12345678901234567 = 12345678901234567.0"), "true");
+    Assert::equals(conf_value("12345678901234567.5 > 12345678901234567"), "true");
+    // beyond 64 bits, and beyond what a float holds
+    Assert::equals(conf_value("123456789012345678901234567890.5 > 123456789012345678901234567890"), "true");
+    Assert::equals(conf_value("0.000000000000000000000000000001 > 0.0000000000000000000000000000001"), "true");
+    Assert::equals(conf_value("\"1.50\"^^<${X}decimal> = \"1.5\"^^<${X}decimal>"), "true");
+    // with a double, the comparison stays that of doubles, as XPath requires
+    Assert::equals(conf_value("0.3 = 0.3e0"), "true");
+    Assert::equals(column("SELECT (MIN(?x) AS ?lo) { VALUES ?x { 0.30000000000000002 0.30000000000000001 0.3 } }", "lo", false), ["0.3"]);
+    Assert::equals(column("SELECT (MAX(?x) AS ?hi) { VALUES ?x { 0.30000000000000002 0.30000000000000001 0.3 } }", "hi", false), ["0.30000000000000002"]);
+    Assert::equals(column("SELECT ?x { VALUES ?x { 2 1.5 0.30000000000000001 -1 0.3 } } ORDER BY DESC(?x)", "x", false), ["2", "1.5", "0.30000000000000001", "0.3", "-1"]);
+    Assert::equals(column("SELECT ?x { VALUES ?x { 0.3 0.30000000000000001 } FILTER(?x > 0.3) }", "x", false), ["0.30000000000000001"]);
+    // division and average come out exact whenever they can
+    Assert::equals(conf_value("0.3 / 2"), "0.15");
+    Assert::equals(conf_value("1 / 8"), "0.125");
+    Assert::equals(conf_value("6 / 3"), "2.0");
+    Assert::equals(conf_value("-0.9 / 0.3"), "-3.0");
+    Assert::equals(conf_value("1.5 / 0.25"), "6.0");
+    Assert::isTrue(conf_value("1 / 3").startsWith("0.3333333333"));
+    Assert::equals(conf_value("1 / 0"), "UNBOUND");
+    Assert::equals(conf_value("1.0 / 0.0"), "UNBOUND");
+    Assert::equals(column("SELECT (AVG(?x) AS ?a) { VALUES ?x { 0.1 0.2 0.3 } }", "a", false), ["0.2"]);
+    Assert::equals(column("SELECT (AVG(?x) AS ?a) { VALUES ?x { 1 2 } }", "a", false), ["1.5"]);
+    Assert::equals(column("SELECT (AVG(?x) AS ?a) { VALUES ?x { 1 0.5 } }", "a", false), ["0.75"]);
+    Assert::equals(column("SELECT (AVG(?x) AS ?a) { VALUES ?x { 1.0e0 2 } }", "a", false), ["1.5"]);
+    Assert::isTrue(column("SELECT (AVG(?x) AS ?a) { VALUES ?x { 1 1 2 } }", "a", false)[0].startsWith("1.3333333333"));
+}
+
+@test
+fn test_infinity_and_nan_wherever_a_number_is_read() {
+    // the family of `test_infinity_is_greater_than_the_largest_double` and `test_nan_makes_comparisons_false_and_arithmetic_nan`: every operator and every function that reads a number
+    var d = "<http://www.w3.org/2001/XMLSchema#double>";
+    var inf = "\"INF\"^^${d}";
+    var minus = "\"-INF\"^^${d}";
+    var nan = "\"NaN\"^^${d}";
+    Assert::equals(conf_value("${inf} > \"1.7976931348623157E308\"^^${d}"), "true");
+    Assert::equals(conf_value("${minus} < \"-1.7976931348623157E308\"^^${d}"), "true");
+    Assert::equals(conf_value("${inf} = ${inf}"), "true");
+    Assert::equals(conf_value("${inf} = ${minus}"), "false");
+    Assert::equals(conf_value("${minus} < ${inf}"), "true");
+    Assert::equals(conf_value("STR(${inf} * 2)"), "INF");
+    Assert::equals(conf_value("STR(${inf} * -1)"), "-INF");
+    Assert::equals(conf_value("STR(${inf} - ${inf})"), "NaN");
+    Assert::equals(conf_value("STR(1 / ${inf})"), "0.0");
+    Assert::equals(conf_value("STR(ABS(${minus}))"), "INF");
+    Assert::equals(conf_value("STR(FLOOR(${inf}))"), "INF");
+    Assert::equals(conf_value("STR(-${inf})"), "-INF");
+    Assert::equals(conf_value("STR(1.0e308 * 10)"), "INF");
+    // an integer or a decimal has no infinity: an error of the expression
+    Assert::equals(conf_value("<http://www.w3.org/2001/XMLSchema#integer>(${inf})"), "UNBOUND");
+    Assert::equals(conf_value("SUBSTR(\"abc\", ${inf})"), "UNBOUND");
+    for (_, op in ["<", ">", "<=", ">="]) {
+        Assert::equals(conf_value("${nan} ${op} 1"), "false");
+        Assert::equals(conf_value("1 ${op} ${nan}"), "false");
+        Assert::equals(conf_value("${nan} ${op} ${nan}"), "false");
+        Assert::equals(conf_value("${nan} ${op} ${inf}"), "false");
+    }
+    Assert::equals(conf_value("${nan} = ${nan}"), "false");
+    Assert::equals(conf_value("${nan} != 1"), "true");
+    Assert::equals(conf_value("1 IN (${nan}, 1)"), "true");
+    Assert::equals(conf_value("${nan} IN (${nan})"), "false");
+    for (_, op in ["+", "-", "*", "/"]) {
+        Assert::equals(conf_value("STR(${nan} ${op} 1)"), "NaN");
+        Assert::equals(conf_value("STR(2.5 ${op} ${nan})"), "NaN");
+    }
+    Assert::equals(conf_value("STR(ABS(${nan}))"), "NaN");
+    Assert::equals(conf_value("STR(ROUND(${nan}))"), "NaN");
+    Assert::equals(conf_value("STR(-${nan})"), "NaN");
+    // "not a number" is false in a test, and the conversion to a boolean gives false too
+    Assert::equals(conf_value("IF(${nan}, 1, 2)"), "2");
+    Assert::equals(conf_value("!${nan}"), "true");
+    Assert::equals(conf_value("IF(${inf}, 1, 2)"), "1");
+    Assert::equals(conf_value("<http://www.w3.org/2001/XMLSchema#boolean>(${nan})"), "false");
+    Assert::equals(conf_value("SUBSTR(\"abc\", ${nan})"), "UNBOUND");
+    Assert::equals(column("SELECT (STR(SUM(?x)) AS ?t) { VALUES ?x { ${nan} 1.0e0 } }", "t", false), ["NaN"]);
+    Assert::equals(column("SELECT (STR(SUM(?x)) AS ?t) { VALUES ?x { ${inf} 1.0e0 } }", "t", false), ["INF"]);
+    // the sort stays total with them
+    Assert::equals(column("SELECT ?x { VALUES ?x { 1.0e0 ${inf} ${nan} ${minus} 0 } } ORDER BY ?x", "x", false), ["NaN", "-INF", "0", "1.0e0", "INF"]);
+}
+
+@test
+fn test_a_function_takes_its_arguments_in_their_types() {
+    // the family of `test_substr_refuses_a_string_as_its_length`: the type of every argument of every function
+    var X = "http://www.w3.org/2001/XMLSchema#";
+    Assert::equals(conf_value("SUBSTR(\"abc\", \"1\")"), "UNBOUND");
+    Assert::equals(conf_value("SUBSTR(\"abc\", 1, \"2\"@fr)"), "UNBOUND");
+    Assert::equals(conf_value("SUBSTR(\"abc\", 1, true)"), "UNBOUND");
+    Assert::equals(conf_value("SUBSTR(\"abc\", 1, <e:x>)"), "UNBOUND");
+    Assert::equals(conf_value("SUBSTR(\"abc\", 2, 1.0)"), "b");
+    Assert::equals(conf_value("SUBSTR(1, 1, 1)"), "UNBOUND");
+    Assert::equals(conf_value("LANGMATCHES(\"fr\"@en, \"fr\")"), "UNBOUND");
+    Assert::equals(conf_value("LANGMATCHES(\"fr\", 1)"), "UNBOUND");
+    Assert::equals(conf_value("LANGMATCHES(\"fr-BE\", \"FR\")"), "true");
+    Assert::equals(conf_value("isBlank(BNODE(\"x\"@fr))"), "UNBOUND");
+    Assert::equals(conf_value("isBlank(BNODE(1))"), "UNBOUND");
+    Assert::equals(conf_value("STRLEN(1)"), "UNBOUND");
+    Assert::equals(conf_value("UCASE(<e:x>)"), "UNBOUND");
+    Assert::equals(conf_value("CONCAT(\"a\", 1)"), "UNBOUND");
+    Assert::equals(conf_value("CONTAINS(\"a1\", 1)"), "UNBOUND");
+    Assert::equals(conf_value("STRSTARTS(\"a\"@fr, \"a\"@en)"), "UNBOUND");
+    Assert::equals(conf_value("REGEX(\"a\", 1)"), "UNBOUND");
+    Assert::equals(conf_value("REGEX(1, \"1\")"), "UNBOUND");
+    Assert::equals(conf_value("REGEX(\"a\", \"a\", 1)"), "UNBOUND");
+    Assert::equals(conf_value("REPLACE(\"a\", \"a\", 1)"), "UNBOUND");
+    Assert::equals(conf_value("ABS(\"1\")"), "UNBOUND");
+    Assert::equals(conf_value("ROUND(true)"), "UNBOUND");
+    Assert::equals(conf_value("YEAR(\"2020-01-01T00:00:00Z\")"), "UNBOUND");
+    Assert::equals(conf_value("MD5(1)"), "UNBOUND");
+    Assert::equals(conf_value("MD5(\"a\"@fr)"), "UNBOUND");
+    Assert::equals(conf_value("STRDT(\"a\", \"${X}integer\")"), "UNBOUND");
+    Assert::equals(conf_value("STRLANG(\"a\", <e:fr>)"), "UNBOUND");
+    Assert::equals(conf_value("LANG(<e:x>)"), "UNBOUND");
+    Assert::equals(conf_value("DATATYPE(<e:x>)"), "UNBOUND");
+    Assert::equals(conf_value("IRI(1)"), "UNBOUND");
+    Assert::equals(conf_value("1 + \"1\""), "UNBOUND");
+    Assert::equals(conf_value("-\"1\""), "UNBOUND");
+    Assert::equals(conf_value("IF(<e:x>, 1, 2)"), "UNBOUND");
+}
+
+@test
+fn test_ask_and_now_follow_the_whole_query() {
+    // the family of `test_ask_follows_limit_and_offset`: ASK with every modifier. That of `test_now_stays_the_same_during_one_query`: NOW
+    // everywhere in a query.
+    Assert::isTrue(conf_answer("ASK { VALUES ?x { 1 } } LIMIT 5", false).contains("\"boolean\":true"));
+    Assert::isTrue(conf_answer("ASK { VALUES ?x { 1 } } OFFSET 0", false).contains("\"boolean\":true"));
+    Assert::isTrue(conf_answer("ASK { VALUES ?x { 1 2 } } OFFSET 1", false).contains("\"boolean\":true"));
+    Assert::isTrue(conf_answer("ASK { VALUES ?x { 1 1 } } OFFSET 1", false).contains("\"boolean\":true"));
+    Assert::isTrue(conf_answer("ASK { VALUES ?x { 1 2 } } OFFSET 2 LIMIT 3", false).contains("\"boolean\":false"));
+    Assert::isTrue(conf_answer("ASK { VALUES ?x { 1 2 } } GROUP BY ?x HAVING (COUNT(*) > 0) LIMIT 0", false).contains("\"boolean\":false"));
+    Assert::isTrue(conf_answer("ASK { VALUES ?x { 1 2 } } GROUP BY ?x OFFSET 2", false).contains("\"boolean\":false"));
+    Assert::isTrue(conf_answer("ASK { VALUES ?x { 1 2 } } GROUP BY ?x OFFSET 1", false).contains("\"boolean\":true"));
+    Assert::isTrue(conf_answer("ASK { VALUES ?x { 1 2 } } ORDER BY ?x OFFSET 1 LIMIT 1", false).contains("\"boolean\":true"));
+    // the time given to the query is that of all its calls: BIND, filter, projection, sort
+    var L = SpLimits::of(60, 0);
+    L.now = time::parse("2001-02-03T04:05:06Z", null);
+    var answer = conf_within("SELECT (NOW() AS ?a) ?b (STR(NOW()) AS ?c) { BIND(NOW() AS ?b) FILTER(NOW() = ?b) } ORDER BY NOW()", false, L);
+    Assert::equals(answer.size() - answer.replace("2001-02-03T04:05:06Z", "").size(), 60);
+    Assert::equals(conf_value("NOW() = NOW()"), "true");
+}
+
+@test
+fn test_patterns_flags_and_replacements() {
+    // the family of `test_an_invalid_pattern_from_the_data_rejects_only_its_solution`: pattern, flags and replacement coming from data, in REGEX and in REPLACE
+    Assert::equals(column("SELECT ?p { VALUES ?p { \"(\" \"[a\" \"a{3,1}\" \"*\" \"\\\\p\" \"a\" } FILTER(REGEX(\"a\", ?p)) }", "p", false), ["a"]);
+    Assert::equals(column("SELECT ?f { VALUES ?f { \"z\" \"ii!\" \"i\" } FILTER(REGEX(\"A\", \"a\", ?f)) }", "f", false), ["i"]);
+    Assert::equals(column("SELECT ?r (REPLACE(\"abc\", \"b\", ?r) AS ?x) { VALUES ?r { \"$\" \"\\\\\" \"$x\" \"[$0]\" } }", "x", false), ["a[b]c"]);
+    Assert::equals(column("SELECT ?p (REPLACE(\"abc\", ?p, \"-\") AS ?x) { VALUES ?p { \"(\" \"x*\" \"b\" } }", "x", false), ["a-c"]);
+    Assert::equals(column("SELECT ?p { VALUES ?p { \"(\" \"a\" } FILTER(REGEX(\"a\", CONCAT(?p, \"\"))) }", "p", false), ["a"]);
+    // written in the query, they are an error of the query, which its author must see
+    Assert::isTrue(conf_value("REGEX(\"a\", \"(\")").startsWith("ERR"));
+    Assert::isTrue(conf_value("REGEX(\"a\", \"a\", \"z\")").startsWith("ERR"));
+    // a stop by the engine always comes through, wherever the pattern comes from
+    // (`(a+)+b` answers; the stop is that of a replacement with 1,200 groups)
+    var costly = conf_answer("SELECT ?p { VALUES ?p { \"${conf_rep("(a?)", 1200)}b\" } FILTER(REPLACE(\"${conf_rep("a", 2000)}!\", ?p, \"x\") = \"x\") }", false);
+    Assert::isTrue(costly.startsWith("ERR") && costly.contains("execution: regular expression too costly"));
+    // the family of `test_patterns_are_read_as_xpath_says`: the x flag, repetitions, the replacement
+    Assert::equals(conf_value("REGEX(\"aaa\", \" ^ a\\t+ \\n $ \", \"x\")"), "true");
+    Assert::equals(conf_value("REGEX(\"ab\", \"a b\", \"x\")"), "true");
+    Assert::equals(conf_value("REGEX(\"a b\", \"a b\", \"x\")"), "false");
+    Assert::equals(conf_value("REGEX(\"a b\", \"a[ ]b\", \"x\")"), "true");
+    Assert::equals(conf_value("REGEX(\"a b\", \"a\\\\ b\", \"x\")"), "true");
+    Assert::equals(conf_value("REGEX(\"aaa\", \"^a { 3 }$\", \"x\")"), "true");
+    Assert::equals(conf_value("REGEX(\"a b\", \"a b\", \"xq\")"), "true");
+    Assert::equals(conf_value("REGEX(\"aa\", \"^a{2,2}$\")"), "true");
+    Assert::equals(conf_value("REGEX(\"\", \"^a{0,0}$\")"), "true");
+    Assert::isTrue(conf_value("REGEX(\"aaa\", \"a{2,1}\")").startsWith("ERR"));
+    Assert::isTrue(conf_value("REPLACE(\"abc\", \"b\", \"x$\")").startsWith("ERR"));
+    Assert::isTrue(conf_value("REPLACE(\"abc\", \"b\", \"$x\")").startsWith("ERR"));
+    Assert::isTrue(conf_value("REPLACE(\"abc\", \"b\", \"x\\\\\\\\y\\\\\")").startsWith("ERR") || conf_value("REPLACE(\"abc\", \"b\", \"x\\\\\\\\y\\\\\")") == "UNBOUND");
+    Assert::isTrue(conf_value("REPLACE(\"abc\", \"b\", \"\\\\n\")").startsWith("ERR"));
+    Assert::equals(conf_value("REPLACE(\"abc\", \"b\", \"\\\\$\")"), "a$c");
+    Assert::equals(conf_value("REPLACE(\"abc\", \"b\", \"\\\\\\\\\") = \"a\\\\c\""), "true");
+    Assert::equals(conf_value("REPLACE(\"abc\", \"(b)\", \"$0$1$12\")"), "abbb2c");
+    Assert::equals(conf_value("REPLACE(\"abc\", \"b\", \"$1\")"), "ac");
+}
+
+@test
+fn test_a_date_is_read_as_xml_schema_writes_it() {
+    // `test_year_of_a_negative_year` and dates that are not dates: YEAR and the others, comparison, sorting
+    var T = "^^<http://www.w3.org/2001/XMLSchema#dateTime>";
+    Assert::equals(conf_value("MONTH(\"-0010-03-04T05:06:07Z\"${T})"), "3");
+    Assert::equals(conf_value("YEAR(\"-12345-01-01T00:00:00\"${T})"), "-12345");
+    Assert::equals(conf_value("YEAR(\"0000-01-01T00:00:00Z\"${T})"), "0");
+    Assert::equals(conf_value("YEAR(\"12345-01-01T00:00:00Z\"${T})"), "12345");
+    Assert::equals(conf_value("DAY(\"2020-02-29T00:00:00Z\"${T})"), "29");
+    // (`T24:00:00` is the first instant of the next day, its hours are 0)
+    Assert::equals(conf_value("HOURS(\"2020-01-01T24:00:00Z\"${T})"), "0");
+    Assert::equals(conf_value("SECONDS(\"2020-01-01T00:00:07.25+14:00\"${T})"), "7.25");
+    Assert::equals(conf_value("TZ(\"2020-01-01T00:00:00-05:30\"${T})"), "-05:30");
+    var odd = ["2020-02-30T00:00:00Z", "2100-02-29T00:00:00Z", "2020-13-01T00:00:00Z", "2020-00-10T00:00:00Z", "2020-01-00T00:00:00Z", "2020-04-31T00:00:00Z",
+        "2020-01-01T99:99:99Z", "2020-01-01T24:00:01Z", "2020-01-01T24:30:00Z", "2020-01-01T00:60:00Z", "2020-01-01T00:00:60Z", "2020-01-01T00:00:00.Z",
+        "2020-01-01T00:00:00e5Z", "+2020-01-01T00:00:00Z", "2020-1e3-01T00:00:00Z", "2020-01-01T00:00:1e308Z", "2020-01-01T00:00:NaNZ", "2020-01-01T00:00:-5Z",
+        "1e5-01-01T00:00:00Z", " 2020-01-01T00:00:00Z", "2020-01-01T00:00:00+99:99", "2020-01-01T00:00:00+14:30", "2020-01-01T00:00:00+1x:00", "202-01-01T00:00:00Z",
+        "02020-01-01T00:00:00Z", "2020-1-01T00:00:00Z", "2020-01-01T0:00:00Z", "2020-01-01", "2020-01-01T00:00Z"];
+    for (_, text in odd) {
+        var v = "\"${text}\"${T}";
+        if (conf_value("YEAR(${v})") != "UNBOUND" || conf_value("${v} < \"2030-01-01T00:00:00Z\"${T}") != "UNBOUND") {
+            println("malformed date: ${text} is read as a date");
+        }
+        Assert::equals(conf_value("YEAR(${v})"), "UNBOUND");
+        Assert::equals(conf_value("SECONDS(${v})"), "UNBOUND");
+        Assert::equals(conf_value("${v} < \"2030-01-01T00:00:00Z\"${T}"), "UNBOUND");
+        Assert::equals(conf_value("<http://www.w3.org/2001/XMLSchema#dateTime>(\"${text}\")"), "UNBOUND");
+    }
+    // a malformed date sorts with the values that cannot be read, before the dates
+    Assert::equals(column("SELECT ?x { VALUES ?x { \"2021-01-01T00:00:00Z\"${T} \"2020-02-30T00:00:00Z\"${T} \"2019-01-01T00:00:00Z\"${T} } } ORDER BY ?x", "x", false),
+        ["2020-02-30T00:00:00Z", "2019-01-01T00:00:00Z", "2021-01-01T00:00:00Z"]);
+}
+
+@test
+fn test_a_token_without_word_search_has_no_way_into_it() {
+    // `no_words` applies to the predicate <urn:greycat:words> and to the function <urn:greycat:contains>,
+    // wherever it is written, and under every writer
+    conf_clean();
+    ingest("<w:a>", ["<e:a> <e:label> \"pont de Nantes\"@fr ."]);
+    var none = SpRights::of(null, null, null, null, true);
+    var free = SpRights::of(null, null, null, null, false);
+    var queries = [
+        "SELECT ?s { GRAPH <w:a> { ?s <e:label> ?l FILTER(<urn:greycat:contains>(?l, \"pont\")) } }",
+        "SELECT (<urn:greycat:contains>(\"pont de Nantes\", \"pont\") AS ?x) {}",
+        "SELECT ?s { GRAPH <w:a> { ?s <e:label> ?l BIND(<urn:greycat:contains>(?l, \"pont\") AS ?x) } }",
+        "SELECT ?s { GRAPH <w:a> { ?s <e:label> ?l } } ORDER BY <urn:greycat:contains>(?l, \"pont\")",
+        "SELECT (COUNT(*) AS ?n) { GRAPH <w:a> { ?s <e:label> ?l } } GROUP BY (<urn:greycat:contains>(?l, \"pont\"))",
+        "SELECT (COUNT(*) AS ?n) { GRAPH <w:a> { ?s <e:label> ?l } } HAVING (<urn:greycat:contains>(SAMPLE(?l), \"pont\"))",
+        "SELECT (IF(false || <urn:greycat:contains>(\"a\", \"a\"), 1, 2) AS ?x) {}",
+        "SELECT ?s { GRAPH <w:a> { ?s <e:label> ?l FILTER EXISTS { ?s <e:label> ?m FILTER(<urn:greycat:contains>(?m, \"pont\")) } } }",
+        "ASK { GRAPH <w:a> { ?s <e:label> ?l FILTER(<urn:greycat:contains>(?l, \"pont\")) } }",
+        "CONSTRUCT { ?s <e:found> true } WHERE { GRAPH <w:a> { ?s <e:label> ?l FILTER(<urn:greycat:contains>(?l, \"pont\")) } }",
+        "SELECT ?s { GRAPH <w:a> { ?s <urn:greycat:words> \"pont\" } }",
+        "SELECT ?s { VALUES ?p { <urn:greycat:words> } GRAPH <w:a> { ?s ?p \"pont\" } }",
+        "SELECT ?s { GRAPH <w:a> { \"pont\" ^<urn:greycat:words> ?s } }",
+        "SELECT ?s { GRAPH <w:a> { ?s <urn:greycat:words>|<e:absent> \"pont\" } }",
+    ];
+    for (i, query in queries) {
+        var told = "";
+        try {
+            SpEngine::json_for(query, false, null, null, none, 0, 0);
+        } catch (e) {
+            told = e.message ?? "";
+        }
+        if (!told.startsWith("execution: permission denied")) {
+            println("without word search, case ${i}: ${told}");
+        }
+        Assert::isTrue(told.startsWith("execution: permission denied"));
+        // without this rule, the same query answers
+        Assert::isFalse(SpEngine::json_for(query, false, null, null, free, 0, 0).startsWith("ERR"));
+    }
+    var as_xml = "";
+    try {
+        SpEngine::written_for(queries[0], false, null, null, none, 0, 0, SpWriter::XML, "");
+    } catch (e) {
+        as_xml = e.message ?? "";
+    }
+    conf_clean();
+    Assert::isTrue(as_xml.startsWith("execution: permission denied"));
+}
+
+@test
+fn test_a_document_is_well_formed_or_refused() {
+    // the family from `test_xml_refuses_a_control_character` to `test_rdfxml_refuses_rdf_syntax_names_as_properties`: every place where a value enters an XML document, every forbidden
+    // character, every name that XML or RDF/XML refuses
+    var R = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+    // the 29 forbidden control characters, U+FFFE and U+FFFF, in a results value and in a graph
+    var hex = "0123456789ABCDEF";
+    for (var code = 0; code < 32; code++) {
+        var written = "\\u00${hex.slice(code / 16, code / 16 + 1)}${hex.slice(code % 16, code % 16 + 1)}";
+        var xml = bounds_written("SELECT ?x { VALUES ?x { \"a${written}b\" } }", SpWriter::XML, "");
+        var rdf = bounds_written("CONSTRUCT { <e:s> <http://example.org/p> \"a${written}b\" } WHERE {}", "", SpWriter::RDFXML);
+        if (code == 0) {
+            // U+0000: the parser or the channel refuses it first, or the writer refuses it; never in the document
+            Assert::isFalse(xml.contains("&#x0000;") || rdf.contains("&#x0000;"));
+        } else if (code == 9 || code == 10 || code == 13) {
+            Assert::isTrue(xml.startsWith(SpWriter::XML) && rdf.startsWith(SpWriter::RDFXML));
+        } else {
+            Assert::isTrue(xml.startsWith("format: ") && rdf.startsWith("format: "));
+        }
+    }
+    Assert::isTrue(bounds_written("SELECT ?x { VALUES ?x { \"a\\rb\" } }", SpWriter::XML, "").contains("a&#xD;b"));
+    Assert::isTrue(bounds_written("SELECT ?x { VALUES ?x { \"a\\uFFFEb\" } }", SpWriter::XML, "").startsWith("format: "));
+    Assert::isTrue(bounds_written("SELECT ?x { VALUES ?x { \"a\\uFFFFb\" } }", SpWriter::XML, "").startsWith("format: "));
+    Assert::isTrue(bounds_written("CONSTRUCT { <e:s> <http://example.org/p> \"\\uFFFF\" } WHERE {}", "", SpWriter::RDFXML).startsWith("format: "));
+    // U+007F and U+FFFD are permitted
+    Assert::isTrue(bounds_written("SELECT ?x { VALUES ?x { \"a\\u007Fb\\uFFFDc\" } }", SpWriter::XML, "").startsWith(SpWriter::XML));
+    // the other formats carry these values
+    for (_, format in [SpWriter::JSON, SpWriter::CSV, SpWriter::TSV]) {
+        Assert::isTrue(bounds_written("SELECT ?x { VALUES ?x { \"a\\u0001b\\bc\\fd\" } }", format, "").startsWith(format));
+    }
+    Assert::isTrue(bounds_written("CONSTRUCT { <e:s> <http://example.org/p> \"a\\u0002b\" } WHERE {}", "", SpWriter::NTRIPLES).startsWith(SpWriter::NTRIPLES));
+    // a long value is shown cut
+    Assert::isTrue(bounds_written("SELECT ?x { VALUES ?x { \"${conf_rep("é", 200)}\\u0001\" } }", SpWriter::XML, "").size() < 600);
+    // names: the cut falls on a real XML name, whatever the number of bytes of its characters
+    Assert::isTrue(bounds_written("CONSTRUCT { <e:s> <http://example.org/été> 1 } WHERE {}", "", SpWriter::RDFXML).contains("<p:été xmlns:p=\"http://example.org/\""));
+    Assert::isTrue(bounds_written("CONSTRUCT { <e:s> <http://example.org/a÷b·c> 1 } WHERE {}", "", SpWriter::RDFXML).contains("<p:b·c xmlns:p=\"http://example.org/a÷\""));
+    Assert::isTrue(bounds_written("CONSTRUCT { <e:s> <http://example.org/é×·b> 1 } WHERE {}", "", SpWriter::RDFXML).contains("<p:b xmlns:p=\"http://example.org/é×·\""));
+    Assert::isTrue(bounds_written("CONSTRUCT { <e:s> <http://example.org/a‰> 1 } WHERE {}", "", SpWriter::RDFXML).startsWith("format: "));
+    Assert::isTrue(bounds_written("CONSTRUCT { <e:s> <http://example.org/a×> 1 } WHERE {}", "", SpWriter::RDFXML).startsWith("format: "));
+    Assert::isTrue(bounds_written("CONSTRUCT { <e:s> <http://example.org/-1> 1 } WHERE {}", "", SpWriter::RDFXML).startsWith("format: "));
+    // the words of the RDF/XML syntax are not properties; the other rdf: names are
+    for (_, word in ["RDF", "ID", "about", "parseType", "resource", "nodeID", "datatype", "Description", "aboutEach", "aboutEachPrefix", "bagID", "li"]) {
+        Assert::isTrue(bounds_written("CONSTRUCT { <e:s> <${R}${word}> 1 } WHERE {}", "", SpWriter::RDFXML).startsWith("format: "));
+        Assert::isTrue(bounds_written("CONSTRUCT { <e:s> <${R}${word}> 1 } WHERE {}", "", SpWriter::TURTLE).startsWith(SpWriter::TURTLE));
+    }
+    for (_, word in ["type", "first", "rest", "value", "_1", "subject", "lit"]) {
+        Assert::isTrue(bounds_written("CONSTRUCT { <e:s> <${R}${word}> 1 } WHERE {}", "", SpWriter::RDFXML).contains("<p:${word} xmlns:p=\"${R}\""));
+    }
+    // a blank node whose label is not an XML name: two labels, two XML names
+    Assert::equals(SpWriter::node_name("_:a×b"), "na-u215-b");
+    Assert::equals(SpWriter::node_name("_:a-b.c"), "na--b.c");
+    Assert::isTrue(SpWriter::node_name("_:a-u215-b") != SpWriter::node_name("_:a×b"));
+    // through the whole writer, with labels a write accepts
+    Assert::isTrue(SpWriter::rdfxml("_:a-b.c <http://example.org/p> _:é .\n").contains("rdf:nodeID=\"na--b.c\"><p:p xmlns:p=\"http://example.org/\" rdf:nodeID=\"né\"/>"));
+}

@@ -1,0 +1,124 @@
+// What a batch of `apply` (embedded Oxigraph architecture) costs depending on the order of its lines, when adding and
+// when removing. Each test compares two batches of the same size, one in the order that would be costly and the other
+// grouped, rather than an absolute threshold: the measure holds on a loaded machine. Each test prints what it observes
+// first.
+
+fn line_order_ms(): int {
+    return time::now().to(DurationUnit::milliseconds);
+}
+
+fn line_order_one(item: String): Array<String> {
+    var a = Array<String> {};
+    a.add(item);
+    return a;
+}
+
+/// Duration in milliseconds of an `apply` with a single change.
+fn line_order_apply_ms(kind: String, graph: String, text: String, expected: int): int {
+    var started = line_order_ms();
+    var r = apply(line_order_one(kind), line_order_one(graph), line_order_one(text));
+    var spent = line_order_ms() - started;
+    if (kind == "add") {
+        Assert::equals(r.added, expected);
+    } else {
+        Assert::equals(r.removed, expected);
+    }
+    return spent;
+}
+
+fn line_order_refused(kind: String, graph: String, text: String): bool {
+    try {
+        apply(line_order_one(kind), line_order_one(graph), line_order_one(text));
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+/// Two subjects of `size` literals each, grouped by subject.
+fn line_order_two_subjects(graph: String, size: int) {
+    for (_, s in ["<e:s0>", "<e:s1>"]) {
+        var lines = Array<String> {};
+        for (var i = 0; i < size; i++) {
+            lines.add("${s} <e:v> \"old${i}\" .");
+        }
+        Assert::equals(ingest(graph, lines).added, size);
+    }
+}
+
+/// Lines that alternate from one large subject to the other cost what the same lines grouped by subject cost. The lines
+/// of a change are grouped by subject before they are written: each subject is read once per change. With a cache of a
+/// single subject, 2,000 lines over two subjects of 20,000 values would read 40 million values, against 40,000 for the
+/// same lines grouped.
+@test
+fn test_alternating_subjects_cost_what_grouped_subjects_cost() {
+    var size = 20000;
+    var batch = 2000;
+    line_order_two_subjects("ord_alternating", size);
+    line_order_two_subjects("ord_grouped", size);
+    var alternating = Buffer {};
+    var grouped = Buffer {};
+    for (var i = 0; i < batch; i++) {
+        alternating.add("<e:s${i % 2}> <e:v> \"new${i}\" .\n");
+    }
+    for (var k = 0; k < 2; k++) {
+        for (var i = 0; i < batch; i++) {
+            if (i % 2 == k) {
+                grouped.add("<e:s${k}> <e:v> \"new${i}\" .\n");
+            }
+        }
+    }
+    var tg = line_order_apply_ms("add", "ord_grouped", grouped.toString(), batch);
+    var ta = line_order_apply_ms("add", "ord_alternating", alternating.toString(), batch);
+    println("line order, addition: ${batch} lines over two subjects of ${size} values: grouped ${tg} ms, alternating ${ta} ms");
+    Assert::equals(count("ord_alternating"), 2 * size + batch);
+    Assert::equals(count("ord_grouped"), 2 * size + batch);
+    // the same lines in another order are the same work
+    Assert::isTrue(ta <= 3 * tg + 300);
+    // a line already stored is still passed over, and counted once
+    Assert::equals(apply(line_order_one("add"), line_order_one("ord_alternating"), line_order_one("<e:s1> <e:v> \"new1\" .\n<e:s0> <e:v> \"new0\" .\n<e:s1> <e:v> \"z\" .\n<e:s1> <e:v> \"z\" .")).added, 1);
+    drop_graph("ord_alternating");
+    drop_graph("ord_grouped");
+}
+
+/// The removals of `apply` go through the grouped form of the GreyCat-native architecture (`remove_grouped`,
+/// `Removals.flush`): one read of the subject per change. Removed one by one, each removal of a literal would walk every
+/// value of its subject: removing K values from a subject that carries N would read K times N values. Compared with
+/// the same number of removals from subjects of 32 values, always linear.
+@test
+fn test_removing_from_one_large_subject_costs_what_small_subjects_cost() {
+    var size = 20000;
+    var batch = 3000;
+    var big = Array<String> {};
+    var small = Array<String> {};
+    for (var i = 0; i < size; i++) {
+        big.add("<e:hub> <e:v> \"v${i}\" .");
+        small.add("<e:s${i / 32}> <e:v> \"v${i}\" .");
+    }
+    Assert::equals(ingest("ord_large", big).added, size);
+    Assert::equals(ingest("ord_small", small).added, size);
+    var from_big = Buffer {};
+    var from_small = Buffer {};
+    for (var i = 0; i < batch; i++) {
+        from_big.add("<e:hub> <e:v> \"v${i * 5}\" .\n");
+        from_small.add("<e:s${(i * 5) / 32}> <e:v> \"v${i * 5}\" .\n");
+    }
+    // a line not stored is passed over and not counted
+    from_big.add("<e:hub> <e:v> \"absent\" .\n<e:nobody> <e:v> \"v1\" .\n<e:hub> <e:v> <e:nothing> .");
+    var ts = line_order_apply_ms("remove", "ord_small", from_small.toString(), batch);
+    var tb = line_order_apply_ms("remove", "ord_large", from_big.toString(), batch);
+    println("line order, removal: ${batch} removals: from one subject of ${size} values ${tb} ms, from subjects of 32 values ${ts} ms");
+    Assert::equals(count("ord_large"), size - batch);
+    Assert::equals(count("ord_small"), size - batch);
+    // what stays is exactly what was not removed
+    Assert::equals(match("ord_large", "<e:hub>", "<e:v>", "\"v5\"", 0, 10).rows.size(), 0);
+    Assert::equals(match("ord_large", "<e:hub>", "<e:v>", "\"v6\"", 0, 10).rows.size(), 1);
+    Assert::equals(match("ord_large", "<e:hub>", "<e:v>", "\"v${size - 1}\"", 0, 10).rows.size(), 1);
+    Assert::isTrue(tb <= 3 * ts + 300);
+    // a malformed line fails the whole call, the graph left as it was, even when the graph does not exist
+    Assert::isTrue(line_order_refused("remove", "ord_large", "<e:hub> <e:v> \"v6\" .\noops"));
+    Assert::equals(count("ord_large"), size - batch);
+    Assert::isTrue(line_order_refused("remove", "ord_never", "oops"));
+    drop_graph("ord_large");
+    drop_graph("ord_small");
+}

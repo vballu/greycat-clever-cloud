@@ -1,0 +1,9 @@
+# SHA-256 checksums of the GreyCat archives that scripts/install_greycat.sh accepts, read by that script alone.
+# One line per archive: the checksum, then its path under https://get.greycat.io/files/.
+# get.greycat.io publishes no checksums: these are taken from the archives of the versions that the programs of this
+# repository pin in their project.gcl, each downloaded twice.
+# Changing a version in a project.gcl means adding the checksums of its archives here, for each platform in use
+# (x64-linux for a Linux server, arm64-apple for a Mac), taken with "shasum -a 256" on a separate download.
+4b2709730be15d87031d4549ae563a8b3434c5d24e3ab07c13e8b9bb2f648a5e core/stable/8.4/x64-linux/8.4.666-stable.zip
+f0ae14844a4eab73637c45c7099c895b3e0e170c343848e8e07873f310ff0287 core/stable/8.4/arm64-apple/8.4.666-stable.zip
+b42d3de1cccecbd0f09a9e8dc0c50de5c72e1e975234f5d9779e3383288d4354 explorer/stable/8.4/noarch/8.4.133-stable.zip

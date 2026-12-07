@@ -1,0 +1,22 @@
+# Settings of one installation. Copy to terraform.tfvars (ignored by git) and fill in.
+# Secrets never go in this file: export TF_VAR_clever_token, TF_VAR_clever_secret and TF_VAR_state_passphrase.
+
+organisation = "orga_00000000-0000-0000-0000-000000000000"
+
+# This repository, at a commit you have read: the pod fetches it from this https:// address. Take the commit of a
+# release tag, or one that a branch or a tag of repository keeps pointing to: every later plan, destroy included,
+# needs one to point to it.
+code = {
+  repository = "https://git.example.com/greycat-clever-cloud.git"
+  commit     = "<commit you have read, 40 hexadecimal characters>"
+}
+
+# A smaller cluster for a test: give the same value to every later plan, apply and destroy.
+# cluster_topology = { type = "ALL_IN_ONE", flavor = "M" }
+
+# Your own program instead of examples/hello: its folder, its accounts and roles, and what it declares.
+# program          = { repository = "https://git.example.com/my-program.git", commit = "<40 hexadecimal characters>", folder = "." }
+# accounts         = { writer = "writer", reader = "reader" }
+# admin_role       = "reader"
+# launcher         = { prefixes = ["MYPROGRAM_"] }
+# program_settings = {}

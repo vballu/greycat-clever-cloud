@@ -1,0 +1,463 @@
+/// Tests of the common base: predicate and value indexes, removal, graph names, blank node scopes.
+
+fn core_load(graph: String) {
+    ingest(graph, [
+        "<e:Nantes> <e:label> \"Nantes\"@fr .", "<e:Nantes> <e:name> \"Nantes\"@fr .", "<e:Nantes> <e:label> \"Naoned\"@br .",
+        "<e:Paris> <e:label> \"Paris\"@fr .", "<e:France> <e:capital> <e:Paris> .", "<e:France> <e:type> <e:Country> .",
+        "<e:Nantes> <e:country> <e:France> .", "<e:Nantes> <e:type> <e:City> .", "<e:Paris> <e:country> <e:France> .",
+        "<e:Paris> <e:type> <e:City> .",
+    ]);
+}
+
+fn core_tidy(graph: String) {
+    var g = Graph::by_name(graph)!!.resolve();
+    g.settle(1000);
+    var n = g.tidy_next();
+    while (n > 0) {
+        n = g.tidy_next();
+    }
+}
+
+@test
+fn test_a_predicate_alone_is_answered_from_its_index() {
+    core_load("s_pred");
+    var g = Graph::by_name("s_pred")!!.resolve();
+    Assert::isTrue(stats("s_pred")!!.predicates_indexed);
+    Assert::equals(g.predicate_index!!.get(g.find("<e:label>")!!)!!.size(), 2);
+    Assert::equals(g.predicate_index!!.get(g.find("<e:type>")!!)!!.size(), 3);
+    Assert::equals(sorted_rows("s_pred", null, "<e:label>", null), [
+        "<e:Nantes> <e:label> \"Nantes\"@fr", "<e:Nantes> <e:label> \"Naoned\"@br", "<e:Paris> <e:label> \"Paris\"@fr",
+    ]);
+    Assert::equals(sorted_rows("s_pred", null, "<e:type>", null).size(), 3);
+    Assert::equals(sorted_rows("s_pred", null, "<e:absent>", null).size(), 0);
+}
+
+@test
+fn test_a_literal_alone_is_answered_from_its_index() {
+    core_load("s_val");
+    var g = Graph::by_name("s_val")!!.resolve();
+    Assert::isTrue(stats("s_val")!!.values_indexed);
+    // Nantes holds the same literal under two predicates: it is listed once under each
+    Assert::equals(g.value_hashes!!.get(Graph::value_hash("<e:label>", "\"Nantes\"@fr"))!!.size(), 1);
+    Assert::equals(sorted_rows("s_val", null, null, "\"Nantes\"@fr"), [
+        "<e:Nantes> <e:label> \"Nantes\"@fr", "<e:Nantes> <e:name> \"Nantes\"@fr",
+    ]);
+    Assert::equals(sorted_rows("s_val", null, "<e:name>", "\"Nantes\"@fr"), ["<e:Nantes> <e:name> \"Nantes\"@fr"]);
+    Assert::equals(sorted_rows("s_val", null, null, "\"Nantes\"@br").size(), 0);
+    Assert::equals(sorted_rows("s_val", null, null, "\"Paris\"@fr").size(), 1);
+}
+
+@test
+fn test_hashes_give_the_reference_values() {
+    // the same values are checked in extensions/sparql/tools/test_bulk_sort.py: both sides must agree
+    Assert::equals(Graph::term_hash("<e:Nantes>"), 22268399860168101);
+    Assert::equals(Graph::term_check("<e:Nantes>"), 582825341854607868);
+    Assert::equals(Graph::value_hash("<e:label>", "\"Nantes\"@fr"), 1108648307479266525);
+    Assert::equals(Graph::value_hash("<e:label>", "\"Paris\"@fr"), 496799526586027277);
+    // one, two, three and four byte characters, and a real U+FFFD: every byte counts
+    Assert::equals(Graph::term_hash("\"aé€😀\u{FFFD}z\""), 524506081486105569);
+    Assert::equals(Graph::term_check("\"aé€😀\u{FFFD}z\""), 23134726523258768);
+    Assert::equals(Graph::term_hash(""), 1025426827051516353);
+}
+
+@test
+fn test_two_terms_with_the_same_hash_are_both_kept() {
+    var g = Graph::get_or_create("s_coll", 0, 256, null, 100).resolve();
+    g.add("<e:a>", "<e:p>", "<e:b>");
+    // make the entry of <e:a> look like another term with the same first hash
+    var h = Graph::term_hash("<e:a>");
+    var e = g.recent!!.get(h)!!;
+    g.recent!!.set(h, Entry { n: e.n, seq: e.seq, check: e.check + 1 });
+    Assert::equals(g.lookup("<e:a>"), null);
+    // <e:a> is now a new term whose hash is taken: it goes among the twins, by its second hash, and is found there
+    Assert::isTrue(g.add("<e:a>", "<e:p>", "<e:c>"));
+    Assert::equals(g.twins!!.size(), 1);
+    Assert::equals(g.twins!!.get(Graph::term_check("<e:a>"))!!.n.resolve().term(), "<e:a>");
+    Assert::equals(g.resource_count(), 5);
+    Assert::isFalse(g.add("<e:a>", "<e:p>", "<e:c>"));
+    Assert::equals(sorted_rows("s_coll", "<e:a>", null, null), ["<e:a> <e:p> <e:c>"]);
+    g.settle(1000);
+    Assert::equals(sorted_rows("s_coll", "<e:a>", null, null), ["<e:a> <e:p> <e:c>"]);
+    Assert::equals(sorted_rows("s_coll", null, null, null).size(), 2);
+}
+
+@test
+fn test_a_collision_in_a_bulk_dictionary_goes_among_the_twins() {
+    bulk_stamp("s_bcoll", 3);
+    bulk_terms("s_bcoll", put("s_bcoll_terms", ["<e:a>", "<e:b>"]), 0, held_stamp("s_bcoll"));
+    // both terms given the same first hash
+    bulk_dictionary("s_bcoll", put("s_bcoll_dictionary", ["42\t${Graph::term_check("<e:a>")}\t0", "42\t${Graph::term_check("<e:b>")}\t1"]), 0, held_stamp("s_bcoll"));
+    var g = Graph::by_name("s_bcoll")!!.resolve();
+    Assert::equals(g.terms.size(), 1);
+    Assert::equals(g.twins!!.size(), 1);
+    Assert::equals(g.twins!!.get(Graph::term_check("<e:b>"))!!.seq, 1);
+    Assert::equals(g.resource_count(), 2);
+}
+
+/// Two terms of a bulk dictionary with the same two hashes would be one resource. The
+/// slice is refused, whole, with words the loader shows.
+@test
+fn test_two_terms_of_a_bulk_dictionary_with_both_hashes_alike_are_refused() {
+    bulk_stamp("s_bcoll2", 3);
+    bulk_terms("s_bcoll2", put("s_bcoll2_terms", ["<e:a>", "<e:b>"]), 0, held_stamp("s_bcoll2"));
+    var said = "";
+    try {
+        bulk_dictionary("s_bcoll2", put("s_bcoll2_dictionary", ["42\t7\t0", "42\t7\t1"]), 0, held_stamp("s_bcoll2"));
+    } catch (ex) {
+        said = ex.message ?? "";
+    }
+    println("sorted dictionary: ${said}");
+    Assert::isTrue(said.startsWith(Graph::TWINS_MET));
+    Assert::isTrue(said.contains("refused, nothing of this slice was written"));
+}
+
+@test
+fn test_long_literals_sharing_their_first_bytes_are_told_apart() {
+    var long = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+    ingest("s_long", ["<e:a> <e:p> \"${long}1\" .", "<e:b> <e:p> \"${long}2\" .", "<e:a> <e:q> \"${long}2\" ."]);
+    Assert::equals(sorted_rows("s_long", null, null, "\"${long}1\"").size(), 1);
+    Assert::equals(sorted_rows("s_long", null, null, "\"${long}2\"").size(), 2);
+    Assert::equals(sorted_rows("s_long", null, null, "\"${long}3\"").size(), 0);
+}
+
+@test
+fn test_removing_a_literal_and_a_link() {
+    core_load("s_rm");
+    core_tidy("s_rm");
+    var r = remove_triples("s_rm", [
+        "<e:Nantes> <e:label> \"Naoned\"@br .", "<e:Nantes> <e:country> <e:France> .", "<e:Nantes> <e:country> <e:Spain> .", "nonsense",
+    ]);
+    Assert::equals(r.removed, 2);
+    Assert::equals(r.absent, 1);
+    Assert::equals(r.errors, 1);
+    var st = stats("s_rm")!!;
+    Assert::equals(st.triples, 8);
+    Assert::equals(st.values, 3);
+    Assert::equals(st.links, 5);
+    Assert::equals(st.tidied, 5);
+    Assert::equals(sorted_rows("s_rm", "<e:Nantes>", null, null).size(), 3);
+    Assert::equals(sorted_rows("s_rm", null, null, "<e:France>"), ["<e:Paris> <e:country> <e:France>"]);
+    Assert::equals(sorted_rows("s_rm", null, "<e:country>", null), ["<e:Paris> <e:country> <e:France>"]);
+    Assert::equals(sorted_rows("s_rm", null, null, "\"Naoned\"@br").size(), 0);
+    Assert::equals(sorted_rows("s_rm", null, null, null).size(), 8);
+    Assert::equals(has_incoming("s_rm", "<e:Nantes>", "<e:country>", "<e:France>", 100), false);
+}
+
+@test
+fn test_removing_a_link_whose_incoming_side_is_still_queued() {
+    core_load("s_rmq");
+    Assert::equals(stats("s_rmq")!!.pending, 6);
+    Assert::equals(remove_triples("s_rmq", ["<e:France> <e:capital> <e:Paris> ."]).removed, 1);
+    var st = stats("s_rmq")!!;
+    // (the removal writes the queue of the district, then takes its link off the incoming side)
+    Assert::equals(st.pending, 0);
+    Assert::equals(st.tidied, 5);
+    Assert::equals(st.links, 5);
+    core_tidy("s_rmq");
+    Assert::equals(stats("s_rmq")!!.tidied, 5);
+    Assert::equals(sorted_rows("s_rmq", null, null, "<e:Paris>").size(), 0);
+}
+
+@test
+fn test_a_triple_removed_then_added_again_is_listed_once() {
+    core_load("s_again");
+    var g = Graph::by_name("s_again")!!.resolve();
+    var label = g.find("<e:label>")!!;
+    Assert::equals(g.predicate_index!!.get(label)!!.size(), 2);
+    remove_triples("s_again", ["<e:Paris> <e:label> \"Paris\"@fr ."]);
+    // Paris no longer has a label: the two indexes still list it, as two ghosts
+    Assert::equals(stats("s_again")!!.ghosts, 2);
+    Assert::equals(sorted_rows("s_again", null, "<e:label>", null).size(), 2);
+    Assert::equals(sorted_rows("s_again", null, null, "\"Paris\"@fr").size(), 0);
+    // added again: the ghosts are taken back, nothing is listed twice
+    Assert::equals(ingest("s_again", ["<e:Paris> <e:label> \"Paris\"@fr ."]).added, 1);
+    Assert::equals(stats("s_again")!!.ghosts, 0);
+    Assert::equals(g.predicate_index!!.get(label)!!.size(), 2);
+    Assert::equals(g.value_hashes!!.get(Graph::value_hash("<e:label>", "\"Paris\"@fr"))!!.size(), 1);
+    Assert::equals(sorted_rows("s_again", null, "<e:label>", null).size(), 3);
+    Assert::equals(sorted_rows("s_again", null, null, "\"Paris\"@fr").size(), 1);
+    Assert::equals(ingest("s_again", ["<e:Paris> <e:label> \"Paris\"@fr ."]).duplicates, 1);
+    // removing one of two triples of the same predicate leaves no ghost for the predicate
+    remove_triples("s_again", ["<e:Nantes> <e:label> \"Naoned\"@br ."]);
+    Assert::equals(stats("s_again")!!.ghosts, 1);
+}
+
+fn scan_all(graph: String?, s: String?, p: String?, o: String?, limit: int): Array<String> {
+    var out = Array<String> {};
+    var page = scan(graph, s, p, o, null, limit);
+    var pages = 1;
+    for (_, r in page.rows) {
+        out.add("${r.s} ${r.p} ${r.o}");
+    }
+    while (page.next != null) {
+        page = scan(graph, s, p, o, page.next, limit);
+        pages = pages + 1;
+        Assert::isTrue(page.rows.size() <= limit);
+        for (_, r in page.rows) {
+            out.add("${r.s} ${r.p} ${r.o}");
+        }
+        Assert::isTrue(pages < 100);
+    }
+    out.sort(SortOrder::asc);
+    return out;
+}
+
+@test
+fn test_a_search_read_with_a_cursor_gives_every_match_once_whatever_the_page_size() {
+    core_load("s_cur");
+    for (_, limit in [1, 2, 3, 100]) {
+        // from a predicate, a subject, a literal, nothing
+        Assert::equals(scan_all("s_cur", null, "<e:label>", null, limit), sorted_rows("s_cur", null, "<e:label>", null));
+        Assert::equals(scan_all("s_cur", null, "<e:type>", null, limit), sorted_rows("s_cur", null, "<e:type>", null));
+        Assert::equals(scan_all("s_cur", "<e:Nantes>", null, null, limit), sorted_rows("s_cur", "<e:Nantes>", null, null));
+        Assert::equals(scan_all("s_cur", null, null, "\"Nantes\"@fr", limit), sorted_rows("s_cur", null, null, "\"Nantes\"@fr"));
+        Assert::equals(scan_all("s_cur", null, null, null, limit).size(), 10);
+        // from an object, its incoming links still queued
+        Assert::equals(scan_all("s_cur", null, null, "<e:France>", limit).size(), 2);
+        Assert::equals(scan_all("s_cur", null, "<e:type>", "<e:City>", limit).size(), 2);
+    }
+    // the same once the links are written, and with some written and some queued
+    core_tidy("s_cur");
+    ingest("s_cur", ["<e:Lyon> <e:country> <e:France> .", "<e:Brest> <e:country> <e:France> ."]);
+    for (_, limit in [1, 2, 3, 100]) {
+        Assert::equals(scan_all("s_cur", null, null, "<e:France>", limit).size(), 4);
+        Assert::equals(scan_all("s_cur", null, "<e:country>", "<e:France>", limit), sorted_rows("s_cur", null, "<e:country>", "<e:France>"));
+    }
+    Assert::equals(scan("s_cur", null, "<e:absent>", null, null, 10).next, null);
+}
+
+@test
+fn test_a_cursor_goes_on_from_one_graph_to_the_next() {
+    ingest("s_cur_a", ["<e:k1> <e:cursor_only> \"a\" .", "<e:k2> <e:cursor_only> \"b\" ."]);
+    ingest("s_cur_b", ["<e:k3> <e:cursor_only> \"c\" .", "<e:k4> <e:cursor_only> \"d\" .", "<e:k5> <e:cursor_only> \"e\" ."]);
+    for (_, limit in [1, 2, 4, 100]) {
+        Assert::equals(scan_all(null, null, "<e:cursor_only>", null, limit).size(), 5);
+    }
+}
+
+fn scan_refused(cursor: String): bool {
+    try {
+        scan(null, null, null, null, cursor, 1);
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+@test
+fn test_a_malformed_cursor_is_refused() {
+    Assert::isTrue(scan_refused("nonsense"));
+    Assert::isTrue(scan_refused("1:2"));
+}
+
+fn add_refused(graph: String): bool {
+    try {
+        Graph::by_name(graph)!!.resolve().add("<e:x>", "<e:p>", "<e:y>");
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+@test
+fn test_a_graph_is_named_default_or_by_an_iri() {
+    Assert::equals(Graph::canonical_name("default"), "default");
+    Assert::equals(Graph::canonical_name("example"), "<urn:graph:example>");
+    Assert::equals(Graph::canonical_name("<http://example.org/g>"), "<http://example.org/g>");
+    ingest("s_name", ["<e:a> <e:p> <e:b> ."]);
+    ingest("<urn:graph:s_name>", ["<e:a> <e:p> <e:c> ."]);
+    ingest("default", ["<e:d> <e:p> <e:e> ."]);
+    Assert::equals(count("s_name"), 2);
+    Assert::equals(match("<urn:graph:s_name>", null, null, null, 0, 10).rows[0].g, "<urn:graph:s_name>");
+    Assert::equals(count("default"), 1);
+    Assert::equals(sorted_rows("default", null, null, null), ["<e:d> <e:p> <e:e>"]);
+    var names = graphs();
+    Assert::isTrue(names.index_of("<urn:graph:s_name>") >= 0);
+    Assert::isTrue(names.index_of("default") >= 0);
+    drop_graph("default");
+}
+
+fn name_refused(name: String): bool {
+    try {
+        Graph::canonical_name(name);
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+@test
+fn test_a_malformed_graph_name_is_refused() {
+    Assert::isTrue(name_refused("<not an iri>"));
+    Assert::isTrue(name_refused("two words"));
+    Assert::isFalse(name_refused("<http://example.org/g>"));
+}
+
+@test
+fn test_clearing_dropping_and_renaming_a_graph() {
+    core_load("s_adm");
+    Assert::isTrue(clear_graph("s_adm"));
+    Assert::equals(count("s_adm"), 0);
+    Assert::equals(sorted_rows("s_adm", null, null, null).size(), 0);
+    Assert::equals(ingest("s_adm", ["<e:a> <e:p> <e:b> ."]).added, 1);
+    Assert::isTrue(rename_graph("s_adm", "<http://example.org/renamed>"));
+    Assert::equals(stats("s_adm"), null);
+    Assert::equals(count("<http://example.org/renamed>"), 1);
+    Assert::equals(match("<http://example.org/renamed>", null, null, null, 0, 10).rows[0].g, "<http://example.org/renamed>");
+    Assert::isTrue(drop_graph("<http://example.org/renamed>"));
+    Assert::isFalse(drop_graph("<http://example.org/renamed>"));
+    Assert::isFalse(clear_graph("s_never"));
+    Assert::isFalse(rename_graph("s_never", "s_other"));
+}
+
+@test
+fn test_blank_nodes_of_two_documents_stay_apart() {
+    var doc = ["_:b1 <e:p> <e:x> .", "<e:y> <e:q> _:b1 ."];
+    Assert::equals(import_document("s_bn", put("s_bn_1", doc), "f1x").added, 2);
+    Assert::equals(import_document("s_bn", put("s_bn_2", doc), "f2x").added, 2);
+    // the same document again is the same blank node
+    Assert::equals(import_document("s_bn", put("s_bn_1", doc), "f1x").duplicates, 2);
+    Assert::equals(sorted_rows("s_bn", null, "<e:p>", null), ["_:f1xb1 <e:p> <e:x>", "_:f2xb1 <e:p> <e:x>"]);
+    Assert::equals(sorted_rows("s_bn", "<e:y>", null, null).size(), 2);
+}
+
+fn match_refused(graph: String): bool {
+    try {
+        match(graph, null, null, null, 0, 1);
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+@test
+fn test_a_bulk_load_is_searched_once_its_indexes_are_written() {
+    bulk_nantes_triples("s_bulk");
+    var before = stats("s_bulk")!!;
+    Assert::isFalse(before.predicates_indexed);
+    Assert::isFalse(before.values_indexed);
+    // until its indexes are written, the graph is refused by name and left out of a search over all graphs
+    Assert::isTrue(match_refused("s_bulk"));
+    for (_, r in match(null, null, "<e:label>", null, 0, 1000).rows) {
+        Assert::isTrue(r.g != "<urn:graph:s_bulk>");
+    }
+    // nothing else is written in it meanwhile
+    Assert::isTrue(add_refused("s_bulk"));
+    Assert::equals(ingest("s_bulk", ["<e:x> <e:p> <e:y> ."]).errors, 1);
+    // the model itself still answers, by reading every resource
+    var c = MatchCollector::new("s_bulk", 0, 100);
+    Graph::by_name("s_bulk")!!.resolve().match(null, "<e:label>", null, c);
+    Assert::equals(c.rows.size(), 3);
+    // 5 <e:capital> 6 <e:country> 7 <e:label> 8 <e:type>
+    Assert::equals(bulk_predicates("s_bulk", put("s_bulk_predicates", ["5\t2", "6\t3", "6\t4", "7\t3", "7\t4", "8\t2", "8\t3", "8\t4"]), 0, held_stamp("s_bulk")).lines, 8);
+    Assert::equals(bulk_value_keys("s_bulk", put("s_bulk_keys", ["496799526586027277\t4", "544749444915077523\t3", "1108648307479266525\t3"]), 0, held_stamp("s_bulk")).lines, 3);
+    Assert::isTrue(bulk_finish("s_bulk", held_stamp("s_bulk")));
+    var after = stats("s_bulk")!!;
+    Assert::isTrue(after.predicates_indexed);
+    Assert::isTrue(after.values_indexed);
+    Assert::equals(after.ghosts, 0);
+    plain_nantes("s_bulk_ref");
+    Assert::equals(sorted_rows("s_bulk", null, "<e:label>", null), sorted_rows("s_bulk_ref", null, "<e:label>", null));
+    Assert::equals(sorted_rows("s_bulk", null, "<e:type>", null), sorted_rows("s_bulk_ref", null, "<e:type>", null));
+    Assert::equals(sorted_rows("s_bulk", null, "<e:country>", "<e:France>"), sorted_rows("s_bulk_ref", null, "<e:country>", "<e:France>"));
+    Assert::equals(sorted_rows("s_bulk", null, null, "\"Naoned\"@br"), sorted_rows("s_bulk_ref", null, null, "\"Naoned\"@br"));
+    // a triple added later is found through the indexes too
+    ingest("s_bulk", ["<e:Lyon> <e:label> \"Lyon\"@fr ."]);
+    Assert::equals(sorted_rows("s_bulk", null, "<e:label>", null).size(), 4);
+    Assert::equals(sorted_rows("s_bulk", null, null, "\"Lyon\"@fr").size(), 1);
+}
+
+@test
+fn test_apply_runs_a_list_of_changes_in_order() {
+    core_load("s_apply");
+    var r = apply(
+        ["remove", "add", "create", "add"],
+        ["s_apply", "s_apply", "s_apply_new", "s_apply_other"],
+        ["<e:Paris> <e:label> \"Paris\"@fr .\n<e:absent> <e:p> <e:o> .", "<e:Lyon> <e:label> \"Lyon\"@fr .\n<e:Nantes> <e:type> <e:City> .\n", "", "<e:a> <e:p> <e:b> ."]
+    );
+    Assert::equals(r.removed, 1);
+    Assert::equals(r.added, 2);
+    Assert::equals(sorted_rows("s_apply", null, "<e:label>", null).size(), 3);
+    Assert::equals(count("s_apply_new"), 0);
+    Assert::isTrue(graphs().index_of("<urn:graph:s_apply_new>") >= 0);
+    Assert::equals(count("s_apply_other"), 1);
+    // clear then add in the same call: only what was added stays
+    apply(["clear", "add", "drop", "drop"], ["s_apply", "s_apply", "s_apply_other", "s_apply_never"], ["", "<e:x> <e:p> <e:y> .", "", ""]);
+    Assert::equals(sorted_rows("s_apply", null, null, null), ["<e:x> <e:p> <e:y>"]);
+    Assert::equals(stats("s_apply_other"), null);
+    // dropping the default graph empties it
+    ingest("default", ["<e:d> <e:p> <e:e> ."]);
+    apply(["drop"], ["default"], [""]);
+    Assert::equals(count("default"), 0);
+    drop_graph("default");
+}
+
+fn apply_refused(kinds: Array<String>, graphs: Array<String>, texts: Array<String>): bool {
+    try {
+        apply(kinds, graphs, texts);
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+@test
+fn test_apply_refuses_a_malformed_line_an_unknown_kind_and_uneven_arrays() {
+    Assert::isTrue(apply_refused(["add"], ["s_apply_bad"], ["nonsense"]));
+    Assert::isTrue(apply_refused(["remove"], ["s_apply_never"], ["nonsense"]));
+    Assert::isTrue(apply_refused(["rename"], ["s_apply_bad"], [""]));
+    Assert::isTrue(apply_refused(["add", "add"], ["s_apply_bad"], [""]));
+}
+
+@test
+fn test_the_word_index_of_a_bulk_load_is_a_pass_of_its_own() {
+    bulk_nantes_triples("s_words");
+    bulk_predicates("s_words", put("s_words_predicates", ["5\t2", "6\t3", "6\t4", "7\t3", "7\t4", "8\t2", "8\t3", "8\t4"]), 0, held_stamp("s_words"));
+    bulk_value_keys("s_words", put("s_words_keys", ["496799526586027277\t4", "544749444915077523\t3", "1108648307479266525\t3"]), 0, held_stamp("s_words"));
+    bulk_finish("s_words", held_stamp("s_words"));
+    Assert::isFalse(stats("s_words")!!.words_indexed);
+    // not written yet: a search by name is refused, a query over every graph gets nothing from it
+    var refused = false;
+    try {
+        Graph::by_name("s_words")!!.resolve().search("\"nantes\"", 10);
+    } catch {
+        refused = true;
+    }
+    Assert::isTrue(refused);
+    Assert::equals(SpEngine::json("SELECT ?s { GRAPH <urn:graph:s_words> { ?s <urn:greycat:words> \"nantes\" } }", true, null, null).contains("Nantes"), false);
+    // 3 is <e:Nantes>, 4 is <e:Paris>
+    var lines = ["${Words::key("nantes")}\t3", "${Words::key("naoned")}\t3", "${Words::key("paris")}\t4"];
+    Assert::equals(bulk_words("s_words", put("s_words_words", lines), 0, held_stamp("s_words")).lines, 3);
+    Assert::isTrue(bulk_words_finish("s_words", held_stamp("s_words")));
+    Assert::isTrue(stats("s_words")!!.words_indexed);
+    var found = Graph::by_name("s_words")!!.resolve().search("\"NANTES\"@fr", 10);
+    Assert::equals(found.size(), 1);
+    Assert::equals(found[0].resolve().iri, "<e:Nantes>");
+    // the index can be emptied and written again
+    Assert::isTrue(bulk_reset_words("s_words", nantes_stamp()));
+    Assert::isFalse(stats("s_words")!!.words_indexed);
+    Assert::equals(bulk_words("s_words", put("s_words_again", lines), 0, held_stamp("s_words")).lines, 3);
+    Assert::isTrue(bulk_words_finish("s_words", held_stamp("s_words")));
+    // a value added later is indexed as it comes
+    ingest("s_words", ["<e:Lyon> <e:label> \"Lyon\"@fr ."]);
+    Assert::equals(Graph::by_name("s_words")!!.resolve().search("\"lyon\"", 10).size(), 1);
+    // from then on the sorted files no longer hold everything: emptying the index would lose Lyon
+    var kept = false;
+    try {
+        bulk_reset_words("s_words", nantes_stamp());
+    } catch {
+        kept = true;
+    }
+    Assert::isTrue(kept);
+    Assert::equals(Graph::by_name("s_words")!!.resolve().search("\"lyon\"", 10).size(), 1);
+    drop_graph("s_words");
+}
+
+@test
+fn test_a_page_of_a_direct_read_stays_within_the_setting_of_production() {
+    // one call does not hold more than a page in memory
+    Assert::equals(Pattern::page(10), 10);
+    Assert::equals(Pattern::page(100000), 100000);
+    Assert::equals(Pattern::page(5000000), 100000);
+    Assert::equals(Pattern::page(0), 1);
+}

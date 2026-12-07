@@ -1,0 +1,82 @@
+// The Biscuit tokens revoked before their end date.
+//
+// The bridge checks every token it is given against this list, which it reads again every
+// `BRIDGE_REVOKED_LIST_REFRESH_SECONDS` seconds: a token is revoked without restarting anything.
+// The list holds the identifier of a block of the token, as `oxigraph-bridge token inspect` prints it:
+// revoking the identifier of the first block revokes the token and every token attenuated from it.
+
+
+/// Identifier of a block, in lower case hexadecimal; when it was revoked.
+var held_ids: nodeIndex<String, time>;
+
+abstract type Revocation {
+    /// The length of the identifier of a block, in hexadecimal digits: what `oxigraph-bridge token inspect` prints.
+    static SIZE: int = 128;
+
+    /// The identifier as it is kept and compared: trimmed, in lower case. Refused when it is not exactly
+    /// the 128 hexadecimal digits of the identifier of a block: a cut identifier would be kept, revoke nothing,
+    /// and nothing would show it.
+    static fn canonical(id: String): String {
+        var text = id.trim().lowercase();
+        if (text.size() != Revocation::SIZE) {
+            throw "identifier of a token block expected: exactly ${Revocation::SIZE} hexadecimal digits, as `oxigraph-bridge token inspect` prints it; received ${text.size()} characters: ${id}";
+        }
+        for (var i = 0; i < text.size(); i++) {
+            var c = text.get(i);
+            var digit = c >= '0' && c <= '9';
+            var letter = c >= 'a' && c <= 'f';
+            if (!digit && !letter) {
+                throw "identifier of a token block expected: exactly ${Revocation::SIZE} hexadecimal digits, as `oxigraph-bridge token inspect` prints it: ${id}";
+            }
+        }
+        return text;
+    }
+
+    /// Revokes a token. Returns how many identifiers the list holds. Revoking twice changes nothing.
+    static fn revoke(id: String): int {
+        var key = Revocation::canonical(id);
+        if (held_ids.get(key) == null) {
+            held_ids.set(key, time::now());
+        }
+        return held_ids.size();
+    }
+
+    /// Reinstates a token. True when it was in the list.
+    static fn reinstate(id: String): bool {
+        var key = Revocation::canonical(id);
+        if (held_ids.get(key) == null) {
+            return false;
+        }
+        held_ids.remove(key);
+        return true;
+    }
+}
+
+/// Revokes a token (`Revocation::revoke`). Permission `revoke`, of the role `full_admin` only: the
+/// accounts that write, such as the bridge's, neither revoke a token nor reinstate it.
+/// No function of the project is open to `api`: GreyCat refuses a caller without `revoke` (403, empty body), and
+/// docs/security.md ("Revoking a token") explains how to obtain it.
+@expose
+@permission("revoke")
+fn take_back(id: String): int {
+    return Revocation::revoke(id);
+}
+
+/// Reinstates a token (`Revocation::reinstate`). Same permission as `take_back`.
+@expose
+@permission("revoke")
+fn give_back(id: String): bool {
+    return Revocation::reinstate(id);
+}
+
+/// The revoked identifiers: what the bridge reads.
+@expose
+@permission("read")
+fn taken_back(): Array<String> {
+    BridgeTasks::refuse();
+    var out = Array<String> {};
+    for (id, _ in held_ids) {
+        out.add(id);
+    }
+    return out;
+}

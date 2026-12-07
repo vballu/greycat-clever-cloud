@@ -1,0 +1,14 @@
+@prefix ex: <http://example.org/> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+ex:nantes a ex:City ;
+    rdfs:label "Nantes"@en ;
+    ex:river ex:loire .
+
+ex:orleans a ex:City ;
+    rdfs:label "Orléans"@en ;
+    ex:river ex:loire .
+
+ex:loire a ex:River ;
+    rdfs:label "Loire"@en ;
+    ex:lengthKm 1006 .

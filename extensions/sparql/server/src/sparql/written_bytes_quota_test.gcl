@@ -1,0 +1,265 @@
+/// The write volume quota counts what GreyCat writes, not only what the client sends. An update of a few hundred bytes
+/// that copies a 100 KiB literal onto 60 subjects makes GreyCat write 6 MB: `update_counted` counts them, and refuses
+/// the whole update beyond the most the bridge passes to it (what it reserved on the client's quota). `COPY`, `ADD` and
+/// `DELETE … WHERE` likewise.
+
+/// The 100 KiB literal, and the graph that holds it.
+fn qe_seed() {
+    for (_, name in graphs()) {
+        if (name.startsWith("<http://q/")) {
+            drop_graph(name);
+        }
+    }
+    var b = Buffer {};
+    for (var i = 0; i < 12800; i++) {
+        b.add("abcdefgh");
+    }
+    ingest("<http://q/src>", ["<http://q/S> <http://q/t> \"${b.toString()}\" ."]);
+}
+
+/// The update that makes 60 copies: about 300 bytes sent.
+fn qe_copies(): String {
+    var values = Buffer {};
+    for (var i = 0; i < 60; i++) {
+        values.add(" ${i}");
+    }
+    return "INSERT { GRAPH <http://q/dst> { ?s <http://q/c> ?t } } WHERE { GRAPH <http://q/src> { <http://q/S> <http://q/t> ?t } VALUES ?a {${values.toString()} } BIND(IRI(CONCAT(\"http://q/s\", STR(?a))) AS ?s) }";
+}
+
+/// Returns "ok" and the bytes written when the update goes through, otherwise the refusal message.
+fn qe_run(text: String, most: int): String {
+    try {
+        var written = update_counted(text, false, "q", null, null, most);
+        return "ok ${written}";
+    } catch (e) {
+        return e.message ?? "no message";
+    }
+}
+
+fn qe_refused(told: String): bool {
+    return told.startsWith("execution: write quota exceeded") && told.contains("Nothing was written");
+}
+
+@test
+fn test_an_update_of_a_few_hundred_bytes_that_writes_six_megabytes_is_counted_six_megabytes() {
+    qe_seed();
+    var text = qe_copies();
+    Assert::isTrue(text.size() < 1000);
+    // under 1 MiB, the low rest of a one-minute quota: refused whole, nothing written
+    Assert::isTrue(qe_refused(qe_run(text, 1024 * 1024)));
+    Assert::equals(count("<http://q/dst>"), 0);
+    // with enough: it goes through, and GreyCat returns what it wrote, 60 times the literal and the names
+    var told = qe_run(text, 10 * 1024 * 1024);
+    Assert::isTrue(told.startsWith("ok "));
+    var written = int::parse(told.slice(3, told.size()));
+    Assert::isTrue(written >= 60 * 102400 && written <= 60 * 102400 + 60 * 64);
+    Assert::equals(count("<http://q/dst>"), 60);
+    // removing the 60 copies counts as much: under this rest, refused, nothing removed
+    Assert::isTrue(qe_refused(qe_run("DELETE WHERE { GRAPH <http://q/dst> { ?s <http://q/c> ?t } }", 1024 * 1024)));
+    Assert::equals(count("<http://q/dst>"), 60);
+}
+
+@test
+fn test_copy_and_add_count_what_they_copy() {
+    qe_seed();
+    ingest("<http://q/dst2>", ["<http://q/x> <http://q/y> \"kept\" ."]);
+    for (_, op in ["COPY", "ADD", "MOVE"]) {
+        // refused whole: the target is neither emptied nor filled, the source stays
+        Assert::isTrue(qe_refused(qe_run("${op} <http://q/src> TO <http://q/dst2>", 50000)));
+        Assert::equals(count("<http://q/dst2>"), 1);
+        Assert::equals(count("<http://q/src>"), 1);
+    }
+    var told = qe_run("ADD <http://q/src> TO <http://q/dst2>", 200000);
+    Assert::isTrue(told.startsWith("ok "));
+    var written = int::parse(told.slice(3, told.size()));
+    Assert::isTrue(written >= 102400 && written <= 102400 + 64);
+    Assert::equals(count("<http://q/dst2>"), 2);
+}
+
+@test
+fn test_insert_data_counts_its_triples_and_an_update_without_a_ceiling_writes() {
+    qe_seed();
+    Assert::equals(qe_run("INSERT DATA { GRAPH <http://q/d> { <http://q/a> <http://q/b> \"cd\" } }", 1000), "ok ${"<http://q/a>".size() + "<http://q/b>".size() + 4}");
+    Assert::isTrue(qe_refused(qe_run("INSERT DATA { GRAPH <http://q/d> { <http://q/a> <http://q/b> \"ef\" } }", 10)));
+    Assert::equals(count("<http://q/d>"), 1);
+    // the tools' function, without a most permitted, writes without a ceiling
+    Assert::isTrue(update("INSERT DATA { GRAPH <http://q/d> { <http://q/a> <http://q/b> \"gh\" } }", false, "q", null, null));
+    Assert::equals(count("<http://q/d>"), 2);
+}
+
+/// A literal's text of 3,000 characters.
+fn qe_long(): String {
+    var b = Buffer {};
+    for (var i = 0; i < 300; i++) {
+        b.add("gggggggggg");
+    }
+    return b.toString();
+}
+
+/// The bytes a refusal says the update needs (`needs N bytes`), or -1 when it does not say.
+fn qe_needs(told: String): int {
+    var found = told.indexOfString(SpWrites::NEEDS);
+    if (!qe_refused(told) || found < 0) {
+        return -1;
+    }
+    var first = found + SpWrites::NEEDS.size();
+    var last = told.indexOfStringFrom(" bytes", first);
+    if (last <= first) {
+        return -1;
+    }
+    return int::parse(told.slice(first, last));
+}
+
+/// The bridge first reserves a small slice for an update GreyCat computes. Beyond it, GreyCat refuses the update before
+/// writing anything of the operation that goes beyond, and says the exact bytes it needs: the bridge reserves exactly
+/// that and runs it once more. Run again with exactly that most, the update passes and writes exactly that; one byte
+/// less is refused again. Through a pattern, `COPY`, `INSERT DATA` and `DELETE DATA`, each counted whole before its
+/// first write.
+@test
+fn test_the_refusal_says_the_exact_bytes_needed_and_writes_nothing() {
+    qe_seed();
+    var texts = Array<String> {};
+    texts.add(qe_copies());
+    texts.add("COPY <http://q/src> TO <http://q/dst>");
+    texts.add("INSERT DATA { GRAPH <http://q/dst> { <http://q/a> <http://q/b> \"cd\" . <http://q/e> <http://q/f> \"${qe_long()}\" } }");
+    for (_, text in texts) {
+        drop_graph("<http://q/dst>");
+        var told = qe_run(text, 1000);
+        var needs = qe_needs(told);
+        println("refused under 1000 bytes: needs ${needs}");
+        Assert::isTrue(needs > 1000);
+        // nothing written: neither the triples nor the graph
+        Assert::isNull(stats("<http://q/dst>"));
+        Assert::isTrue(qe_refused(qe_run(text, needs - 1)));
+        Assert::equals(qe_needs(qe_run(text, needs - 1)), needs);
+        Assert::isNull(stats("<http://q/dst>"));
+        Assert::equals(qe_run(text, needs), "ok ${needs}");
+    }
+    // removing: refused, nothing removed, then exactly what it said
+    var held = count("<http://q/dst>");
+    var removal = "DELETE DATA { GRAPH <http://q/dst> { <http://q/a> <http://q/b> \"cd\" . <http://q/e> <http://q/f> \"${qe_long()}\" } }";
+    var needs = qe_needs(qe_run(removal, 10));
+    Assert::equals(needs, "<http://q/a>".size() + "<http://q/b>".size() + 4 + "<http://q/e>".size() + "<http://q/f>".size() + 3002);
+    Assert::equals(count("<http://q/dst>"), held);
+    Assert::equals(qe_run(removal, needs), "ok ${needs}");
+    Assert::equals(count("<http://q/dst>"), held - 2);
+}
+
+/// An update of several operations: refused on its last operation, it says that none follows, and N is exact for
+/// the whole update. Refused on an operation that others follow, it says so (`SpWrites::MORE`), and N covers only the
+/// operations counted so far: with exactly that, it is refused again on a later one; with the whole free rest, it
+/// passes. The operation refused writes nothing.
+///
+/// What an operation before the one refused wrote stays here: a GCL test calls `update_counted` on its own thread,
+/// inside the test, without a transaction of its own, and catches the error (as `test_an_operation_refused_after_a_permitted_one_refuses_the_request`
+/// shows). Called through GreyCat, the call is one transaction and its refusal rolls back every operation:
+/// `tools/test_integration_roles.py`, `test_a_refused_update_of_several_operations_writes_nothing_through_greycat`.
+@test
+fn test_an_update_of_several_operations_says_whether_others_follow() {
+    qe_seed();
+    var small = "INSERT DATA { GRAPH <http://q/dst> { <http://q/a> <http://q/b> \"cd\" } }";
+    var big = "INSERT DATA { GRAPH <http://q/dst> { <http://q/e> <http://q/f> \"${qe_long()}\" } }";
+    var other = "INSERT DATA { GRAPH <http://q/dst> { <http://q/g> <http://q/f> \"${qe_long()}\" } }";
+    var small_bytes = "<http://q/a>".size() + "<http://q/b>".size() + 4;
+    var big_bytes = "<http://q/e>".size() + "<http://q/f>".size() + 3002;
+    // refused on the last operation: the first, written on this thread, stays; the refused one wrote nothing
+    var last = "${small} ; ${big}";
+    var told = qe_run(last, 1000);
+    Assert::isTrue(qe_refused(told));
+    Assert::isFalse(told.contains(SpWrites::MORE));
+    Assert::equals(qe_needs(told), small_bytes + big_bytes);
+    Assert::equals(count("<http://q/dst>"), 1);
+    drop_graph("<http://q/dst>");
+    Assert::equals(qe_run(last, small_bytes + big_bytes), "ok ${small_bytes + big_bytes}");
+    Assert::equals(count("<http://q/dst>"), 2);
+    // refused on the first of two: nothing written at all
+    drop_graph("<http://q/dst>");
+    var first = "${big} ; ${other}";
+    told = qe_run(first, 1000);
+    Assert::isTrue(told.contains(SpWrites::MORE));
+    Assert::equals(qe_needs(told), big_bytes);
+    Assert::isNull(stats("<http://q/dst>"));
+    // with exactly that: refused again, on the second, the last; the first stays on this thread
+    told = qe_run(first, big_bytes);
+    Assert::isFalse(told.contains(SpWrites::MORE));
+    Assert::equals(qe_needs(told), 2 * big_bytes);
+    Assert::equals(count("<http://q/dst>"), 1);
+    drop_graph("<http://q/dst>");
+    // with more than it needs: it passes, and says what it really wrote
+    Assert::equals(qe_run(first, 10 * big_bytes), "ok ${2 * big_bytes}");
+    Assert::equals(count("<http://q/dst>"), 2);
+    // Followed only by operations that write no triple (CLEAR, DROP, CREATE), the refusal says
+    // that none follows, and N is exact: the second run needs no more than that
+    drop_graph("<http://q/dst>");
+    var then_clear = "${big} ; CLEAR SILENT GRAPH <http://q/none> ; DROP SILENT GRAPH <http://q/none> ; CREATE SILENT GRAPH <http://q/new>";
+    told = qe_run(then_clear, 1000);
+    Assert::isTrue(qe_refused(told));
+    Assert::isFalse(told.contains(SpWrites::MORE));
+    Assert::equals(qe_needs(told), big_bytes);
+    Assert::equals(qe_run(then_clear, big_bytes), "ok ${big_bytes}");
+    // a CLEAR between two counted operations: the second still follows
+    drop_graph("<http://q/dst>");
+    drop_graph("<http://q/new>");
+    told = qe_run("${big} ; CLEAR SILENT GRAPH <http://q/none> ; ${other}", 1000);
+    Assert::isTrue(told.contains(SpWrites::MORE));
+    Assert::equals(qe_needs(told), big_bytes);
+    drop_graph("<http://q/dst>");
+}
+
+/// Returns "ok" and the bytes counted when the write of the embedded Oxigraph architecture goes through, otherwise the
+/// refusal message.
+fn qe_apply(kind: String, graph: String, text: String, most: int): String {
+    try {
+        var r = apply_within(Array<String> {kind}, Array<String> {graph}, Array<String> {text}, 0, most);
+        return "ok ${r.written}";
+    } catch (e) {
+        return e.message ?? "no message";
+    }
+}
+
+/// The write of the embedded Oxigraph architecture (`load_api::apply_within`, the bridge's) is counted by GreyCat
+/// itself, like an update: the bridge passes it what it took from the client's quota for this call, and GreyCat refuses
+/// the whole call beyond it, before writing. A direct call from the `writer` account is counted too.
+@test
+fn test_the_write_of_the_embedded_oxigraph_architecture_is_counted_by_greycat() {
+    qe_seed();
+    var b = Buffer {};
+    for (var i = 0; i < 12800; i++) {
+        b.add("abcdefgh");
+    }
+    var literal = "\"${b.toString()}\"";
+    var line = "<http://q/a> <http://q/b> ${literal} .";
+    var bytes = "<http://q/a>".size() + "<http://q/b>".size() + literal.size();
+    // one byte less than what the addition writes: refused whole, neither graph nor triple
+    var told = qe_apply("add", "<http://q/m1>", line, bytes - 1);
+    println("embedded Oxigraph architecture write, addition under ${bytes - 1} bytes: ${told}");
+    Assert::isTrue(qe_refused(told));
+    // counted triple by triple as it is read: its refusal states no figure
+    Assert::isFalse(told.contains(SpWrites::NEEDS));
+    Assert::isNull(stats("<http://q/m1>"));
+    // just enough: it goes through, and returns the bytes counted
+    Assert::equals(qe_apply("add", "<http://q/m1>", line, bytes), "ok ${bytes}");
+    Assert::equals(count("<http://q/m1>"), 1);
+    // removing counts as much
+    told = qe_apply("remove", "<http://q/m1>", line, bytes - 1);
+    println("embedded Oxigraph architecture write, removal under ${bytes - 1} bytes: ${told}");
+    Assert::isTrue(qe_refused(told));
+    Assert::equals(count("<http://q/m1>"), 1);
+    Assert::equals(qe_apply("remove", "<http://q/m1>", line, bytes), "ok ${bytes}");
+    Assert::equals(count("<http://q/m1>"), 0);
+    // clearing or dropping a graph writes no triple
+    Assert::equals(qe_apply("drop", "<http://q/m1>", "", 0), "ok 0");
+    // a negative most permitted is a fault of the caller, refused before anything, for an update too
+    Assert::equals(qe_apply("add", "<http://q/m1>", line, -1), "most must be 0 or more");
+    Assert::equals(qe_run("CLEAR SILENT GRAPH <http://q/none>", -1), "most must be 0 or more");
+    try {
+        update_within_counted("CLEAR SILENT GRAPH <http://q/none>", false, "q", null, null, null, null, null, null, null, 5, 100, false, -1);
+        Assert::isTrue(false);
+    } catch (e) {
+        Assert::equals(e.message, "most must be 0 or more");
+    }
+    // the tools' function (`load`), without a most permitted, writes its triple and counts no written bytes
+    var r = apply(Array<String> {"add"}, Array<String> {"<http://q/m1>"}, Array<String> {line});
+    Assert::equals(r.added, 1);
+    Assert::equals(r.written, 0);
+}

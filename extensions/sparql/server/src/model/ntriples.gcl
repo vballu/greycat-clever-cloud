@@ -1,0 +1,929 @@
+/// N-Triples reader following the W3C RDF 1.1 grammar: one line, at most one triple.
+/// Terms are returned in canonical N-Triples form, so IRIs, blank nodes and literals
+/// stay distinguishable: <iri>, _:label, "text", "text"@lang, "text"^^<datatype>.
+
+@volatile
+type NTriple {
+    subject: String;
+    predicate: String;
+    object: String;
+}
+
+@volatile
+type NTCursor {
+    line: String;
+    pos: int;
+    size: int;
+    /// True for a search (`search_term`) and for a line GreyCat wrote from what it stored (`parse_stored_line`): the
+    /// length bound of IRIs and labels (`TRIPLESTORE_IRI_MAX_BYTES`) does not apply, only their form. A term stored
+    /// under a higher bound stays searchable and readable once the setting is lowered.
+    lenient: bool?;
+
+    fn at_end(): bool {
+        return this.pos >= this.size;
+    }
+
+    fn peek(): char {
+        return this.line.get(this.pos);
+    }
+
+    fn skip_ws() {
+        while (this.pos < this.size && (this.line.get(this.pos) == ' ' || this.line.get(this.pos) == '\t')) {
+            this.pos = this.pos + 1;
+        }
+    }
+
+    fn expect(c: char) {
+        if (this.at_end() || this.peek() != c) {
+            throw "expected '${c}' at column ${this.pos}";
+        }
+        this.pos = this.pos + 1;
+    }
+}
+
+abstract type NTriples {
+    /// Parses one line. Returns null for a blank or comment line, throws on a syntax error.
+    static fn parse_line(line: String): NTriple? {
+        return NTriples::parse_cursor(NTCursor { line: line, pos: 0, size: line.size(), lenient: null });
+    }
+
+    /// The same reading, for a line GreyCat wrote from what it stored (the RDF/XML writer reads the N-Triples lines of
+    /// a response back): without the length bound of IRIs and labels, like `search_term`.
+    static fn parse_stored_line(line: String): NTriple? {
+        return NTriples::parse_cursor(NTCursor { line: line, pos: 0, size: line.size(), lenient: true });
+    }
+
+    static fn parse_cursor(c: NTCursor): NTriple? {
+        c.skip_ws();
+        if (c.at_end() || c.peek() == '#') {
+            return null;
+        }
+        var s = "";
+        if (c.peek() == '<') {
+            s = NTriples::iri(c);
+        } else if (c.peek() == '_') {
+            s = NTriples::bnode(c);
+        } else {
+            throw "subject must be an IRI or a blank node";
+        }
+        c.skip_ws();
+        if (c.at_end() || c.peek() != '<') {
+            throw "predicate must be an IRI";
+        }
+        var p = NTriples::iri(c);
+        c.skip_ws();
+        if (c.at_end()) {
+            throw "missing object";
+        }
+        var o = "";
+        if (c.peek() == '<') {
+            o = NTriples::iri(c);
+        } else if (c.peek() == '_') {
+            o = NTriples::bnode(c);
+        } else if (c.peek() == '"') {
+            o = NTriples::literal(c);
+        } else {
+            throw "object must be an IRI, a blank node or a literal";
+        }
+        c.skip_ws();
+        c.expect('.');
+        c.skip_ws();
+        if (!c.at_end() && c.peek() != '#') {
+            throw "unexpected content after '.'";
+        }
+        return NTriple { subject: s, predicate: p, object: o };
+    }
+
+    /// Canonical form of one term written as in N-Triples: <iri>, _:label or a literal.
+    /// Throws when the text is not exactly one valid term. A search goes through `search_term`, the same reading
+    /// without the length bound: a term is put in canonical form by the same code when it is stored and when it is
+    /// looked up.
+    static fn term(text: String): String {
+        return NTriples::term_read(NTCursor { line: text, pos: 0, size: text.size(), lenient: null });
+    }
+
+    /// The term of a search (`sparql_api::match`, `scan`): its canonical form, read like `term` without the length
+    /// bound of IRIs and labels, which only applies to what comes in. A term stored under a higher
+    /// `TRIPLESTORE_IRI_MAX_BYTES` stays searchable once the setting is lowered.
+    static fn search_term(text: String): String {
+        return NTriples::term_read(NTCursor { line: text, pos: 0, size: text.size(), lenient: true });
+    }
+
+    static fn term_read(c: NTCursor): String {
+        if (c.at_end()) {
+            throw "empty term";
+        }
+        var t = "";
+        if (c.peek() == '<') {
+            t = NTriples::iri(c);
+        } else if (c.peek() == '_') {
+            t = NTriples::bnode(c);
+        } else if (c.peek() == '"') {
+            t = NTriples::literal(c);
+        } else {
+            throw "a term is an IRI in <>, a blank node _:label or a literal in quotes";
+        }
+        if (!c.at_end()) {
+            throw "unexpected content after the term";
+        }
+        return t;
+    }
+
+    static fn iri(c: NTCursor): String {
+        c.expect('<');
+        var end = c.line.indexOfFrom('>', c.pos);
+        if (end < 0) {
+            throw "unterminated IRI";
+        }
+        var raw = c.line.slice(c.pos, end);
+        c.pos = end + 1;
+        if (raw.contains(" ") || raw.contains("<") || raw.contains("\"") || raw.contains("{") || raw.contains("}")
+            || raw.contains("|") || raw.contains("^") || raw.contains("`") || raw.contains("\t")) {
+            throw "invalid character in IRI";
+        }
+        var value = NTriples::iri_text(raw);
+        if (c.lenient == true) {
+            NTriples::check_iri_form(value);
+        } else {
+            NTriples::check_iri(value);
+        }
+        return "<${value}>";
+    }
+
+    /// A graph or predicate IRI received bare, already parsed by its sender (the bridge, a token right, the graph name
+    /// of a call): checked, never decoded. Read by `term`, a received graph name would have its `\u` escapes read a
+    /// second time: `<…/secre\u0074>`, received from the bridge, would become `<…/secret>`.
+    /// A backslash belongs to no IRI: it is refused.
+    static fn iri_value(value: String): String {
+        NTriples::check_iri(value);
+        return "<${value}>";
+    }
+
+    /// The same, written between angle brackets.
+    static fn bracketed_value(name: String): String {
+        if (!name.startsWith("<") || !name.endsWith(">") || name.size() < 2) {
+            throw "an IRI is written between angle brackets: <http://example.org/name>";
+        }
+        return NTriples::iri_value(name.slice(1, name.size() - 1));
+    }
+
+    /// The only parsing of an absolute IRI in GreyCat, as strict as Oxigraph's (`oxiri`, RFC 3987): a scheme, then an
+    /// authority, a path, a query and a fragment made only of permitted characters; `%` followed by two hexadecimal
+    /// digits; a single `#`; a readable host (an IP address in square brackets, or a name); a port made of digits. No
+    /// character with a code from 0 to 32 is permitted, nor U+0085, nor U+FFFE.
+    ///
+    /// Refusing only blanks and `<>"{}|^` is not enough: GreyCat would store `<http://[zz/x>`, `<http://example.org/%zz>` or raw
+    /// control characters, which the embedded Oxigraph architecture cannot read back. Every read of the union would
+    /// fail, and the JSON responses would become unreadable. It serves the SPARQL parser, the N-Triples loader and every
+    /// graph name. A search reads an IRI by its form alone (`check_iri_form`).
+    static fn check_iri(iri: String) {
+        NTriples::bounded(NTriples::IRI_TOO_LONG, iri.size());
+        NTriples::check_iri_form(iri);
+    }
+
+    /// The length bound, in bytes, of incoming IRIs and blank node labels when the setting
+    /// `TRIPLESTORE_IRI_MAX_BYTES` is not set. Far beyond real IRIs (DBpedia's are a few hundred
+    /// bytes at most). A graph name lives in the `Graph` node, stored in blocks of 128 and rewritten whole
+    /// at every write to the graph: 128 names at the bound make 512 KiB, far from the 4.7 MB beyond which GreyCat 8.4
+    /// never gives back the old copy of a block. The graph table has a numeric key (`graph_keys`): its size does
+    /// not follow the length of the names.
+    static IRI_MAX_DEFAULT: int = 4096;
+    /// The permitted values of the setting. At 16,384 bytes, 128 graph names make 2 MiB in a block of `Graph` nodes,
+    /// with their other fields: half the threshold of the block leak. A ceiling is never read below 256 bytes: a shorter
+    /// IRI does not read the setting.
+    static IRI_MAX_LEAST: int = 256;
+    static IRI_MAX_MOST: int = 16384;
+    /// The start of the refusal of an IRI that is too long, and of a label that is too long. The bridge recognises them
+    /// by these words and answers 400.
+    static IRI_TOO_LONG: String = "IRI too long: ";
+    static LABEL_TOO_LONG: String = "blank node label too long: ";
+    /// The start of the refusal of a language tag that is too long (`LANG_MAX`). The bridge recognises it and answers
+    /// 400.
+    static LANG_TOO_LONG: String = "language tag too long: ";
+    /// The maximum length of a language tag, in bytes. The RFC 5646 grammar permits as many subtags as one likes; real
+    /// tags are under 20 bytes. The bridge holds the same bound.
+    static LANG_MAX: int = 64;
+
+    /// The length bound of IRIs: the setting `TRIPLESTORE_IRI_MAX_BYTES`, read at every call (the start-up check in
+    /// `scripts/run.sh` already refuses any value outside 256 to 16,384), `IRI_MAX_DEFAULT` without it.
+    static fn iri_max(): int {
+        var text = System::getEnv("TRIPLESTORE_IRI_MAX_BYTES");
+        if (text == null || text.trim() == "") {
+            return NTriples::IRI_MAX_DEFAULT;
+        }
+        try {
+            var value = int::parse(text.trim());
+            if (value >= NTriples::IRI_MAX_LEAST && value <= NTriples::IRI_MAX_MOST) {
+                return value;
+            }
+        } catch {
+        }
+        throw "execution: the setting TRIPLESTORE_IRI_MAX_BYTES is a whole number from ${NTriples::IRI_MAX_LEAST} to ${NTriples::IRI_MAX_MOST}";
+    }
+
+    /// Refuses an IRI or a label of `size` bytes beyond the bound (`iri_max`), as a whole: the call that carries it
+    /// fails, and nothing of it is written. An IRI of 256 bytes or fewer does not read the setting.
+    static fn bounded(said: String, size: int) {
+        if (size > NTriples::IRI_MAX_LEAST) {
+            var most = NTriples::iri_max();
+            if (size > most) {
+                throw "${said}${size} bytes, the ceiling is ${most} (TRIPLESTORE_IRI_MAX_BYTES): refused, nothing was written";
+            }
+        }
+    }
+
+    /// Refuses a term stored in a resource (`<iri>` or `_:label`) beyond the bound: the last check before the write,
+    /// whatever entry point the term came through (`Resource::of`).
+    static fn bounded_term(term: String) {
+        if (term.startsWith("_:")) {
+            NTriples::bounded(NTriples::LABEL_TOO_LONG, term.size() - 2);
+        } else {
+            NTriples::bounded(NTriples::IRI_TOO_LONG, term.size() - 2);
+        }
+    }
+
+    /// True for the refusal of an IRI or a label that is too long (`bounded`).
+    static fn too_long(message: String?): bool {
+        return message != null && (message.startsWith(NTriples::IRI_TOO_LONG) || message.startsWith(NTriples::LABEL_TOO_LONG) || message.startsWith(NTriples::LANG_TOO_LONG));
+    }
+
+    /// Refuses a language tag of `size` bytes beyond `LANG_MAX`, as a whole: the call that carries it fails, and
+    /// nothing of it is written, whatever the entry point (`too_long`).
+    static fn bounded_lang(size: int) {
+        if (size > NTriples::LANG_MAX) {
+            throw "${NTriples::LANG_TOO_LONG}${size} bytes, the ceiling is ${NTriples::LANG_MAX}: refused, nothing was written";
+        }
+    }
+
+    /// The parsing of `check_iri`, without the length bound: that of a search (`search_term`), and of a graph name
+    /// already stored, which stays readable and removable whatever its length (`Graph::found`).
+    static fn check_iri_form(iri: String) {
+        var n = iri.size();
+        if (n == 0 || !NTriples::is_alpha(iri.get(0) as int)) {
+            throw "relative IRI";
+        }
+        var i = 1;
+        // bounded: the characters of the IRI
+        while (i < n && iri.get(i) != ':') {
+            var x = iri.get(i) as int;
+            if (!(NTriples::is_alpha(x) || NTriples::is_digit(x) || x == 43 || x == 45 || x == 46)) {
+                throw "relative IRI";
+            }
+            i = i + 1;
+        }
+        if (i >= n) {
+            throw "relative IRI";
+        }
+        i = i + 1;
+        if (i + 1 < n && iri.get(i) == '/' && iri.get(i + 1) == '/') {
+            i = NTriples::authority(iri, i + 2);
+        }
+        // the path, then the query, then the fragment
+        var part = 0;
+        // bounded: the characters of the IRI
+        while (i < n) {
+            var c = iri.get(i);
+            if (c == '?' && part == 0) {
+                part = 1;
+                i = i + 1;
+            } else if (c == '#' && part < 2) {
+                part = 2;
+                i = i + 1;
+            } else if (c == '/' || c == ':' || c == '@' || (c == '?' && part > 0)) {
+                i = i + 1;
+            } else {
+                i = NTriples::iri_char(iri, i, part == 1);
+            }
+        }
+    }
+
+    /// The authority that starts at `from`, after `//`: `[user@]host[:port]`. Returns the position that follows it.
+    static fn authority(iri: String, from: int): int {
+        var n = iri.size();
+        var end = from;
+        var at_sign = -1;
+        // bounded: the characters of the IRI
+        while (end < n && iri.get(end) != '/' && iri.get(end) != '?' && iri.get(end) != '#') {
+            if (iri.get(end) == '@' && at_sign < 0) {
+                at_sign = end;
+            }
+            end = end + 1;
+        }
+        var i = from;
+        if (at_sign >= 0) {
+            // bounded: the characters of the IRI
+            while (i < at_sign) {
+                if (iri.get(i) == ':') {
+                    i = i + 1;
+                } else {
+                    i = NTriples::iri_char(iri, i, false);
+                }
+            }
+            i = at_sign + 1;
+        }
+        if (i < end && iri.get(i) == '[') {
+            var close = iri.indexOfFrom(']', i);
+            if (close < 0 || close >= end) {
+                throw "invalid character '[' in host";
+            }
+            var ip_literal = iri.slice(i + 1, close);
+            if (!(NTriples::ip_future(ip_literal) || NTriples::ipv6(ip_literal))) {
+                throw "invalid IP address in host";
+            }
+            i = close + 1;
+            if (i < end && iri.get(i) != ':') {
+                throw "invalid character after the host";
+            }
+        } else {
+            // bounded: the characters of the IRI
+            while (i < end && iri.get(i) != ':') {
+                i = NTriples::iri_char(iri, i, false);
+            }
+        }
+        if (i < end) {
+            // the port: digits
+            i = i + 1;
+            // bounded: the characters of the IRI
+            while (i < end) {
+                if (!NTriples::is_digit(iri.get(i) as int)) {
+                    throw "invalid port character";
+                }
+                i = i + 1;
+            }
+        }
+        return end;
+    }
+
+    /// Reads the character at `i` of an IRI, separators aside: unreserved (letter, digit, `-._~`, or `ucschar`),
+    /// sub-delimiter (`!$&'()*+,;=`), or `%` followed by two hexadecimal digits; in a query, `iprivate` too.
+    /// Returns the position of the next character, or throws. `get` returns the code point at the first byte of a
+    /// multi-byte character: the rest is skipped according to its value.
+    static fn iri_char(iri: String, i: int, query: bool): int {
+        var x = iri.get(i) as int;
+        if (x == 37) {
+            if (i + 2 >= iri.size() || !NTriples::is_hex(iri.get(i + 1) as int) || !NTriples::is_hex(iri.get(i + 2) as int)) {
+                throw "invalid IRI percent encoding";
+            }
+            return i + 3;
+        }
+        if (x < 128) {
+            if (NTriples::is_alpha(x) || NTriples::is_digit(x) || x == 45 || x == 46 || x == 95 || x == 126
+                || x == 33 || x == 36 || (x >= 38 && x <= 44) || x == 59 || x == 61) {
+                return i + 1;
+            }
+            throw "invalid IRI code point";
+        }
+        var ucs = (x >= 160 && x <= 55295) || (x >= 63744 && x <= 64975) || (x >= 65008 && x <= 65519)
+            || (x >= 65536 && x <= 917503 && x % 65536 <= 65533) || (x >= 921600 && x <= 983037);
+        var prive = query && ((x >= 57344 && x <= 63743) || (x >= 983040 && x <= 1048573) || (x >= 1048576 && x <= 1114109));
+        if (!ucs && !prive) {
+            throw "invalid IRI code point";
+        }
+        if (x < 2048) {
+            return i + 2;
+        }
+        if (x < 65536) {
+            return i + 3;
+        }
+        return i + 4;
+    }
+
+    /// `v` 1*HEXDIG `.` 1*( unreserved / sub-delimiter / `:` ), like `oxiri`.
+    static fn ip_future(text: String): bool {
+        if (text.size() < 4 || (text.get(0) != 'v' && text.get(0) != 'V')) {
+            return false;
+        }
+        var dot = text.indexOf('.');
+        if (dot < 2 || dot + 1 >= text.size()) {
+            return false;
+        }
+        for (var i = 1; i < dot; i++) {
+            if (!NTriples::is_hex(text.get(i) as int)) {
+                return false;
+            }
+        }
+        for (var i = dot + 1; i < text.size(); i++) {
+            var x = text.get(i) as int;
+            if (!(NTriples::is_alpha(x) || NTriples::is_digit(x) || x == 45 || x == 46 || x == 95 || x == 126
+                || x == 33 || x == 36 || (x >= 38 && x <= 44) || x == 59 || x == 61 || x == 58)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// An IPv6 address, parsed as Rust parses it (`Ipv6Addr::from_str`, used by `oxiri`): eight groups of one to four
+    /// hexadecimal digits, or fewer with a single `::`, the last two of which may be written as dotted IPv4.
+    static fn ipv6(text: String): bool {
+        var doubled = text.indexOfString("::");
+        if (doubled < 0) {
+            return NTriples::ipv6_groups(text, true) == 8;
+        }
+        if (text.indexOfStringFrom("::", doubled + 1) >= 0) {
+            return false;
+        }
+        var head = NTriples::ipv6_groups(text.slice(0, doubled), false);
+        var tail = NTriples::ipv6_groups(text.slice(doubled + 2, text.size()), true);
+        return head >= 0 && tail >= 0 && head + tail <= 7;
+    }
+
+    /// The number of 16-bit groups in a sequence separated by `:`, or -1 when it is malformed. A trailing IPv4 address
+    /// counts as two, when `last` allows it.
+    static fn ipv6_groups(text: String, last: bool): int {
+        if (text.size() == 0) {
+            return 0;
+        }
+        var parts = text.split(':');
+        var count = 0;
+        for (k, part in parts) {
+            if (last && k == parts.size() - 1 && part.contains(".")) {
+                if (!NTriples::ipv4(part)) {
+                    return -1;
+                }
+                count = count + 2;
+            } else {
+                if (part.size() < 1 || part.size() > 4) {
+                    return -1;
+                }
+                for (var i = 0; i < part.size(); i++) {
+                    if (!NTriples::is_hex(part.get(i) as int)) {
+                        return -1;
+                    }
+                }
+                count = count + 1;
+            }
+        }
+        return count;
+    }
+
+    /// Four numbers from 0 to 255 separated by dots, without a leading zero, like Rust.
+    static fn ipv4(text: String): bool {
+        var parts = text.split('.');
+        if (parts.size() != 4) {
+            return false;
+        }
+        for (_, part in parts) {
+            if (part.size() < 1 || part.size() > 3 || (part.size() > 1 && part.get(0) == '0')) {
+                return false;
+            }
+            for (var i = 0; i < part.size(); i++) {
+                if (!NTriples::is_digit(part.get(i) as int)) {
+                    return false;
+                }
+            }
+            if (int::parse(part) > 255) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static fn is_alpha(x: int): bool {
+        return (x >= 65 && x <= 90) || (x >= 97 && x <= 122);
+    }
+
+    static fn is_digit(x: int): bool {
+        return x >= 48 && x <= 57;
+    }
+
+    static fn is_hex(x: int): bool {
+        return (x >= 48 && x <= 57) || (x >= 65 && x <= 70) || (x >= 97 && x <= 102);
+    }
+
+    /// The text of an IRI once its `\u` escapes are read. What an IRI cannot hold is refused after this reading too:
+    /// written `\u0022`, a double quote would pass a check on the raw text, enter the stored
+    /// IRI and break the JSON of the responses. Used by loading and by the SPARQL parser.
+    static fn iri_text(raw: String): String {
+        if (!raw.contains("\\")) {
+            return raw;
+        }
+        var value = NTriples::unescape(raw, false);
+        for (var i = 0; i < value.size(); i++) {
+            var c = value.get(i);
+            if (c <= ' ' || c == '<' || c == '>' || c == '"' || c == '{' || c == '}' || c == '|' || c == '^' || c == '`' || c == '\\') {
+                throw "forbidden character in an IRI, written with an escape";
+            }
+        }
+        return value;
+    }
+
+    static fn bnode(c: NTCursor): String {
+        c.expect('_');
+        c.expect(':');
+        var start = c.pos;
+        var scanning = true;
+        while (scanning && !c.at_end()) {
+            var x = c.peek() as int;
+            var first = (x >= 65 && x <= 90) || (x >= 97 && x <= 122) || (x >= 48 && x <= 57) || x == 95 || x >= 128;
+            if (first || (c.pos > start && (x == 45 || x == 46))) {
+                c.pos = c.pos + 1;
+            } else {
+                scanning = false;
+            }
+        }
+        // a label never ends with '.': that dot ends the triple
+        while (c.pos > start && c.line.get(c.pos - 1) == '.') {
+            c.pos = c.pos - 1;
+        }
+        if (c.pos == start) {
+            throw "invalid blank node label";
+        }
+        var label = c.line.slice(start, c.pos);
+        if (c.lenient == true) {
+            NTriples::check_label_form(label);
+        } else {
+            NTriples::check_label(label);
+        }
+        return "_:${label}";
+    }
+
+    /// The only parsing of a blank node label that enters GreyCat, that of the grammar (N-Triples, Turtle and SPARQL,
+    /// `BLANK_NODE_LABEL`): a first character that is `PN_CHARS_U` or a digit, then `PN_CHARS` or dots, never a dot
+    /// last. On top of it come the two cuts of Oxigraph's parsing (`oxrdf::Term::from_str`, as used by the embedded
+    /// Oxigraph architecture): it stops at two dots in a row and at any whitespace, and the only whitespace the grammar
+    /// permits is U+1680. Used by the loader and by the SPARQL parser.
+    ///
+    /// Without it, GreyCat would store `_:a×`, `_:a÷b` or a no-break space, which the embedded Oxigraph architecture
+    /// cannot read back: every read of the union would fail. A search (`search_term`) reads a label by its form alone,
+    /// without the length bound (`check_label_form`).
+    static fn check_label(label: String) {
+        NTriples::bounded(NTriples::LABEL_TOO_LONG, label.size());
+        NTriples::check_label_form(label);
+    }
+
+    /// The form of a blank node label (`check_label`), whatever its length.
+    static fn check_label_form(label: String) {
+        var n = label.size();
+        if (n == 0) {
+            throw "invalid blank node label";
+        }
+        var i = 0;
+        var dot = false;
+        // bounded: the characters of the label
+        while (i < n) {
+            var x = label.get(i) as int;
+            var allowed = NTriples::pn_chars_u(x) || NTriples::is_digit(x);
+            if (i > 0) {
+                allowed = allowed || x == 45 || x == 46 || x == 183 || (x >= 768 && x <= 879) || x == 8255 || x == 8256;
+            }
+            if (!allowed || x == 5760 || (x == 46 && dot)) {
+                throw "invalid blank node label";
+            }
+            dot = x == 46;
+            i = i + NTriples::width(x);
+        }
+        if (dot) {
+            throw "invalid blank node label";
+        }
+    }
+
+    /// `PN_CHARS_BASE` or `_`, the ranges of the grammar.
+    static fn pn_chars_u(x: int): bool {
+        return NTriples::is_alpha(x) || x == 95 || (x >= 192 && x <= 214) || (x >= 216 && x <= 246) || (x >= 248 && x <= 767)
+            || (x >= 880 && x <= 893) || (x >= 895 && x <= 8191) || x == 8204 || x == 8205 || (x >= 8304 && x <= 8591)
+            || (x >= 11264 && x <= 12271) || (x >= 12289 && x <= 55295) || (x >= 63744 && x <= 64975) || (x >= 65008 && x <= 65533)
+            || (x >= 65536 && x <= 983039);
+    }
+
+    /// The number of bytes of a character, from its code point: `get` returns the code point at the first byte.
+    static fn width(x: int): int {
+        if (x < 128) {
+            return 1;
+        }
+        if (x < 2048) {
+            return 2;
+        }
+        if (x < 65536) {
+            return 3;
+        }
+        return 4;
+    }
+
+    static fn literal(c: NTCursor): String {
+        c.expect('"');
+        var end = -1;
+        var from = c.pos;
+        while (end < 0) {
+            var q = c.line.indexOfFrom('"', from);
+            if (q < 0) {
+                throw "unterminated string";
+            }
+            // a quote preceded by an odd number of backslashes is escaped
+            var backslashes = 0;
+            var k = q - 1;
+            while (k >= c.pos && c.line.get(k) == '\\') {
+                backslashes = backslashes + 1;
+                k = k - 1;
+            }
+            if (backslashes % 2 == 0) {
+                end = q;
+            } else {
+                from = q + 1;
+            }
+        }
+        var raw = c.line.slice(c.pos, end);
+        c.pos = end + 1;
+        var lexical = raw;
+        if (raw.contains("\\")) {
+            lexical = NTriples::unescape(raw, true);
+        }
+        var suffix = "";
+        if (!c.at_end() && c.peek() == '@') {
+            c.pos = c.pos + 1;
+            suffix = "@${NTriples::lang(c)}";
+        } else if (!c.at_end() && c.peek() == '^') {
+            c.expect('^');
+            c.expect('^');
+            var datatype = NTriples::iri(c);
+            if (datatype == "<http://www.w3.org/1999/02/22-rdf-syntax-ns#langString>") {
+                // a text with a language is written with its tag: Oxigraph, which sorts the bulk loads,
+                // refuses this writing too, and the two must take the same values
+                throw "a literal of type rdf:langString must be written with a language tag";
+            }
+            if (datatype != "<http://www.w3.org/2001/XMLSchema#string>") {
+                suffix = "^^${datatype}";
+            }
+        }
+        return "\"${NTriples::escape(lexical)}\"${suffix}";
+    }
+
+    /// Language tag, normalised to lowercase like Oxigraph: [a-zA-Z]+ ('-' [a-zA-Z0-9]+)*, then read by `check_lang`.
+    static fn lang(c: NTCursor): String {
+        var start = c.pos;
+        var part = 0;
+        var part_size = 0;
+        var scanning = true;
+        while (scanning && !c.at_end()) {
+            var x = c.peek() as int;
+            var letter = (x >= 65 && x <= 90) || (x >= 97 && x <= 122);
+            var digit = x >= 48 && x <= 57;
+            if (letter || (digit && part > 0)) {
+                part_size = part_size + 1;
+                c.pos = c.pos + 1;
+            } else if (x == 45 && part_size > 0) {
+                part = part + 1;
+                part_size = 0;
+                c.pos = c.pos + 1;
+            } else {
+                scanning = false;
+            }
+        }
+        if (part_size == 0) {
+            throw "invalid language tag";
+        }
+        var tag = c.line.slice(start, c.pos);
+        NTriples::check_lang(tag);
+        return tag.lowercase();
+    }
+
+    /// The grandfathered tags of RFC 5646, permitted as they are whatever their case, between vertical bars.
+    static GRANDFATHERED: String = "|art-lojban|cel-gaulish|en-gb-oed|i-ami|i-bnn|i-default|i-enochian|i-hak|i-klingon|i-lux|i-mingo|i-navajo|i-pwn|i-tao|i-tay|i-tsu|no-bok|no-nyn|sgn-be-fr|sgn-be-nl|sgn-ch-de|zh-guoyu|zh-hakka|zh-min|zh-min-nan|zh-xiang|";
+
+    /// The only parsing of a language tag that enters GreyCat, Oxigraph's (`oxilangtag` 0.1, `LanguageTag::parse`,
+    /// RFC 5646 grammar): a language of 2 to 8 letters, at most three extended language subtags of 3 letters, a script
+    /// of 4 letters, a region of 2 letters or 3 digits, variants (5 to 8 characters, or 4 starting with a digit),
+    /// extensions (a singleton followed by at least one subtag), a private use part (`x` followed by at least one
+    /// subtag), in this order; each subtag has 1 to 8 characters; a grandfathered tag is permitted as it is. Called by
+    /// `lang`, hence by the loader, the SPARQL parser and `STRLANG`.
+    ///
+    /// The bare form `[a-zA-Z]+ ('-' [a-zA-Z0-9]+)*` is not enough: GreyCat would store `"v"@abcdefghij` or `"v"@en-x`,
+    /// which the embedded Oxigraph architecture cannot read back, and every read of the union would fail.
+    /// A tag longer than `LANG_MAX` bytes is refused whole, before its grammar is checked (`bounded_lang`).
+    static fn check_lang(tag: String) {
+        NTriples::bounded_lang(tag.size());
+        if (!NTriples::lang_ok(tag)) {
+            throw "invalid language tag";
+        }
+    }
+
+    static fn lang_ok(tag: String): bool {
+        var n = tag.size();
+        if (n >= 5 && !tag.contains("|") && NTriples::GRANDFATHERED.contains("|${tag.lowercase()}|")) {
+            return true;
+        }
+        // the subtags, separated by hyphens; an empty one is refused
+        var parts = Array<String> {};
+        var from = 0;
+        // bounded: the characters of the label
+        for (var i = 0; i <= n; i++) {
+            if (i == n || tag.get(i) == '-') {
+                parts.add(tag.slice(from, i));
+                from = i + 1;
+            }
+        }
+        if (n >= 2 && (tag.get(0) == 'x' || tag.get(0) == 'X') && tag.get(1) == '-') {
+            // private use: `x-` then subtags of 1 to 8 letters or digits
+            for (k, part in parts) {
+                if (k > 0 && (part.size() < 1 || part.size() > 8 || !NTriples::alnum(part))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        // 0 start, 1 after the language, 2 after the extended language subtags, 3 after the script, 4 after the region
+        // or a variant, 5 extension expected, 6 inside an extension, 7 private use expected, 8 inside private use
+        var state = 0;
+        var extlangs = 0;
+        for (_, part in parts) {
+            var size = part.size();
+            if (size < 1 || size > 8) {
+                return false;
+            }
+            var alpha = NTriples::letters(part);
+            var alnum = NTriples::alnum(part);
+            if (state == 0) {
+                if (size < 2 || !alpha) {
+                    return false;
+                }
+                if (size < 4) {
+                    state = 1;
+                } else {
+                    state = 2;
+                }
+            } else if (state == 7 || state == 8) {
+                if (!alnum) {
+                    return false;
+                }
+                state = 8;
+            } else if (part == "x" || part == "X") {
+                if (state == 5) {
+                    return false;
+                }
+                state = 7;
+            } else if (size == 1 && alnum) {
+                if (state == 5) {
+                    return false;
+                }
+                state = 5;
+            } else if (state == 5 || state == 6) {
+                if (!alnum) {
+                    return false;
+                }
+                state = 6;
+            } else if (state == 1 && size == 3 && alpha) {
+                extlangs = extlangs + 1;
+                if (extlangs > 3) {
+                    return false;
+                }
+            } else if ((state == 1 || state == 2) && size == 4 && alpha) {
+                state = 3;
+            } else if (state <= 3 && ((size == 2 && alpha) || (size == 3 && NTriples::digits(part)))) {
+                state = 4;
+            } else if (alnum && ((size >= 5 && NTriples::is_alpha(part.get(0) as int)) || (size >= 4 && NTriples::is_digit(part.get(0) as int)))) {
+                state = 4;
+            } else {
+                return false;
+            }
+        }
+        return state != 5 && state != 7;
+    }
+
+    static fn letters(text: String): bool {
+        for (var i = 0; i < text.size(); i++) {
+            if (!NTriples::is_alpha(text.get(i) as int)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static fn digits(text: String): bool {
+        for (var i = 0; i < text.size(); i++) {
+            if (!NTriples::is_digit(text.get(i) as int)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static fn alnum(text: String): bool {
+        for (var i = 0; i < text.size(); i++) {
+            var x = text.get(i) as int;
+            if (!NTriples::is_alpha(x) && !NTriples::is_digit(x)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Decodes \u and \U escapes (and, in literals, \t \b \n \r \f \" \' \\) through the JSON parser.
+    static fn unescape(raw: String, literal: bool): String {
+        var json = Buffer {};
+        json.add("\"");
+        var start = 0;
+        var i = raw.indexOf('\\');
+        while (i >= 0) {
+            json.add(NTriples::json_safe(raw.slice(start, i)));
+            if (i + 1 >= raw.size()) {
+                throw "dangling escape";
+            }
+            var e = raw.get(i + 1);
+            if (e == 'u' || e == 'U') {
+                var n = 4;
+                if (e == 'U') {
+                    n = 8;
+                }
+                if (i + 2 + n > raw.size()) {
+                    throw "short unicode escape";
+                }
+                json.add(NTriples::json_codepoint(raw.slice(i + 2, i + 2 + n)));
+                start = i + 2 + n;
+            } else if (literal && (e == 't' || e == 'b' || e == 'n' || e == 'r' || e == 'f' || e == '"' || e == '\\')) {
+                json.add('\\');
+                json.add(e);
+                start = i + 2;
+            } else if (literal && e == '\'') {
+                json.add('\'');
+                start = i + 2;
+            } else {
+                throw "invalid escape";
+            }
+            i = raw.indexOfFrom('\\', start);
+        }
+        json.add(NTriples::json_safe(raw.slice(start, raw.size())));
+        json.add("\"");
+        return Json<String>::parse(json.toString());
+    }
+
+    /// Raw control characters are valid in N-Triples literals but not in JSON strings.
+    static fn json_safe(segment: String): String {
+        return segment.replace("\t", "\\t");
+    }
+
+    static fn json_codepoint(hex: String): String {
+        for (var i = 0; i < hex.size(); i++) {
+            var x = hex.get(i) as int;
+            if (!((x >= 48 && x <= 57) || (x >= 65 && x <= 70) || (x >= 97 && x <= 102))) {
+                throw "invalid hexadecimal digit in unicode escape";
+            }
+        }
+        var cp = parseHex(hex);
+        if (cp > 1114111 || (cp >= 55296 && cp <= 57343)) {
+            throw "invalid code point";
+        }
+        if (cp <= 65535) {
+            return "\\u${NTriples::hex4(cp)}";
+        }
+        var v = cp - 65536;
+        var high = 55296 + (v - v % 1024) / 1024;
+        var low = 56320 + v % 1024;
+        return "\\u${NTriples::hex4(high)}\\u${NTriples::hex4(low)}";
+    }
+
+    static fn hex4(n: int): String {
+        var digits = "0123456789ABCDEF";
+        var out = "";
+        var rest = n;
+        for (var i = 0; i < 4; i++) {
+            var d = rest % 16;
+            out = "${digits.slice(d, d + 1)}${out}";
+            rest = (rest - d) / 16;
+        }
+        return out;
+    }
+
+    /// Canonical escaping, same as Oxigraph: the native JSON encoder escapes \\ \" and the
+    /// control characters; Oxigraph also escapes DEL and writes hexadecimal digits in uppercase.
+    /// Oxigraph also escapes the two noncharacters U+FFFE and U+FFFF. A bulk load stores the form
+    /// Oxigraph wrote: with another form here, such a value would not be found by its value, would be added
+    /// a second time and could not be removed. tools/test_integration_value_forms.py compares the two
+    /// forms for every character of Unicode.
+    static fn escape(lexical: String): String {
+        var json = Json<String>::to_string(lexical);
+        var out = json.slice(1, json.size() - 1);
+        if (out.contains("\\u00")) {
+            // The digits of a `\u00xx` go to uppercase, but only those of a real escape. The text is read from one
+            // backslash to the next: a written backslash (`\\`) followed by `u001f` is six characters of text, not the
+            // character U+001F, and stays as it is.
+            var b = Buffer {};
+            var start = 0;
+            var i = out.indexOf('\\');
+            while (i >= 0 && i + 1 < out.size()) {
+                if (out.get(i + 1) == 'u' && i + 6 <= out.size()) {
+                    b.add(out.slice(start, i + 2));
+                    b.add(out.slice(i + 2, i + 6).uppercase());
+                    start = i + 6;
+                } else {
+                    b.add(out.slice(start, i + 2));
+                    start = i + 2;
+                }
+                i = out.indexOfFrom('\\', start);
+            }
+            b.add(out.slice(start, out.size()));
+            out = b.toString();
+        }
+        var del = Json<String>::parse("\"\\u007f\"");
+        if (out.contains(del)) {
+            out = out.replace(del, "\\u007F");
+        }
+        var fffe = Json<String>::parse("\"\\ufffe\"");
+        if (out.contains(fffe)) {
+            out = out.replace(fffe, "\\uFFFE");
+        }
+        var ffff = Json<String>::parse("\"\\uffff\"");
+        if (out.contains(ffff)) {
+            out = out.replace(ffff, "\\uFFFF");
+        }
+        return out;
+    }
+}

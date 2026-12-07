@@ -1,0 +1,49 @@
+# Settings of one installation. Copy to terraform.tfvars (ignored by git) and fill in.
+# Secrets never go in this file: export TF_VAR_clever_token, TF_VAR_clever_secret and TF_VAR_state_passphrase.
+
+organisation = "orga_00000000-0000-0000-0000-000000000000"
+
+# This repository, at a commit you have read: GreyCat, the bridge and the automation application are built from it.
+# Take the commit of a release tag, or one that a branch or a tag of repository keeps pointing to: every later plan,
+# destroy included, needs one to point to it.
+code = {
+  repository = "https://git.example.com/greycat-clever-cloud.git"
+  commit     = "<commit you have read, 40 hexadecimal characters>"
+}
+
+# Sizes. The reference figures come from GreyCat on a 3XL instance (16 cores, 32 GB).
+# greycat_flavor = "3XL"
+# greycat_cache  = "<cache under the memory of greycat_flavor>"
+
+# The automation application reads the datasets from a Cellar add-on created outside this configuration. Its tasks
+# and settings change at each step of the tutorials (eurovoc/README.md, dbpedia/README.md); each change restarts it.
+# automate = {
+#   flavor        = "S"
+#   cellar_id     = "cellar_00000000-0000-0000-0000-000000000000"
+#   cellar_bucket = "<bucket of the datasets>"
+#   tasks         = []
+#   settings      = {}
+# }
+
+# The benchmark, after a first apply (docs/reproducing.md). Its password is passed as TF_VAR_benchmark_password.
+# benchmark = {
+#   bridge_url   = "<value of tofu output -raw bridge_private_url>"
+#   queries_file = "eurovoc/benchmark_queries.json"
+#   run          = "<name of the results folder>"
+# }
+
+# Scheduled backups of the store (deploy/linux/docs/backups.md). With an S3 bucket of your own (repository),
+# its keys are secrets: TF_VAR_backup_repository_key_id and TF_VAR_backup_repository_key_secret.
+# backup = {
+#   interval_hours       = 6
+#   keep_daily           = 7
+#   keep_weekly          = 4
+#   keep_monthly         = 6
+#   check_interval_hours = 24
+#   max_age_hours        = 18
+# }
+
+# Build sizes, and an existing Network Group.
+# greycat_build_flavor = "M"
+# bridge_build_flavor  = "XL"
+# network_group        = { id = "ng_00000000-0000-0000-0000-000000000000" }

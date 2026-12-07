@@ -1,0 +1,1106 @@
+// Word search and literals in the GCL SPARQL engine: a known subject is read without the list of every subject of the
+// word, a search bounded by LIMIT does not count them all; then a negative number glued to the keyword `a`, COALESCE
+// and IF on a long stored value, floats beyond 64 bits, transitive sorting across float, decimal and double, spaces
+// around a number, malformed booleans.
+// First one test per rule, whose comments say what goes wrong without it.
+// Then, after the line "families and comparisons", the families of each rule, and the random comparison of the two
+// paths of word search.
+
+fn word_search_clean() {
+    for (_, name in graphs()) {
+        if (name == "default" || name.startsWith("<search:")) {
+            drop_graph(name);
+        }
+    }
+}
+
+/// The answer of a query in TSV under the given limits, its lines separated by "|"; "EXC …" when the query is refused.
+/// `limits` comes back filled in.
+fn word_search_within(query: String, limits: SpLimits): String {
+    try {
+        var a = SpWriter::write_within(SpEngine::answer_headed("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ${query}", false, null, null, limits, ""), SpWriter::TSV, SpWriter::NTRIPLES, limits);
+        var cut = a.indexOf('\n');
+        return a.slice(cut + 1, a.size()).replace("\n", " | ");
+    } catch (e) {
+        return "EXC ${e.message}";
+    }
+}
+
+fn word_search_tsv(query: String): String {
+    return word_search_within(query, SpLimits::of(60, 0));
+}
+
+/// The first `shown` characters of a text, or the whole text when it is shorter.
+fn word_search_head(text: String, shown: int): String {
+    if (text.size() <= shown) {
+        return text;
+    }
+    return text.slice(0, shown);
+}
+
+/// `count` subjects that each carry the value `"fr"@fr`: the word "fr" leads to all of them.
+fn word_search_frequent_word(count: int) {
+    var done = 0;
+    while (done < count) {
+        var lines = Array<String> {};
+        var until = done + 50000;
+        if (until > count) {
+            until = count;
+        }
+        for (var i = done; i < until; i++) {
+            lines.add("<search:s${i}> <search:l> \"fr\"@fr .");
+        }
+        ingest("default", lines);
+        done = until;
+    }
+}
+
+// ---------------------------------------------------------------- a known subject is read without the list of every subject of the word
+
+@test
+fn test_a_known_subject_is_read_without_the_list_of_every_subject_of_the_word() {
+    // `<s> <urn:greycat:words> "fr"@fr`: the subject is given, the answer fits in one row. The engine does not ask the
+    // graph for every subject of the word (`SpEngine::read`, `words_found`): counting 144 bytes for each before
+    // searching (`words_read`), building two maps of all these subjects (`Graph::candidates`), reading each one again
+    // (`search_until`), then setting aside those that are not the subject asked for would hold hundreds of megabytes
+    // for a frequent word of a large graph, and refuse the search ("the query holds … bytes").
+    word_search_clean();
+    word_search_frequent_word(20000);
+    var limits = SpLimits::of(60, 0);
+    limits.read_share = 0; // what the query builds, not what it reads (TRIPLESTORE_READ_WEIGHT_PERCENT)
+    var first = word_search_within("ASK { <search:s5> <urn:greycat:words> \"fr\"@fr }", limits);
+    println("known subject: 20,000 subjects under the word, known subject: ${limits.peak} bytes counted: ${word_search_head(first, 160)}");
+    // a one-megabyte budget: the answer fits in one row
+    var small = SpLimits::of(60, 0);
+    small.made_max = 1048576;
+    small.read_share = 0; // what the query builds, not what it reads (TRIPLESTORE_READ_WEIGHT_PERCENT)
+    var under = word_search_within("ASK { <search:s5> <urn:greycat:words> \"fr\"@fr }", small);
+    println("known subject: the same under a 1 MB budget: ${word_search_head(under, 160)}");
+    var absent = SpLimits::of(60, 0);
+    absent.made_max = 1048576;
+    absent.read_share = 0; // what the query builds, not what it reads (TRIPLESTORE_READ_WEIGHT_PERCENT)
+    var none = word_search_within("ASK { <search:absent> <urn:greycat:words> \"fr\"@fr }", absent);
+    println("known subject: a subject that does not exist, 1 MB budget: ${word_search_head(none, 160)}");
+    word_search_clean();
+    Assert::equals(first, "true");
+    Assert::equals(under, "true");
+    Assert::equals(none, "false");
+    Assert::isTrue(limits.peak < 1048576);
+}
+
+@test
+fn test_a_known_subject_answers_beyond_the_ceiling_of_subjects_of_a_word() {
+    // Beyond 100,000 subjects under the word (TRIPLESTORE_WORD_SEARCH_SUBJECTS_MAX), the search bounded to one subject
+    // still answers. The refusal, "the word search finds more than 100000 subjects", advises adding a word: the question
+    // is about one precise subject, there is nothing to add.
+    word_search_clean();
+    word_search_frequent_word(100050);
+    var known = word_search_tsv("ASK { <search:s100049> <urn:greycat:words> \"fr\"@fr }");
+    println("known subject: 100,050 subjects under the word, known subject: ${word_search_head(known, 200)}");
+    var joined = word_search_tsv("SELECT ?s { VALUES ?s { <search:s7> <search:absent> } ?s <urn:greycat:words> \"fr\"@fr }");
+    println("known subject: the same, subjects given by VALUES: ${word_search_head(joined, 200)}");
+    word_search_clean();
+    Assert::equals(known, "true");
+    Assert::equals(joined, "?s | <search:s7> | ");
+}
+
+@test
+fn test_a_join_does_not_redo_the_word_search_for_each_subject() {
+    // `?s <search:m> "mark" . ?s <urn:greycat:words> "fr"@fr`: the first pattern binds 50 subjects. Asked 50 times with
+    // its known subject, the second pattern must not redo the whole search of the word (5,000 subjects) each time: the
+    // cost would be the product of the two. Done that way, 100 bound subjects and 50,000 subjects under the word would
+    // walk the 50,000 subjects 100 times. The work the engine counts says it without depending on the machine.
+    word_search_clean();
+    word_search_frequent_word(5000);
+    var marks = Array<String> {};
+    for (var i = 0; i < 50; i++) {
+        marks.add("<search:s${i * 100}> <search:m> \"mark\" .");
+    }
+    ingest("default", marks);
+    var alone = SpLimits::of(60, 0);
+    var all = word_search_within("SELECT (COUNT(*) AS ?n) { ?s <urn:greycat:words> \"fr\"@fr }", alone);
+    var joined = SpLimits::of(60, 0);
+    var some = word_search_within("SELECT (COUNT(*) AS ?n) { ?s <search:m> \"mark\" . ?s <urn:greycat:words> \"fr\"@fr }", joined);
+    println("known subject: the word alone, 5,000 subjects: ${alone.ticks} steps: ${word_search_head(all, 80)}");
+    println("known subject: 50 marked subjects joined to the word: ${joined.ticks} steps: ${word_search_head(some, 80)}");
+    word_search_clean();
+    Assert::equals(some, "?n | \"50\"^^<http://www.w3.org/2001/XMLSchema#integer> | ");
+    // the join reads 50 subjects: it costs no more than reading the whole word
+    Assert::isTrue(joined.ticks <= alone.ticks * 2);
+}
+
+// ---------------------------------------------------------------- a search bounded by LIMIT does not count every subject of the word
+
+@test
+fn test_a_word_search_bounded_by_limit_does_not_count_every_subject_of_the_word() {
+    // `SELECT ?s { ?s <urn:greycat:words> "fr"@fr } LIMIT 1` and `ASK { ?s <urn:greycat:words> "fr"@fr }`: one row is
+    // enough. Counting 144 bytes per subject of the word before searching, with maps of every subject built before the
+    // first is read, refuses the query at 2 million subjects with the default budget (256 MB).
+    word_search_clean();
+    word_search_frequent_word(20000);
+    var limits = SpLimits::of(60, 0);
+    limits.made_max = 1048576;
+    limits.read_share = 0; // what the query builds, not what it reads (TRIPLESTORE_READ_WEIGHT_PERCENT)
+    var one = word_search_within("SELECT ?s { ?s <urn:greycat:words> \"fr\"@fr } LIMIT 1", limits);
+    println("bounded search: 20,000 subjects under the word, LIMIT 1, 1 MB budget: ${limits.peak} bytes counted: ${word_search_head(one, 160)}");
+    var asked = SpLimits::of(60, 0);
+    asked.made_max = 1048576;
+    asked.read_share = 0; // what the query builds, not what it reads (TRIPLESTORE_READ_WEIGHT_PERCENT)
+    var any = word_search_within("ASK { ?s <urn:greycat:words> \"fr\"@fr }", asked);
+    println("bounded search: ASK, 1 MB budget: ${asked.peak} bytes counted: ${word_search_head(any, 160)}");
+    word_search_clean();
+    Assert::equals(one, "?s | <search:s0> | ");
+    Assert::equals(any, "true");
+}
+
+// ---------------------------------------------------------------- a negative number glued to the keyword `a`
+
+@test
+fn test_a_negative_number_glued_to_the_keyword_a() {
+    // `?s a-1`: the keyword `a` then the object `-1` (no SPARQL word is written `a-1`: a prefixed name carries a
+    // colon). The tokeniser reads `?s a-1` as it reads `?s a -1`, never `a-1` as a single word.
+    word_search_clean();
+    SpUpdater::run_within("INSERT DATA { <search:l> a -1 , 5 }", false, "rech", null, null, SpLimits::of(20, 0));
+    var spaced = word_search_tsv("SELECT ?s { ?s a -1 }");
+    var glued = word_search_tsv("SELECT ?s { ?s a-1 }");
+    println("keyword a: ?s a -1: ${spaced}; ?s a-1: ${word_search_head(glued, 120)}");
+    word_search_clean();
+    Assert::equals(spaced, "?s | <search:l> | ");
+    Assert::equals(glued, "?s | <search:l> | ");
+}
+
+// ---------------------------------------------------------------- COALESCE and IF return a long stored value as it is
+
+@test
+fn test_coalesce_and_if_return_a_long_stored_value_as_it_is() {
+    // COALESCE and IF compute nothing: they return one of their arguments. A stored value of more than 1 MB, which
+    // `?o`, MIN, MAX and SAMPLE return as it is, is not an error under COALESCE or IF: `COALESCE(?o, "fallback")`
+    // returns the value.
+    word_search_clean();
+    var b = Buffer {};
+    for (var i = 0; i < 150000; i++) {
+        b.add("abcdefgh");
+    }
+    ingest("default", ["<search:s> <search:p> \"${b.toString()}\" ."]);
+    var read = word_search_tsv("SELECT (STRLEN(?o) AS ?n) (BOUND(?x) AS ?bound) { <search:s> <search:p> ?o BIND(?o AS ?x) }");
+    var kept = word_search_tsv("SELECT (BOUND(?x) AS ?bound) { <search:s> <search:p> ?o BIND(COALESCE(?o, \"fallback\") AS ?x) }");
+    var chosen = word_search_tsv("SELECT (BOUND(?x) AS ?bound) { <search:s> <search:p> ?o BIND(IF(true, ?o, \"fallback\") AS ?x) }");
+    var counted = word_search_tsv("SELECT (COUNT(*) AS ?n) { <search:s> <search:p> ?o FILTER(COALESCE(?o, \"\") != \"\") }");
+    println("long value: BIND(?o): ${read}; COALESCE: ${kept}; IF: ${chosen}; FILTER(COALESCE(?o, \"\") != \"\"): ${counted}");
+    word_search_clean();
+    var yes = "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>";
+    Assert::equals(read, "?n\t?bound | \"1200000\"^^<http://www.w3.org/2001/XMLSchema#integer>\t${yes} | ");
+    Assert::equals(kept, "?bound | ${yes} | ");
+    Assert::equals(chosen, "?bound | ${yes} | ");
+    Assert::equals(counted, "?n | \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> | ");
+}
+
+// ---------------------------------------------------------------- a float too large for 64 bits is infinity
+
+@test
+fn test_a_float_too_large_for_64_bits_is_infinity() {
+    // XML Schema 1.1, 3.3.5.2 and 3.3.4.2: the lexical form of an xsd:double or xsd:float beyond the largest float has
+    // infinity as its value. `"1e309"^^xsd:double` is therefore well formed and is INF (Oxigraph: INF).
+    // `"1e-400"^^xsd:double` is 0.
+    var numeric = word_search_tsv("SELECT (ISNUMERIC(\"1e309\"^^xsd:double) AS ?x) {}");
+    var sum = word_search_tsv("SELECT (\"1e309\"^^xsd:double + 0 AS ?x) {}");
+    var negative = word_search_tsv("SELECT (\"-1e1000\"^^xsd:float * 1 AS ?x) {}");
+    var tiny = word_search_tsv("SELECT (\"1e-400\"^^xsd:double + 0 AS ?x) {}");
+    println("float out of range: ISNUMERIC(1e309): ${numeric}; 1e309 + 0: ${sum}; -1e1000 as xsd:float * 1: ${negative}; 1e-400 + 0: ${tiny}");
+    Assert::equals(tiny, "?x | \"0.0\"^^<http://www.w3.org/2001/XMLSchema#double> | ");
+    Assert::equals(numeric, "?x | \"true\"^^<http://www.w3.org/2001/XMLSchema#boolean> | ");
+    Assert::equals(sum, "?x | \"INF\"^^<http://www.w3.org/2001/XMLSchema#double> | ");
+    Assert::equals(negative, "?x | \"-INF\"^^<http://www.w3.org/2001/XMLSchema#float> | ");
+}
+
+// ---------------------------------------------------------------- sorting is transitive across float, decimal and double
+
+@test
+fn test_sorting_is_transitive_across_float_decimal_and_double() {
+    // `order_terms` promises a total and transitive order, and three spellings of 0.1 must not contradict it: the
+    // decimal is equal to the float (in single precision) and to the double (in double precision), while the float,
+    // worth 0.100000001490116…, sorts after the double. A sort of these three rows must not depend on the order they
+    // arrive in.
+    var x = "http://www.w3.org/2001/XMLSchema#";
+    var single = "\"0.1\"^^<${x}float>";
+    var exact = "\"0.1\"^^<${x}decimal>";
+    var twice = "\"0.1\"^^<${x}double>";
+    var a = SpEngine::order_terms(single, exact);
+    var b = SpEngine::order_terms(exact, twice);
+    var c = SpEngine::order_terms(single, twice);
+    println("sort: float against decimal: ${a}; decimal against double: ${b}; float against double: ${c}");
+    var first = word_search_tsv("SELECT ?i { VALUES (?i ?v) { (1 \"0.1\"^^xsd:float) (2 \"0.1\"^^xsd:double) (3 \"0.1\"^^xsd:decimal) (4 \"0.10000000001\"^^xsd:double) } } ORDER BY ?v");
+    var second = word_search_tsv("SELECT ?i { VALUES (?i ?v) { (4 \"0.10000000001\"^^xsd:double) (3 \"0.1\"^^xsd:decimal) (1 \"0.1\"^^xsd:float) (2 \"0.1\"^^xsd:double) } } ORDER BY ?v");
+    println("sort: the same four rows sorted, given in two orders: ${first}; ${second}");
+    // if a <= b and b <= c then a <= c
+    Assert::isTrue(!(a <= 0 && b <= 0) || c <= 0);
+}
+
+// ---------------------------------------------------------------- a tab or a line feed around a number
+
+@test
+fn test_a_tab_or_a_line_feed_around_a_number() {
+    // XML Schema: numbers have the whitespace facet "collapse". Space, tab, line feed and carriage return around the
+    // number do not count. The engine removes all four, not only the space: `lexical(term).trim()` would read the text
+    // with its escapes, where `\n` is a backslash and a letter. A number followed by a line feed, common in
+    // hand-written RDF/XML, is a number.
+    var spaced = word_search_tsv("SELECT (\" 5 \"^^xsd:integer + 1 AS ?x) {}");
+    var line = word_search_tsv("SELECT (\"5\\n\"^^xsd:integer + 1 AS ?x) {}");
+    var tab = word_search_tsv("SELECT (\"\\t5.5\"^^xsd:decimal + 1 AS ?x) {}");
+    var both = word_search_tsv("SELECT (ISNUMERIC(\"\\r\\n 5e0 \\n\"^^xsd:double) AS ?x) {}");
+    println("whitespace around a number: spaces: ${spaced}; line feed: ${line}; tab: ${tab}; all three: ${both}");
+    Assert::equals(spaced, "?x | \"6\"^^<http://www.w3.org/2001/XMLSchema#integer> | ");
+    Assert::equals(line, "?x | \"6\"^^<http://www.w3.org/2001/XMLSchema#integer> | ");
+    Assert::equals(tab, "?x | \"6.5\"^^<http://www.w3.org/2001/XMLSchema#decimal> | ");
+    Assert::equals(both, "?x | \"true\"^^<http://www.w3.org/2001/XMLSchema#boolean> | ");
+}
+
+// ---------------------------------------------------------------- a malformed boolean is not equal to false
+
+@test
+fn test_a_malformed_boolean_is_not_equal_to_false() {
+    // The family of malformed numbers, for booleans. `"abc"^^xsd:boolean = false` is not true, and a filter
+    // `?v = false` keeps neither `"abc"^^xsd:boolean` nor `"TRUE"^^xsd:boolean`. A malformed boolean has no value: the
+    // comparison is an error (SPARQL 17.4.1.7), as for `"bad"^^xsd:dateTime`.
+    // And `" true "^^xsd:boolean` has the same value for `xsd:boolean()` (which strips spaces) and for a filter.
+    var equal = word_search_tsv("SELECT (COALESCE(\"abc\"^^xsd:boolean = false, \"error\") AS ?x) {}");
+    var kept = word_search_tsv("SELECT ?v { VALUES ?v { true \"abc\"^^xsd:boolean false \"TRUE\"^^xsd:boolean } FILTER(?v = false) }");
+    var two = word_search_tsv("SELECT (COALESCE(\"abc\"^^xsd:boolean = \"abd\"^^xsd:boolean, \"error\") AS ?x) {}");
+    var cast = word_search_tsv("SELECT (xsd:boolean(\" true \"^^xsd:boolean) AS ?x) {}");
+    var tested = word_search_tsv("SELECT (IF(\" true \"^^xsd:boolean, \"yes\", \"no\") AS ?x) {}");
+    println("malformed boolean: abc = false: ${equal}; filter ?v = false: ${kept}; abc = abd: ${two}; xsd:boolean(' true '): ${cast}; IF(' true '): ${tested}");
+    Assert::equals(equal, "?x | \"error\" | ");
+    Assert::equals(kept, "?v | \"false\"^^<http://www.w3.org/2001/XMLSchema#boolean> | ");
+    Assert::equals(two, "?x | \"error\" | ");
+    // the two readings of `" true "` say the same thing
+    Assert::equals(cast.contains("\"true\""), tested.contains("\"yes\""));
+}
+
+// ================================================================ families and comparisons
+
+/// The rows of a TSV answer, sorted, separated by "|".
+fn word_search_sorted(query: String): String {
+    var limits = SpLimits::of(60, 0);
+    var a = SpWriter::write_within(SpEngine::answer_headed("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ${query}", false, null, null, limits, ""), SpWriter::TSV, SpWriter::NTRIPLES, limits);
+    var lines = a.split('\n');
+    var kept = Array<String> {};
+    for (var i = 1; i < lines.size(); i++) {
+        if (lines[i].size() > 0) {
+            kept.add(lines[i]);
+        }
+    }
+    kept.sort(SortOrder::asc);
+    var b = Buffer {};
+    for (_, line in kept) {
+        b.add(line);
+        b.add(" | ");
+    }
+    return b.toString();
+}
+
+/// A reference word search, simple and slow: the whole list of the rarest word stored and narrowed
+/// (`Graph.candidates`), then each subject read again, in the order of the list.
+fn word_search_reference(g: Graph, question: String): Array<String> {
+    var words = Words::asked(question);
+    var lang = Words::lang(question);
+    var out = Array<String> {};
+    for (_, subject in g.candidates(words, null)) {
+        var r = subject.resolve();
+        var values = r.all_values();
+        if (values != null) {
+            for (_, v in values) {
+                if (Words::holds(v.get(), words, lang)) {
+                    out.add(r.term());
+                    break;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn word_search_iris(found: Array<node<Resource>>): Array<String> {
+    var out = Array<String> {};
+    for (_, n in found) {
+        out.add(n.resolve().iri);
+    }
+    return out;
+}
+
+/// A text of one to `most` words drawn from the vocabulary, separated by a space, a comma or a hyphen.
+fn word_search_text(random: Random, vocabulary: Array<String>, most: int): String {
+    var b = Buffer {};
+    var between = [" ", ", ", "-", "  "];
+    var count = random.uniform(1, most + 1);
+    for (var i = 0; i < count; i++) {
+        if (i > 0) {
+            b.add(between[random.uniform(0, between.size())]);
+        }
+        b.add(vocabulary[random.uniform(0, vocabulary.size())]);
+    }
+    return b.toString();
+}
+
+// ---------------------------------------------------------------- known subject and bounded search: both paths say the same thing
+
+@test
+fn test_the_known_subject_and_the_index_give_the_same_answer_at_random() {
+    // Three readings of the same question, over a randomly drawn graph (fixed seed): the reference search
+    // (`word_search_reference`), the engine's search (`search_until`, list walked without being stored), and a direct read of
+    // a known subject (`subject_holds`), asked for every subject of the graph. The graph carries what separates the
+    // paths: stop words, languages and regions, case and accents, several words, values that are not texts, a long
+    // value, heavy subjects listed several times under a word, removed values (the index keeps their subject),
+    // subjects without values.
+    word_search_clean();
+    var random = Random { seed: 20261117 };
+    var vocabulary = ["fr", "rare", "Paris", "paris", "PARIS", "le", "the", "et", "énergie", "energie", "Énergie", "agricole", "secteur", "pétrole", "de", "x1", "x2", "x3", "x4", "x5", "œuvre", "straße"];
+    var tags = ["", "", "@fr", "@fr", "@en", "@fr-BE", "@de", "^^<http://www.w3.org/2001/XMLSchema#string>"];
+    var lines = Array<String> {};
+    var subjects = 400;
+    for (var i = 0; i < subjects; i++) {
+        lines.add("<search:w${i}> <search:t> <search:T> .");
+        var values = random.uniform(0, 4);
+        if (i % 57 == 0) {
+            // a heavy subject: dozens of values, most with the same word
+            values = 40;
+        }
+        for (var k = 0; k < values; k++) {
+            lines.add("<search:w${i}> <search:l${k % 3}> \"${word_search_text(random, vocabulary, 5)} v${k}\"${tags[random.uniform(0, tags.size())]} .");
+        }
+        if (i % 41 == 0) {
+            lines.add("<search:w${i}> <search:n> \"12\"^^<http://www.w3.org/2001/XMLSchema#integer> .");
+            lines.add("<search:w${i}> <search:n> \"2020-01-01\"^^<http://www.w3.org/2001/XMLSchema#date> .");
+        }
+    }
+    // a long value, its words at the end
+    var big = Buffer {};
+    for (var i = 0; i < 2600; i++) {
+        big.add("lorem ");
+    }
+    lines.add("<search:w7> <search:long> \"${big.toString()} rare pétrole\"@fr .");
+    ingest("<search:w>", lines);
+    // removed values: the index keeps their subject, reading the values sets them aside
+    var removed = 0;
+    for (var i = 0; i < lines.size(); i = i + 13) {
+        if (lines[i].contains("<search:l")) {
+            SpUpdater::run_within("DELETE DATA { GRAPH <search:w> { ${lines[i]} } }", false, "rech", null, null, SpLimits::of(20, 0));
+            removed = removed + 1;
+        }
+    }
+    var g = Graph::by_name("<search:w>")!!.resolve();
+    var questions = Array<String> {};
+    var question_tags = ["", "", "@fr", "@en", "@FR", "@fr-CA", "@de", "@it"];
+    for (var i = 0; i < 110; i++) {
+        questions.add("\"${word_search_text(random, vocabulary, 3)}\"${question_tags[random.uniform(0, question_tags.size())]}");
+    }
+    for (_, fixed in ["\"le\"@fr", "\"the et\"", "\"\"", "\"   \"@fr", "\"rare pétrole\"@fr", "\"PETROLE Rare\"", "\"lorem\"@fr", "\"lorem\"@en", "\"v0\"", "\"12\"", "\"absent\"", "\"fr absent\"@fr", "\"strasse\"", "\"oeuvre\""]) {
+        questions.add(fixed);
+    }
+    var wrong = 0;
+    var answers = 0;
+    var compared = 0;
+    // The written values wait in the index queue: the search reads them there. Its answers, sorted, are kept, then
+    // the background indexing lists them in the index, and the search through the index must give the same ones.
+    var from_queue = Array<String> {};
+    for (_, question in questions) {
+        var some = word_search_iris(g.search_until(question, 1000000, null));
+        some.sort(SortOrder::asc);
+        from_queue.add("${some}");
+    }
+    words_list_queue(g);
+    for (q, question in questions) {
+        var expected = word_search_reference(g, question);
+        var found = word_search_iris(g.search_until(question, 1000000, null));
+        var sorted = word_search_iris(g.search_until(question, 1000000, null));
+        sorted.sort(SortOrder::asc);
+        if ("${sorted}" != from_queue[q]) {
+            wrong = wrong + 1;
+            println("random search: ${question}: ${from_queue[q]} read from the queue, ${sorted} through the index");
+        }
+        if ("${expected}" != "${found}") {
+            wrong = wrong + 1;
+            println("random search: ${question}: reference ${expected.size()} subjects, engine ${found.size()}, or another order");
+        }
+        // the bounded search returns the first ones of the whole search, in the same order
+        for (_, limit in [1, 2, 7]) {
+            var some = word_search_iris(g.search_until(question, limit, null));
+            var expected = Array<String> {};
+            for (var k = 0; k < limit && k < found.size(); k++) {
+                expected.add(found[k]);
+            }
+            if ("${some}" != "${expected}") {
+                wrong = wrong + 1;
+                println("random search: ${question}, limit ${limit}: ${some} instead of ${expected}");
+            }
+        }
+        var held = Map<String, bool> {};
+        for (_, iri in found) {
+            held.set(iri, true);
+        }
+        answers = answers + found.size();
+        var words = Words::asked(question);
+        var lang = Words::lang(question);
+        for (var i = 0; i <= subjects; i++) {
+            // (the last one does not exist)
+            var subject = "<search:w${i}>";
+            compared = compared + 1;
+            if (g.subject_holds(subject, words, lang, null) != (held.get(subject) != null)) {
+                wrong = wrong + 1;
+                if (wrong <= 12) {
+                    println("random search: ${question}, subject ${subject}: the index says ${held.get(subject) != null}, its values say the opposite");
+                }
+            }
+        }
+    }
+    // the same through queries: the word pattern alone (index), then joined to a pattern that binds the subject before
+    // it (known subject), through a join, VALUES, OPTIONAL, FILTER EXISTS, MINUS and the read protocol
+    var forms = 0;
+    for (var i = 0; i < questions.size(); i = i + 6) {
+        var q = questions[i];
+        var by_index = word_search_sorted("SELECT ?s { GRAPH <search:w> { ?s <urn:greycat:words> ${q} } }");
+        var all = [
+            word_search_sorted("SELECT ?s { GRAPH <search:w> { ?s <search:t> <search:T> . ?s <urn:greycat:words> ${q} } }"),
+            word_search_sorted("SELECT ?s { GRAPH <search:w> { ?s <urn:greycat:words> ${q} . ?s <search:t> <search:T> } }"),
+            word_search_sorted("SELECT ?s { GRAPH <search:w> { ?s <search:t> <search:T> FILTER EXISTS { ?s <urn:greycat:words> ${q} } } }"),
+            word_search_sorted("SELECT ?s { GRAPH <search:w> { ?s <search:t> <search:T> OPTIONAL { ?s <urn:greycat:words> ${q} . BIND(1 AS ?yes) } FILTER(BOUND(?yes)) } }"),
+            word_search_sorted("SELECT ?s { GRAPH <search:w> { { ?s <search:t> <search:T> } ?s <urn:greycat:words> ${q} } }"),
+            word_search_sorted("SELECT ?s { GRAPH <search:w> { ?s <search:t> <search:T> MINUS { ?s <search:t> <search:T> FILTER NOT EXISTS { ?s <urn:greycat:words> ${q} } } } }"),
+        ];
+        for (k, joined in all) {
+            forms = forms + 1;
+            if (joined != by_index) {
+                wrong = wrong + 1;
+                println("random search: ${q}, form ${k}: ${word_search_head(joined, 120)} instead of ${word_search_head(by_index, 120)}");
+            }
+        }
+        // the read protocol, subject given: the same answer as the index, for a subject that matches and another
+        var words = Words::asked(q);
+        for (_, subject in ["<search:w0>", "<search:w7>", "<search:w57>", "<search:absent>"]) {
+            var rows = scan("<search:w>", subject, Words::PREDICATE, q, null, 100).rows.size();
+            var expected = 0;
+            if (g.subject_holds(subject, words, Words::lang(q), null)) {
+                expected = 1;
+            }
+            if (rows != expected) {
+                wrong = wrong + 1;
+                println("random search: ${q}, reading ${subject}: ${rows} rows instead of ${expected}");
+            }
+        }
+    }
+    println("random search: ${questions.size()} questions, ${lines.size()} triples of which ${removed} removed, ${answers} subjects found, ${compared} known-subject reads compared with the index, ${forms} joined queries: ${wrong} differences");
+    word_search_clean();
+    Assert::isTrue(answers > 500);
+    Assert::equals(wrong, 0);
+}
+
+@test
+fn test_the_order_and_paging_of_a_bounded_word_search_do_not_change() {
+    // `LIMIT n OFFSET k` returns rows k to k + n of the whole search, in its order: that of the word's list. And what
+    // is counted follows what is kept: one row asked for under 20,000 subjects counts far less than the 2.9 MB of the
+    // maps of the whole list.
+    word_search_clean();
+    word_search_frequent_word(20000);
+    var whole = word_search_tsv("SELECT ?s { ?s <urn:greycat:words> \"fr\"@fr }");
+    var page = word_search_tsv("SELECT ?s { ?s <urn:greycat:words> \"fr\"@fr } LIMIT 3 OFFSET 7");
+    var first = word_search_tsv("SELECT ?s { ?s <urn:greycat:words> \"fr\"@fr } LIMIT 2");
+    var one = SpLimits::of(60, 0);
+    one.read_share = 0; // what the query builds, not what it reads (TRIPLESTORE_READ_WEIGHT_PERCENT)
+    word_search_within("SELECT ?s { ?s <urn:greycat:words> \"fr\"@fr } LIMIT 1", one);
+    var ten = SpLimits::of(60, 0);
+    ten.read_share = 0; // what the query builds, not what it reads (TRIPLESTORE_READ_WEIGHT_PERCENT)
+    word_search_within("SELECT ?s { ?s <urn:greycat:words> \"fr\"@fr } LIMIT 1000", ten);
+    println("bounded search: LIMIT 3 OFFSET 7: ${page}; LIMIT 1: ${one.peak} bytes counted; LIMIT 1000: ${ten.peak}");
+    word_search_clean();
+    Assert::isTrue(whole.startsWith("?s | <search:s0> | <search:s1> | <search:s2> | <search:s3> | <search:s4> | <search:s5> | <search:s6> | <search:s7> | <search:s8> | <search:s9> | <search:s10> | "));
+    Assert::equals(page, "?s | <search:s7> | <search:s8> | <search:s9> | ");
+    Assert::equals(first, "?s | <search:s0> | <search:s1> | ");
+    Assert::isTrue(one.peak < 200000);
+    // (a thousand rows returned weigh 1.1 MB; the maps of the whole list would add 2.9 MB more)
+    Assert::isTrue(ten.peak < 2000000);
+}
+
+@test
+fn test_beyond_the_ceiling_an_unbounded_word_search_is_refused_and_a_bounded_one_answers() {
+    // 100,050 subjects under two words. Without LIMIT: the walk stops at the 100,001st subject kept, then the refusal
+    // `TRIPLESTORE_WORD_SEARCH_SUBJECTS_MAX`, with 14 MB counted at most (the subjects kept) and not the list.
+    // With LIMIT or ASK, and for a known subject: the answer, under a 1 MB budget. With two words whose shortest list
+    // exceeds `Graph::WORDS_TABLE`, the list is not stored either.
+    word_search_clean();
+    // first a subject with two values in English: two places at the head of the list of the word "fr"
+    ingest("default", ["<search:deux> <search:l> \"fr un\"@en .", "<search:deux> <search:l> \"fr deux\"@en ."]);
+    var done = 0;
+    while (done < 100050) {
+        var lines = Array<String> {};
+        for (var i = done; i < done + 50025; i++) {
+            lines.add("<search:s${i}> <search:l> \"fr commun\"@fr .");
+        }
+        ingest("default", lines);
+        done = done + 50025;
+    }
+    var all = SpLimits::of(60, 0);
+    all.read_share = 0; // what the query builds, not what it reads (TRIPLESTORE_READ_WEIGHT_PERCENT)
+    var refused = word_search_within("SELECT ?s { ?s <urn:greycat:words> \"fr\"@fr }", all);
+    var counted = word_search_tsv("SELECT (COUNT(*) AS ?n) { ?s <urn:greycat:words> \"fr\"@fr }");
+    var small = SpLimits::of(60, 0);
+    small.made_max = 1048576;
+    small.read_share = 0; // what the query builds, not what it reads (TRIPLESTORE_READ_WEIGHT_PERCENT)
+    var two = word_search_within("SELECT ?s { ?s <urn:greycat:words> \"commun fr\"@fr } LIMIT 2", small);
+    var asked = SpLimits::of(60, 0);
+    asked.made_max = 1048576;
+    asked.read_share = 0; // what the query builds, not what it reads (TRIPLESTORE_READ_WEIGHT_PERCENT)
+    var any = word_search_within("ASK { ?s <urn:greycat:words> \"fr commun\" }", asked);
+    var known = SpLimits::of(60, 0);
+    known.made_max = 1048576;
+    known.read_share = 0; // what the query builds, not what it reads (TRIPLESTORE_READ_WEIGHT_PERCENT)
+    var last = word_search_within("ASK { <search:s100049> <urn:greycat:words> \"commun fr\"@fr }", known);
+    var none = word_search_tsv("ASK { <search:s100049> <urn:greycat:words> \"commun fr\"@en }");
+    println("bounded search: 100,050 subjects, without LIMIT: ${all.peak} bytes counted: ${word_search_head(refused, 110)}; COUNT: ${word_search_head(counted, 60)}");
+    println("bounded search: two words, LIMIT 2, 1 MB budget: ${small.peak} bytes: ${two}; ASK: ${any}; known subject: ${last} (${known.peak} bytes); other language: ${none}");
+    // The engine's deadline is read during the walk. The question is in English: every subject of the list is read,
+    // only one is kept. The whole walk is measured, then redone with a deadline that falls at its quarter: it must be
+    // stopped. A clock read only at the start would not stop it.
+    // The subject kept has two places in the list: the second is skipped without a read. The count of reads then
+    // becomes odd and never lands on a multiple of 64 again, so the clock is read when the count passes a multiple, not
+    // when it lands exactly on one: otherwise it would not be read until the end of the list.
+    var g = Graph::by_name("default")!!.resolve();
+    // (measured twice, the second walk kept: the first reads the storage cold)
+    g.search_until("\"fr\"@en", 10, null);
+    var t0 = time::now().to(DurationUnit::milliseconds);
+    var read = g.search_until("\"fr\"@en", 10, null).size();
+    var whole_ms = time::now().to(DurationUnit::milliseconds) - t0;
+    var stopped = "";
+    var t1 = time::now().to(DurationUnit::milliseconds);
+    try {
+        g.search_until("\"fr\"@en", 10, Clock::until(time::now() + duration::new(1 + whole_ms / 4, DurationUnit::milliseconds)));
+        stopped = "not stopped";
+    } catch (e) {
+        stopped = e.message;
+    }
+    var cut_ms = time::now().to(DurationUnit::milliseconds) - t1;
+    println("bounded search: whole walk of the list: ${whole_ms} ms, ${read} subject kept; under a deadline at ${1 + whole_ms / 4} ms: stopped after ${cut_ms} ms: ${word_search_head(stopped, 60)}");
+    word_search_clean();
+    Assert::isTrue(refused.contains("TRIPLESTORE_WORD_SEARCH_SUBJECTS_MAX"));
+    Assert::isTrue(counted.contains("TRIPLESTORE_WORD_SEARCH_SUBJECTS_MAX"));
+    Assert::isTrue(all.peak < 16 * 1048576);
+    Assert::equals(two, "?s | <search:s0> | <search:s1> | ");
+    Assert::equals(any, "true");
+    Assert::equals(last, "true");
+    Assert::equals(none, "false");
+    Assert::isTrue(known.peak < 100000);
+    Assert::equals(read, 1);
+    Assert::isTrue(stopped.contains("deadline exceeded"));
+}
+
+@test
+fn test_the_deadline_is_read_while_a_known_subject_is_read() {
+    // A known subject that carries 120 values of 30 KB: its values are read one by one. The clock is read according to
+    // what they weigh: the whole read is measured, then redone with a deadline at its quarter.
+    // And a graph without a word index refuses the question of a known subject as it refuses that of the index.
+    word_search_clean();
+    var b = Buffer {};
+    for (var i = 0; i < 5000; i++) {
+        b.add("lorem ");
+    }
+    var text = b.toString();
+    var lines = Array<String> {};
+    for (var i = 0; i < 120; i++) {
+        lines.add("<search:gros> <search:l> \"${text} v${i}\"@fr .");
+    }
+    ingest("default", lines);
+    var g = Graph::by_name("default")!!.resolve();
+    var words = Words::asked("\"absent lorem\"@fr");
+    g.subject_holds("<search:gros>", words, "fr", null);
+    var t0 = time::now().to(DurationUnit::milliseconds);
+    var held = g.subject_holds("<search:gros>", words, "fr", null);
+    var whole_ms = time::now().to(DurationUnit::milliseconds) - t0;
+    var stopped = "";
+    try {
+        g.subject_holds("<search:gros>", words, "fr", Clock::until(time::now() + duration::new(1 + whole_ms / 4, DurationUnit::milliseconds)));
+        stopped = "not stopped";
+    } catch (e) {
+        stopped = e.message;
+    }
+    var limits = SpLimits::of(60, 0);
+    var asked = word_search_within("ASK { <search:gros> <urn:greycat:words> \"v119 lorem\"@fr }", limits);
+    println("known subject: subject with 120 values of 30 KB, whole read: ${whole_ms} ms; under a deadline at ${1 + whole_ms / 4} ms: ${word_search_head(stopped, 60)}; through a query: ${asked}, ${limits.ticks} steps, ${limits.silence()} ms without the clock");
+    var bare = "";
+    g.words_done = false;
+    try {
+        g.subject_holds("<search:gros>", words, "fr", null);
+        bare = "not refused";
+    } catch (e) {
+        bare = e.message;
+    }
+    var by_scan = "";
+    try {
+        scan("default", "<search:gros>", Words::PREDICATE, "\"lorem\"@fr", null, 10);
+        by_scan = "not refused";
+    } catch (e) {
+        by_scan = e.message;
+    }
+    g.words_done = true;
+    word_search_clean();
+    Assert::isFalse(held);
+    Assert::isTrue(stopped.contains("deadline exceeded"));
+    Assert::equals(asked, "true");
+    Assert::isTrue(bare.contains("the word index of this graph has not been built"));
+    Assert::isTrue(by_scan.contains("the word index of this graph has not been built"));
+}
+
+// ---------------------------------------------------------------- the family of the keyword `a` and hyphenated names
+
+@test
+fn test_the_family_of_the_keyword_a_and_hyphenated_names() {
+    word_search_clean();
+    SpUpdater::run_within("PREFIX a-b: <search:> PREFIX a-1: <search:un/> INSERT DATA { <search:l> a -1 , 1 , +1 , 5 . <search:l> a-b:p-1 a-1:x-2 . a-b:c-3 a a-1:k-4 }", false, "rech", null, null, SpLimits::of(20, 0));
+    var one = "?s | <search:l> | ";
+    var cases = [
+        ["SELECT ?s { ?s a-1 }", one],
+        ["SELECT ?s { ?s a -1 }", one],
+        ["SELECT ?s { ?s a+1 }", one],
+        ["SELECT ?s { ?s a +1 }", one],
+        ["SELECT ?s { ?s a 1 }", one],
+        ["SELECT ?s { ?s a-1,5 }", one],
+        ["SELECT ?s { ?s a-1.0 }", "?s | "],
+        ["SELECT ?s { ?s a-1e0 }", "?s | "],
+        ["SELECT ?s { ?s a-1;a+1;a 5 }", one],
+        ["SELECT ?s { ?s a+5 }", "?s | "],
+        // a prefixed name keeps its hyphens: in the prefix, in the local name, and a prefix written `a-1`
+        ["PREFIX a-b: <search:> PREFIX a-1: <search:un/> SELECT ?s { ?s a-b:p-1 a-1:x-2 }", one],
+        ["PREFIX a-b: <search:> PREFIX a-1: <search:un/> SELECT ?s { ?s a a-1:k-4 }", "?s | <search:c-3> | "],
+        ["PREFIX a-b: <search:> PREFIX a-1: <search:un/> SELECT ?s { a-b:c-3 a ?s }", "?s | <search:un/k-4> | "],
+        ["PREFIX a-1: <search:un/> SELECT ?o { <search:l> <search:p-1> ?o FILTER(?o = a-1:x-2) }", "?o | <search:un/x-2> | "],
+        // a word followed by a hyphen in an expression: a subtraction
+        ["SELECT (2-1 AS ?y) (STRLEN(\"abc\")-1 AS ?z) {}", "?y\t?z | \"1\"^^<http://www.w3.org/2001/XMLSchema#integer>\t\"2\"^^<http://www.w3.org/2001/XMLSchema#integer> | "],
+        ["SELECT (COALESCE(true-1, \"error\") AS ?y) {}", "?y | \"error\" | "],
+        // a language keeps its region
+        ["SELECT (LANG(\"x\"@fr-BE) AS ?y) {}", "?y | \"fr-be\" | "],
+        // a hyphenated word without a colon is still not a name
+        ["SELECT ?s { ?s a-b ?o }", "EXC"],
+    ];
+    var wrong = 0;
+    for (_, c in cases) {
+        var got = word_search_tsv(c[0]);
+        var ok = got == c[1] || (c[1] == "EXC" && got.startsWith("EXC"));
+        if (!ok) {
+            wrong = wrong + 1;
+            println("keyword a: ${c[0]} returns ${word_search_head(got, 160)}, expected ${c[1]}");
+        }
+    }
+    println("keyword a: ${cases.size()} forms, ${wrong} differences");
+    word_search_clean();
+    Assert::equals(wrong, 0);
+}
+
+// ---------------------------------------------------------------- the family of long stored values
+
+@test
+fn test_what_computes_on_a_long_value_stays_an_error_of_the_expression() {
+    word_search_clean();
+    var b = Buffer {};
+    for (var i = 0; i < 150000; i++) {
+        b.add("abcdefgh");
+    }
+    ingest("default", ["<search:s> <search:p> \"${b.toString()}\" ."]);
+    var size = "\"1200000\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    var cases = [
+        // COALESCE and IF return the stored value, at any level, and what measures it reads it
+        ["SELECT (STRLEN(COALESCE(?o, \"x\")) AS ?n) { <search:s> <search:p> ?o }", "?n | ${size} | "],
+        ["SELECT (STRLEN(IF(STRLEN(?o) > 5, ?o, \"x\")) AS ?n) { <search:s> <search:p> ?o }", "?n | ${size} | "],
+        ["SELECT (STRLEN(COALESCE(IF(false, \"x\", ?o), \"y\")) AS ?n) { <search:s> <search:p> ?o }", "?n | ${size} | "],
+        ["SELECT (STRLEN(COALESCE(?absent, ?o)) AS ?n) { <search:s> <search:p> ?o }", "?n | ${size} | "],
+        ["SELECT (STRLEN(COALESCE(MAX(?o), \"x\")) AS ?n) { <search:s> <search:p> ?o }", "?n | ${size} | "],
+        ["SELECT (STRLEN(IF(true, SAMPLE(?o), \"x\")) AS ?n) { <search:s> <search:p> ?o }", "?n | ${size} | "],
+        // a value built on it is an error of the expression: the fallback is returned, the query answers
+        ["SELECT (COALESCE(CONCAT(?o, \"a\"), \"fallback\") AS ?x) { <search:s> <search:p> ?o }", "?x | \"fallback\" | "],
+        ["SELECT (COALESCE(UCASE(COALESCE(?o, \"x\")), \"fallback\") AS ?x) { <search:s> <search:p> ?o }", "?x | \"fallback\" | "],
+        ["SELECT (COALESCE(STR(IF(true, ?o, \"x\")), \"fallback\") AS ?x) { <search:s> <search:p> ?o }", "?x | \"fallback\" | "],
+        ["SELECT (BOUND(?x) AS ?bound) { <search:s> <search:p> ?o BIND(CONCAT(COALESCE(?o, \"x\"), \"a\") AS ?x) }", "?bound | \"false\"^^<http://www.w3.org/2001/XMLSchema#boolean> | "],
+        ["SELECT (COUNT(*) AS ?n) { <search:s> <search:p> ?o FILTER(IF(true, ?o, \"\") = ?o) }", "?n | \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> | "],
+    ];
+    var wrong = 0;
+    for (_, c in cases) {
+        var got = word_search_tsv(c[0]);
+        if (got != c[1]) {
+            wrong = wrong + 1;
+            println("long value: ${c[0]} returns ${word_search_head(got, 160)}, expected ${word_search_head(c[1], 80)}");
+        }
+    }
+    // a value too large built by the query alone stays a refusal of the query, under COALESCE as elsewhere
+    var chain = Buffer {};
+    chain.add("BIND(\"0123456789abcdef\" AS ?t0) ");
+    for (var i = 1; i <= 17; i++) {
+        chain.add("BIND(CONCAT(?t${i - 1}, ?t${i - 1}) AS ?t${i}) ");
+    }
+    var built = word_search_tsv("SELECT (STRLEN(COALESCE(?t17, \"x\")) AS ?n) { ${chain.toString()} }");
+    var built_if = word_search_tsv("SELECT (STRLEN(?x) AS ?n) { ${chain.toString().replace("?t17)", "?z)")} BIND(IF(true, CONCAT(?t16, ?t16), \"x\") AS ?x) }");
+    println("long value: ${cases.size()} forms, ${wrong} differences; 2 MB value built by the query under COALESCE: ${word_search_head(built, 90)}; under IF: ${word_search_head(built_if, 90)}");
+    word_search_clean();
+    Assert::equals(wrong, 0);
+    Assert::isTrue(built.startsWith("EXC") && built.contains("TRIPLESTORE_VALUE_MAX_KIB"));
+    Assert::isTrue(built_if.startsWith("EXC") && built_if.contains("TRIPLESTORE_VALUE_MAX_KIB"));
+}
+
+// ---------------------------------------------------------------- the families of out-of-range floats, whitespace and booleans
+
+/// The expressions of a table, one per column of a single query: the written value of each, "error" otherwise.
+fn word_search_values(exprs: Array<String>): Array<String> {
+    var b = Buffer {};
+    b.add("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT ");
+    for (var i = 0; i < exprs.size(); i++) {
+        b.add("(${exprs[i]} AS ?v${i}) ");
+    }
+    b.add("{}");
+    var solutions = SpEngine::answer_headed(b.toString(), false, null, null, SpLimits::of(60, 0), "").solutions;
+    var out = Array<String> {};
+    for (var i = 0; i < exprs.size(); i++) {
+        var v = solutions[0].get("v${i}");
+        if (v == null) {
+            out.add("error");
+        } else {
+            out.add(SpEngine::lexical(v));
+        }
+    }
+    return out;
+}
+
+fn word_search_table(label: String, cases: Array<Array<String>>): int {
+    var exprs = Array<String> {};
+    for (_, c in cases) {
+        exprs.add(c[0]);
+    }
+    var got = word_search_values(exprs);
+    var wrong = 0;
+    for (i, c in cases) {
+        if (got[i] != c[1]) {
+            wrong = wrong + 1;
+            println("${label}: ${c[0]} returns ${got[i]}, expected ${c[1]}");
+        }
+    }
+    println("${label}: ${cases.size()} cases, ${wrong} differences");
+    return wrong;
+}
+
+@test
+fn test_the_family_of_out_of_range_floats() {
+    var cases = [
+        ["\"1e309\"^^xsd:double", "1e309"],
+        ["\"1e309\"^^xsd:double + 0", "INF"],
+        ["\"-1e309\"^^xsd:double + 0", "-INF"],
+        ["\"+1E400\"^^xsd:double * 2", "INF"],
+        ["\"1.7976931348623157e308\"^^xsd:double + 0", "1.7976931348623157E308"],
+        ["\"1.7976931348623159e308\"^^xsd:double + 0", "INF"],
+        ["\"123456789012345678901234567890e300\"^^xsd:double + 0", "INF"],
+        ["\"1e99999999999999999999\"^^xsd:double + 0", "INF"],
+        ["\"-1e99999999999999999999\"^^xsd:double + 0", "-INF"],
+        ["\"1e-400\"^^xsd:double + 0", "0.0"],
+        ["\"-1e-400\"^^xsd:double * 1", "-0.0"],
+        ["\"1e-99999999999999999999\"^^xsd:double + 0", "0.0"],
+        ["\"0e999\"^^xsd:double + 0", "0.0"],
+        ["\"0.000001e310\"^^xsd:double + 0", "1.0E304"],
+        ["\"4.9e-324\"^^xsd:double + 0", "4.94065645841247E-324"],
+        ["\"1e309\"^^xsd:float + 0", "INF"],
+        ["\"-1e309\"^^xsd:float + 0", "-INF"],
+        ["\"1e39\"^^xsd:float + 0", "INF"],
+        ["\"-3.5e38\"^^xsd:float + 0", "-INF"],
+        ["\"3.4028235e38\"^^xsd:float + 0", "3.4028235E38"],
+        ["\"1e-46\"^^xsd:float + 0", "0.0"],
+        ["\"-1e-400\"^^xsd:float * 1", "-0.0"],
+        ["ISNUMERIC(\"1e309\"^^xsd:double)", "true"],
+        ["ISNUMERIC(\"-1e1000\"^^xsd:float)", "true"],
+        ["\"1e309\"^^xsd:double = \"INF\"^^xsd:double", "true"],
+        ["\"1e309\"^^xsd:double > 1.7976931348623157e308", "true"],
+        ["\"-1e309\"^^xsd:double < -1.7976931348623157e308", "true"],
+        ["\"1e309\"^^xsd:double = \"1e400\"^^xsd:float", "true"],
+        ["\"1e309\"^^xsd:double - \"1e309\"^^xsd:double", "NaN"],
+        ["1 / \"1e309\"^^xsd:double", "0.0"],
+        ["xsd:double(\"1e309\")", "INF"],
+        ["xsd:float(\"-1e309\")", "-INF"],
+        ["xsd:double(\"1e309\"^^xsd:float)", "INF"],
+        ["COALESCE(xsd:integer(\"1e309\"^^xsd:double), \"error\")", "error"],
+        ["COALESCE(xsd:decimal(\"1e309\"^^xsd:double), \"error\")", "error"],
+        ["IF(\"1e309\"^^xsd:double, \"yes\", \"no\")", "yes"],
+        ["IF(\"1e-400\"^^xsd:double, \"yes\", \"no\")", "no"],
+        ["ABS(\"-1e309\"^^xsd:double)", "INF"],
+        ["FLOOR(\"1e309\"^^xsd:double)", "INF"],
+        // an exponent makes neither a decimal nor an integer, out of range or not
+        ["COALESCE(\"1e309\"^^xsd:decimal + 0, \"error\")", "error"],
+        ["COALESCE(\"1e309\"^^xsd:integer + 0, \"error\")", "error"],
+        ["ISNUMERIC(\"1e309x\"^^xsd:double)", "false"],
+        ["ISNUMERIC(\"1e\"^^xsd:double)", "false"],
+    ];
+    Assert::equals(word_search_table("float out of range", cases), 0);
+    // when sorting, it goes with infinity, after every number
+    var sorted = word_search_tsv("SELECT ?i { VALUES (?i ?v) { (1 \"1e309\"^^xsd:double) (2 1.7976931348623157e308) (3 \"-1e309\"^^xsd:double) (4 0) (5 \"NaN\"^^xsd:double) } } ORDER BY ?v");
+    println("float out of range: sort: ${sorted}");
+    var x = "^^<http://www.w3.org/2001/XMLSchema#integer>";
+    Assert::equals(sorted, "?i | \"5\"${x} | \"3\"${x} | \"4\"${x} | \"2\"${x} | \"1\"${x} | ");
+}
+
+@test
+fn test_xml_schema_whitespace_for_every_numeric_type_and_the_boolean() {
+    // (in a query, `\\t`, `\\n` and `\\r` are SPARQL escapes; the stored term keeps them written that way)
+    var blanks = [" ", "\\t", "\\n", "\\r", "\\r\\n", " \\t \\n ", "  \\n\\n\\t\\t\\r\\r  "];
+    var kinds = ["integer", "decimal", "double", "float", "int", "long", "short", "byte", "unsignedInt", "unsignedLong", "unsignedShort", "unsignedByte", "nonNegativeInteger", "positiveInteger"];
+    var cases = Array<Array<String>> {};
+    for (_, kind in kinds) {
+        for (b, blank in blanks) {
+            // before, after, on both sides
+            var texts = ["${blank}7", "7${blank}", "${blank}7${blank}"];
+            var written = texts[b % 3];
+            cases.add(["\"${written}\"^^xsd:${kind} = 7", "true"]);
+            cases.add(["ISNUMERIC(\"${written}\"^^xsd:${kind})", "true"]);
+            cases.add(["\"${written}\"^^xsd:${kind} < 8 && \"${written}\"^^xsd:${kind} >= \"7\"^^xsd:${kind}", "true"]);
+            cases.add(["xsd:integer(\"${written}\"^^xsd:${kind}) + 1", "8"]);
+        }
+    }
+    for (_, kind in ["nonPositiveInteger", "negativeInteger"]) {
+        cases.add(["\"\\n-7\\t\"^^xsd:${kind} + 1", "-6"]);
+    }
+    for (_, row in [
+        ["\"5\\n\"^^xsd:integer + 1", "6"],
+        ["\"\\t5.5\"^^xsd:decimal + 1", "6.5"],
+        ["\"\\r\\n 5e0 \\n\"^^xsd:double * 2", "10.0"],
+        ["\"\\t2.5\\n\"^^xsd:float * 2", "5.0"],
+        ["\"\\n-0\\n\"^^xsd:double * 1", "-0.0"],
+        ["\"\\tINF\\n\"^^xsd:double + 1", "INF"],
+        ["\"\\n+INF\"^^xsd:float + 1", "INF"],
+        ["\"NaN\\r\"^^xsd:double + 1", "NaN"],
+        ["\"\\n99999999999999999999\\n\"^^xsd:integer + 1", "100000000000000000000"],
+        ["\"\\n0.000000000000000001\\t\"^^xsd:decimal * 2", "0.000000000000000002"],
+        ["\"\\n5\"^^xsd:integer + \"5\\n\"^^xsd:decimal", "10.0"],
+        ["SUM(\"\\n5\"^^xsd:integer)", "5"],
+        ["xsd:integer(\"\\t42\\n\")", "42"],
+        ["xsd:double(\" \\n4.2e1\\r\")", "42.0"],
+        ["xsd:decimal(\"\\n4.5\\n\")", "4.5"],
+        ["xsd:boolean(\"\\ntrue\\t\")", "true"],
+        ["xsd:boolean(\"\\n0\\t\"^^xsd:integer)", "false"],
+        // the boolean
+        ["\"\\ttrue\\n\"^^xsd:boolean = true", "true"],
+        ["\"\\r\\nfalse \"^^xsd:boolean = false", "true"],
+        ["\" 1\\n\"^^xsd:boolean = true", "true"],
+        ["\"\\n0\"^^xsd:boolean = true", "false"],
+        ["IF(\"\\ntrue\\n\"^^xsd:boolean, \"yes\", \"no\")", "yes"],
+        ["IF(\"\\n0\\n\"^^xsd:boolean, \"yes\", \"no\")", "no"],
+        ["xsd:integer(\"\\ttrue\"^^xsd:boolean)", "1"],
+        ["!\"\\nfalse\\n\"^^xsd:boolean", "true"],
+        // what is not XML Schema whitespace stays refused: in the middle, another Unicode blank, a written backslash
+        ["COALESCE(\"5\\n5\"^^xsd:integer + 1, \"error\")", "error"],
+        ["COALESCE(\"5 .5\"^^xsd:decimal + 1, \"error\")", "error"],
+        ["COALESCE(\"\\u00A05\"^^xsd:integer + 1, \"error\")", "error"],
+        ["COALESCE(\"5\\u2003\"^^xsd:integer + 1, \"error\")", "error"],
+        ["COALESCE(\"5\\u000B\"^^xsd:integer + 1, \"error\")", "error"],
+        ["COALESCE(\"5\\\\n\"^^xsd:integer + 1, \"error\")", "error"],
+        ["COALESCE(\"\\\\t5\"^^xsd:integer + 1, \"error\")", "error"],
+        ["COALESCE(\"n5\"^^xsd:integer + 1, \"error\")", "error"],
+        ["COALESCE(\"5t\"^^xsd:integer + 1, \"error\")", "error"],
+        ["COALESCE(\"\\n\"^^xsd:integer + 1, \"error\")", "error"],
+        ["COALESCE(\"\\t\\n\"^^xsd:double + 1, \"error\")", "error"],
+        ["COALESCE(\"\\ntrue\\n\"^^xsd:boolean = \"t\\nrue\"^^xsd:boolean, \"error\")", "error"],
+        ["ISNUMERIC(\"\\n1.5\\n\"^^xsd:integer)", "false"],
+    ]) {
+        cases.add(row);
+    }
+    var wrong = 0;
+    // (one query per slice: each column is an expression)
+    for (var from = 0; from < cases.size(); from = from + 120) {
+        var part = Array<Array<String>> {};
+        for (var i = from; i < from + 120 && i < cases.size(); i++) {
+            part.add(cases[i]);
+        }
+        wrong = wrong + word_search_table("whitespace around a number", part);
+    }
+    // a stored value keeps its whitespace: it is read, compared, summed and sorted by its value
+    word_search_clean();
+    SpUpdater::run_within("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> INSERT DATA { <search:a> <search:v> \"\\n7\\n\"^^xsd:integer . <search:b> <search:v> \"\\t3.5\"^^xsd:decimal . <search:c> <search:v> \"5\\r\\n\"^^xsd:double . <search:d> <search:v> 4 }", false, "rech", null, null, SpLimits::of(20, 0));
+    var sum = word_search_tsv("SELECT (SUM(?v) AS ?n) (MAX(?v) AS ?m) { ?s <search:v> ?v }");
+    var sorted = word_search_tsv("SELECT ?s { ?s <search:v> ?v } ORDER BY ?v");
+    var filtered = word_search_tsv("SELECT ?s { ?s <search:v> ?v FILTER(?v > 4.5) } ORDER BY ?s");
+    println("whitespace around a number: values stored with their whitespace: sum and largest: ${sum}; sort: ${sorted}; filter: ${filtered}");
+    word_search_clean();
+    Assert::equals(wrong, 0);
+    Assert::isTrue(sum.startsWith("?n\t?m | \"19.5\"^^<http://www.w3.org/2001/XMLSchema#double>\t\"\\n7\\n\"^^<http://www.w3.org/2001/XMLSchema#integer>"));
+    Assert::equals(sorted, "?s | <search:b> | <search:d> | <search:c> | <search:a> | ");
+    Assert::equals(filtered, "?s | <search:a> | <search:c> | ");
+}
+
+@test
+fn test_the_family_of_malformed_booleans() {
+    var cases = [
+        ["COALESCE(\"abc\"^^xsd:boolean = false, \"error\")", "error"],
+        ["COALESCE(\"abc\"^^xsd:boolean = true, \"error\")", "error"],
+        ["COALESCE(\"abc\"^^xsd:boolean != false, \"error\")", "error"],
+        ["COALESCE(\"TRUE\"^^xsd:boolean = true, \"error\")", "error"],
+        ["COALESCE(\"False\"^^xsd:boolean = false, \"error\")", "error"],
+        ["COALESCE(\"\"^^xsd:boolean = false, \"error\")", "error"],
+        ["COALESCE(\"2\"^^xsd:boolean = true, \"error\")", "error"],
+        ["COALESCE(\"abc\"^^xsd:boolean < true, \"error\")", "error"],
+        ["COALESCE(false < \"abc\"^^xsd:boolean, \"error\")", "error"],
+        ["COALESCE(\"abc\"^^xsd:boolean = \"abd\"^^xsd:boolean, \"error\")", "error"],
+        ["COALESCE(\"abc\"^^xsd:boolean IN (false), \"error\")", "error"],
+        ["COALESCE(\"abc\"^^xsd:boolean IN (false, \"abc\"^^xsd:boolean), \"error\")", "true"],
+        // the same term is equal to itself
+        ["\"abc\"^^xsd:boolean = \"abc\"^^xsd:boolean", "true"],
+        ["sameTerm(\"abc\"^^xsd:boolean, \"abc\"^^xsd:boolean)", "true"],
+        // the four valid spellings
+        ["\"1\"^^xsd:boolean = true", "true"],
+        ["\"0\"^^xsd:boolean = false", "true"],
+        ["\"1\"^^xsd:boolean = \"true\"^^xsd:boolean", "true"],
+        ["\"0\"^^xsd:boolean < \"1\"^^xsd:boolean", "true"],
+        ["false < true", "true"],
+        ["true > \"0\"^^xsd:boolean", "true"],
+        ["true = false", "false"],
+        // the truth value of a malformed boolean is false (SPARQL 17.2.2): a test is not a comparison
+        ["IF(\"abc\"^^xsd:boolean, \"yes\", \"no\")", "no"],
+        ["!\"abc\"^^xsd:boolean", "true"],
+        ["\"abc\"^^xsd:boolean || true", "true"],
+        ["\"TRUE\"^^xsd:boolean && true", "false"],
+        // the conversion refuses what is malformed
+        ["COALESCE(xsd:boolean(\"abc\"^^xsd:boolean), \"error\")", "error"],
+        ["COALESCE(xsd:integer(\"TRUE\"^^xsd:boolean), \"error\")", "error"],
+        ["xsd:boolean(\" true \"^^xsd:boolean)", "true"],
+        ["IF(\" true \"^^xsd:boolean, \"yes\", \"no\")", "yes"],
+    ];
+    var wrong = word_search_table("malformed boolean", cases);
+    var kept = word_search_tsv("SELECT ?v { VALUES ?v { true \"abc\"^^xsd:boolean false \"TRUE\"^^xsd:boolean \"0\"^^xsd:boolean \" false \"^^xsd:boolean } FILTER(?v = false) }");
+    var differ = word_search_tsv("SELECT ?v { VALUES ?v { true \"abc\"^^xsd:boolean false \"TRUE\"^^xsd:boolean \"1\"^^xsd:boolean } FILTER(?v != false) }");
+    var least = word_search_tsv("SELECT (MIN(?v) AS ?a) (MAX(?v) AS ?b) { VALUES ?v { true \"abc\"^^xsd:boolean false } }");
+    println("malformed boolean: filter ?v = false: ${kept}; filter ?v != false: ${differ}; MIN and MAX: ${least}");
+    var b = "^^<http://www.w3.org/2001/XMLSchema#boolean>";
+    Assert::equals(wrong, 0);
+    Assert::equals(kept, "?v | \"false\"${b} | \"0\"${b} | \" false \"${b} | ");
+    Assert::equals(differ, "?v | \"true\"${b} | \"1\"${b} | ");
+    Assert::equals(least, "?a\t?b | \"abc\"${b}\t\"true\"${b} | ");
+}
+
+// ---------------------------------------------------------------- sort order: all pairs, all triples
+
+@test
+fn test_the_sort_order_is_total_over_all_pairs_and_all_triples() {
+    // A broad set: each text under each numeric type (texts that do not have the type's form are malformed numbers,
+    // sorted apart), the neighbours of a 32-bit float and of a double, infinities, out-of-range numbers, zeros, edge
+    // whitespace, then valid and malformed booleans, strings, dates, an IRI, a blank node and the absence of a value.
+    var x = "http://www.w3.org/2001/XMLSchema#";
+    var texts = [
+        "0", "-0", "0.0", "-0.0", "0.1", "0.10000000001", "0.1000000000000000055511151231257827", "0.100000001490116119384765625", "0.1000000015",
+        "0.09999999999", "0.3", "0.30000001192092896", "0.2", "1", "1.0", "1.5", "-1", "-0.1", "2.5", "16777216", "16777217", "16777218",
+        "9007199254740992", "9007199254740993", "9007199254740994", "9007199254740993.5", "99999999999999999999", "100000000000000000000",
+        "1e20", "1.0e0", "1e-46", "1e-7", "3.4028235e38", "3.4028236e38", "1e39", "1e309", "-1e309", "1.7976931348623157e308", "INF", "-INF", "NaN",
+        "\\n5\\n", " 5 ", "5", "abc", "1.5.2",
+        // around an integer a double holds exactly: the exact number is compared with it on its digits
+        "10", "10.0", "10.00000000000000000001", "9.99999999999999999999", "-3", "-3.0", "-2.99999999999999999999",
+    ];
+    var terms = Array<String?> {};
+    for (_, text in texts) {
+        for (_, kind in ["float", "double", "decimal", "integer"]) {
+            terms.add("\"${text}\"^^<${x}${kind}>");
+        }
+    }
+    for (_, text in ["5", "300", "-1"]) {
+        terms.add("\"${text}\"^^<${x}byte>");
+        terms.add("\"${text}\"^^<${x}unsignedInt>");
+    }
+    for (_, text in ["true", "false", "1", "0", " true ", "\\nfalse", "abc", "TRUE", ""]) {
+        terms.add("\"${text}\"^^<${x}boolean>");
+    }
+    for (_, other in ["\"abc\"", "\"5\"", "\"\"", "\"abc\"@fr", "\"abc\"@en", "\"2020-01-01\"^^<${x}date>", "\"2020-01-01T00:00:00Z\"^^<${x}dateTime>", "\"mal\"^^<${x}dateTime>", "\"x\"^^<urn:type>", "<urn:a>", "_:b"]) {
+        terms.add(other);
+    }
+    terms.add(null);
+    var n = terms.size();
+    // the sign of each pair, once
+    var sign = Array<int> {};
+    sign.fill(n * n, 0);
+    for (var i = 0; i < n; i++) {
+        for (var j = 0; j < n; j++) {
+            var c = SpEngine::order_terms(terms[i], terms[j]);
+            if (c < 0) {
+                sign.set(i * n + j, -1);
+            } else if (c > 0) {
+                sign.set(i * n + j, 1);
+            }
+        }
+    }
+    var reflexive = 0;
+    var antisymmetric = 0;
+    var transitive = 0;
+    var against_compare = 0;
+    for (var i = 0; i < n; i++) {
+        if (sign[i * n + i] != 0) {
+            reflexive = reflexive + 1;
+        }
+        for (var j = 0; j < n; j++) {
+            if (sign[i * n + j] != 0 - sign[j * n + i]) {
+                antisymmetric = antisymmetric + 1;
+                if (antisymmetric <= 5) {
+                    println("sort: ${terms[i]} against ${terms[j]}: ${sign[i * n + j]}, and ${sign[j * n + i]} the other way round");
+                }
+            }
+            // where SPARQL comparison says "less" or "greater", the sort orders the same way
+            var a = terms[i];
+            var b = terms[j];
+            if (a != null && b != null && SpEngine::is_literal(a) && SpEngine::is_literal(b)) {
+                var c = SpEngine::compare(a, b);
+                if (c != null && c != 0 && (c < 0) != (sign[i * n + j] < 0)) {
+                    against_compare = against_compare + 1;
+                    if (against_compare <= 5) {
+                        println("sort: ${a} against ${b}: the comparison says ${c}, the sort ${sign[i * n + j]}");
+                    }
+                }
+            }
+        }
+    }
+    // if a <= b and b <= c then a <= c; and if either is strict, a < c
+    for (var i = 0; i < n; i++) {
+        for (var j = 0; j < n; j++) {
+            var ab = sign[i * n + j];
+            if (ab > 0) {
+                continue;
+            }
+            for (var k = 0; k < n; k++) {
+                var bc = sign[j * n + k];
+                if (bc > 0) {
+                    continue;
+                }
+                var ac = sign[i * n + k];
+                if (ac > 0 || (ac == 0 && (ab < 0 || bc < 0))) {
+                    transitive = transitive + 1;
+                    if (transitive <= 5) {
+                        println("sort: ${terms[i]} <= ${terms[j]} (${ab}) and ${terms[j]} <= ${terms[k]} (${bc}), but ${terms[i]} against ${terms[k]}: ${ac}");
+                    }
+                }
+            }
+        }
+    }
+    println("sort: ${n} terms, ${n * n} pairs, ${n * n * n} triples: ${reflexive} terms unequal to themselves, ${antisymmetric} pairs without antisymmetry, ${transitive} triples without transitivity, ${against_compare} pairs sorted against the comparison");
+    Assert::isTrue(n >= 230);
+    Assert::equals(reflexive, 0);
+    Assert::equals(antisymmetric, 0);
+    Assert::equals(transitive, 0);
+    Assert::equals(against_compare, 0);
+    // the sort of a query does not depend on the order in which the rows arrive
+    var rows = ["(1 \"0.1\"^^xsd:float)", "(2 \"0.1\"^^xsd:double)", "(3 \"0.1\"^^xsd:decimal)", "(4 \"0.10000000001\"^^xsd:double)", "(5 \"0.1\"^^xsd:decimal)", "(6 0.2)"];
+    var first = "";
+    var differing = 0;
+    for (var shift = 0; shift < rows.size(); shift++) {
+        var b = Buffer {};
+        for (var i = 0; i < rows.size(); i++) {
+            b.add(rows[(i * 5 + shift) % rows.size()]);
+            b.add(" ");
+        }
+        var sorted = word_search_tsv("SELECT ?i { VALUES (?i ?v) { ${b.toString()} } } ORDER BY ?v ?i");
+        if (shift == 0) {
+            first = sorted;
+        } else if (sorted != first) {
+            differing = differing + 1;
+        }
+    }
+    println("sort: six rows given in six orders: ${first}; ${differing} different sorts");
+    var i = "^^<http://www.w3.org/2001/XMLSchema#integer>";
+    Assert::equals(differing, 0);
+    Assert::equals(first, "?i | \"2\"${i} | \"3\"${i} | \"5\"${i} | \"4\"${i} | \"1\"${i} | \"6\"${i} | ");
+    // an integer and a float of the same value stay tied: the next key decides
+    var ties = word_search_tsv("SELECT ?k { VALUES (?v ?k) { (1.0e1 \"d\") (10 \"b\") (\"10\"^^xsd:float \"c\") (10.0 \"a\") (\"-0\"^^xsd:double \"f\") (0 \"e\") } } ORDER BY DESC(?v) ?k");
+    println("sort: ties: ${ties}");
+    Assert::equals(ties, "?k | \"a\" | \"b\" | \"c\" | \"d\" | \"e\" | \"f\" | ");
+}

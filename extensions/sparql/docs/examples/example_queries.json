@@ -1,0 +1,35 @@
+[
+ {
+  "id": "subject",
+  "family": "subject lookup",
+  "text": "SELECT ?p ?o { <http://example.org/{x}> ?p ?o } LIMIT 100",
+  "values": [
+   "nantes",
+   "orleans",
+   "loire"
+  ]
+ },
+ {
+  "id": "exact-label",
+  "family": "value lookup",
+  "text": "SELECT ?s { ?s <http://www.w3.org/2000/01/rdf-schema#label> \"{x}\"@en } LIMIT 100",
+  "values": [
+   "Nantes",
+   "Orléans",
+   "Loire"
+  ]
+ },
+ {
+  "id": "cities-on-a-river",
+  "family": "join",
+  "text": "SELECT ?c ?l { ?c a <http://example.org/City> ; <http://example.org/river> <http://example.org/{x}> ; <http://www.w3.org/2000/01/rdf-schema#label> ?l } LIMIT 100",
+  "values": [
+   "loire"
+  ]
+ },
+ {
+  "id": "count-by-type",
+  "family": "aggregate",
+  "text": "SELECT ?t (COUNT(*) AS ?n) { ?s a ?t } GROUP BY ?t ORDER BY DESC(?n) ?t LIMIT 10"
+ }
+]

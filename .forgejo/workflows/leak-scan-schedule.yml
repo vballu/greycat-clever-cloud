@@ -1,0 +1,67 @@
+# The daily scheduled run: the `secrets` job alone (scripts/ci/leak_scan.sh, EVENT_NAME=schedule), over every commit of
+# the branches and tags of the forge that develop and main do not have. It reads a push that started no run ("[skip
+# ci]") and that nothing followed.
+# Forgejo runs a schedule from the default branch of the repository only: set it to develop.
+# The runner tag is SECRETS_RUNNER_TAG, a variable of the repository, as in ci.yml. Without SECRETS_RUNNER_TAG or
+# CHECKS_RUNNER_TAG, Forgejo cannot create the scheduled run (the matrix below fails on its text), and disables this
+# workflow: set both variables, then enable the workflow again in the Actions tab.
+# Details: docs/verification.md, section on the continuous integration. No value of an installation here.
+name: security
+
+on:
+  schedule:
+    # every day at 03:00 UTC
+    - cron: "0 3 * * *"
+
+jobs:
+  secrets:
+    name: secret scan
+    strategy:
+      matrix:
+        runner_tags:
+          - "${{ vars.SECRETS_RUNNER_TAG && vars.CHECKS_RUNNER_TAG && 'set' || format('{0}: {Set the repository variables SECRETS_RUNNER_TAG and CHECKS_RUNNER_TAG in Settings, Actions, Variables: the jobs choose their runners by these tags}', 'Missing runner tags') }}"
+    runs-on: ${{ vars.SECRETS_RUNNER_TAG }}
+    timeout-minutes: 15
+    steps:
+      - name: Check out the commit
+        env:
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          EVENT_REF: ${{ github.ref }}
+          EVENT_SHA: ${{ github.sha }}
+          # the token reaches git through its environment only: never on a command line, never on the disk
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: http.extraHeader
+          GIT_CONFIG_VALUE_0: "Authorization: token ${{ github.token }}"
+          # a forge that stops answering fails the step at once: under 1 KiB/s for 60 s, git aborts the transfer
+          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
+        run: |
+          export GIT_CONFIG_GLOBAL=/dev/null
+          # a folder of this job alone: a runner that serves several jobs never shares it or removes another job's
+          work="$(mktemp -d "$HOME/ci-job.XXXXXXXX")"
+          echo "CI_WORK=$work" >> "$GITHUB_ENV"
+          checkout="$work/repository"
+          git clone --quiet --no-checkout "$SERVER_URL/$REPOSITORY.git" "$checkout"
+          git -C "$checkout" fetch --quiet origin "$EVENT_REF"
+          git -C "$checkout" checkout --quiet --detach "$EVENT_SHA"
+          git -C "$checkout" rev-parse HEAD
+
+      - name: Scan the commits that develop and main do not have
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SHA: ${{ github.sha }}
+          EVENT_TAG: ""
+          EVENT_BRANCH: ""
+          EVENT_BASE: ""
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: http.extraHeader
+          GIT_CONFIG_VALUE_0: "Authorization: token ${{ github.token }}"
+        run: |
+          cd "$CI_WORK/repository"
+          scripts/ci/leak_scan.sh
+
+      - name: Remove the folder of the job
+        if: always()
+        run: |
+          [ -z "${CI_WORK:-}" ] || rm -rf "$CI_WORK"

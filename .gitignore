@@ -1,0 +1,76 @@
+# throwaway work of a task, never committed
+/.scratch/
+
+# The launcher linked into a program for a local run (scripts/link_launcher.sh)
+/extensions/sparql/server/scripts/
+/examples/hello/scripts/
+/examples/metrics/scripts/
+# GreyCat installed in a program by install_greycat.sh, its storage and its outputs (`**/`: a pattern with a slash
+# inside it would only apply at the root of the repository)
+bin/
+**/lib/std/
+**/lib/explorer/
+**/lib/installed
+gcdata
+# notice of a run.sh running in this folder (a code folder, a storage), the processes it protects, its last heartbeat
+gcdata.launcher.*
+gcdata.protected.*
+gcdata.renewed.*
+# the storage folder of run.sh when GC_STORE_DIR is not set: the database and everything written beside it
+/extensions/sparql/server/store/
+/examples/*/store/
+# the proof of service written by run.sh beside the database
+initialised
+# the readiness file written by run.sh (GET /ready)
+webroot/ready
+gcstore/
+files/
+project.gcp
+
+# What the applications of deploy/linux, extensions/sparql/deploy and the loader of examples/metrics write in their
+# checkout
+/deploy/linux/server/
+/deploy/linux/store/
+/deploy/linux/program/
+/deploy/linux/work/
+/examples/metrics/loader/work/
+/work/
+
+# Python
+__pycache__/
+.pytest_cache/
+.venv/
+/extensions/sparql/tools/work/
+
+# Table of exact arithmetic, written before each `bin/greycat test` by extensions/sparql/server/hooks/generate_tests.sh
+/extensions/sparql/server/src/sparql/number_table_test.gcl
+# The data that the GCL tests read, copied from extensions/sparql/tools by the same script
+/extensions/sparql/server/generated/
+
+# W3C conformance suite: files of the suites and outputs, downloaded or generated again
+/extensions/sparql/w3c-conformance/data/
+/extensions/sparql/w3c-conformance/results/
+
+# OpenTofu: providers, states, plans and the settings of an installation, which hold secrets
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+terraform.tfvars
+crash.log
+.terraform.tfstate.lock.info
+# the access file of a CKE cluster, written beside an example by `tofu output -raw kubeconfig > kubeconfig`
+kubeconfig
+
+# Local settings: GreyCat would read the .env of the server folder, and run.sh refuses to start if it finds one
+.env
+
+# Links to Clever Cloud applications, specific to the workstation
+.clever.json
+.DS_Store
+
+# Sources that a global ignore pattern of a workstation (*token*) would leave out of a commit: always tracked
+!/extensions/sparql/bridge/src/tokens.rs
+!/extensions/sparql/tools/test_integration_tokens.py
+# The organisations read by examples/metrics/extract, specific to the workstation (template: organisations.example.toml)
+/examples/metrics/extract/organisations.toml

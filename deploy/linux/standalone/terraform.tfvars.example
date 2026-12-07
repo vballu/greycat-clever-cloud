@@ -1,0 +1,52 @@
+# Settings of one installation. Copy to terraform.tfvars (ignored by git) and fill in.
+# Secrets never go in this file: export TF_VAR_clever_token, TF_VAR_clever_secret and TF_VAR_state_passphrase, and
+# with an S3 bucket of your own for the backups, TF_VAR_backup_repository_key_id, TF_VAR_backup_repository_key_secret
+# and, for a repository that already exists, TF_VAR_backup_repository_password.
+
+organisation = "orga_00000000-0000-0000-0000-000000000000"
+
+# This repository, at a commit you have read: GreyCat is built from it. Take the commit of a release tag, or one that
+# a branch or a tag of repository keeps pointing to: every later plan, destroy included, needs one to point to it. The
+# plan stops if this checkout is at another commit.
+code = {
+  repository = "https://git.example.com/greycat-clever-cloud.git"
+  commit     = "<commit you have read, 40 hexadecimal characters>"
+}
+
+# The program: examples/hello by default, with its accounts, each with a @role of its project.gcl, the role of the
+# operator's admin account, and its one setting, SENSORS_VALUE_MAX, under a prefix that the launcher checks. A program
+# of your own sets all five, from its repository at a commit or from a folder of this repository:
+# program = {
+#   repository = "https://git.example.com/my-program.git"
+#   commit     = "0000000000000000000000000000000000000000"
+#   folder     = "server"
+# }
+# accounts         = { writer = "writer", reader = "reader" }
+# admin_role       = "reader"
+# launcher         = {}
+# program_settings = {}
+
+# Sizes: GreyCat holds greycat_cache in memory.
+# greycat_flavor       = "S"
+# greycat_cache        = "1GB"
+# greycat_build_flavor = "M"
+
+# Every module setting can be set here (variables.tf).
+# public_domain    = "greycat.example.com"
+# network_group    = null
+# greycat_settings = { GREYCAT_REQUEST_TTL = "300s" }
+# backup = {
+#   interval_hours       = 6
+#   keep_daily           = 7
+#   keep_weekly          = 4
+#   keep_monthly         = 6
+#   check_interval_hours = 24
+#   max_age_hours        = 18
+#   compression          = "auto" # or max, or off; the snapshots are encrypted in every case
+#   # An S3 bucket of your own, in place of the Cellar add-on that the module creates otherwise.
+#   repository = {
+#     endpoint = "https://s3.example.test"
+#     bucket   = "greycat-backups"
+#     prefix   = "restic"
+#   }
+# }

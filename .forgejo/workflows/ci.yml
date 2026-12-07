@@ -1,0 +1,430 @@
+# Continuous integration of the repository on Forgejo Actions.
+#
+# Every job asks for its runner by a runner tag (a label in `runs-on`) that this file does not set: SECRETS_RUNNER_TAG
+# for `secrets`, CHECKS_RUNNER_TAG for the verification jobs. Each installation sets both as variables of its repository
+# (Settings, Actions, Variables). Runners run the job on their host, without a container image: each job installs what
+# it needs (gitleaks; Rust, uv, gitleaks and GreyCat for a verification).
+# The approved code of a fork therefore runs as the user of the runner, and can read its registration file and change
+# its profile. Requirement for a runner that takes runs of forks: one machine per job, destroyed after it (a distinct
+# job user is not enough: docs/verification.md, "Runners that serve forks"). Forgejo 17 documents no
+# `permissions` key: this file cannot narrow the job token, and sets none.
+# A fork can also change this file in its pull request (an `if: false` makes a check `skipped`), and the scripts the
+# jobs run from its own copy (scripts/ci/, scripts/platform/verify_on_platform.sh, scripts/verify.sh): read them with
+# `.forgejo/` before approving a run, and never merge while a `(pull_request)` check is `skipped`. The `(push)` checks
+# of a branch with an open pull request are `skipped` on purpose: its verification is the pull request run.
+#
+#   secrets         1 core, 1 GB: scripts/ci/leak_scan.sh, gitleaks at a pinned version checked by its checksum, over
+#                   every commit of the run that develop and main do not have, and over the messages, with the
+#                   commands of the pre-push hook. On a branch push, it also tells whether the branch has an open pull
+#                   request into develop or main (scripts/ci/open_pull_request.py).
+#   verify-…        16 cores, 32 GB (31 GB usable), one job per group of steps of scripts/verify.sh (verify.sh
+#                   --groups), in parallel, after `secrets`: scripts/platform/verify_on_platform.sh installs Rust, uv,
+#                   gitleaks and GreyCat, then runs scripts/verify.sh at the tier PLATFORM_VERIFY_LEVEL, on the group
+#                   PLATFORM_VERIFY_GROUP, in an emptied environment. A tier passes only when all these jobs pass.
+#
+# Tier: quick for a push to a branch, full for a push to develop or main and for a pull request into develop or main.
+# At the quick tier, only the groups with steps run (greycat, bridge, deploy, other). A branch with an open pull request
+# into develop or main gets its verification from the pull request run only. A tag push runs `secrets` alone. The daily
+# scheduled run is leak-scan-schedule.yml.
+# A full-tier run asks for eight runners at once: `secrets` and the seven groups.
+# No variable is passed when a run starts: the workflow has no workflow_dispatch and no inputs.
+# Details: docs/verification.md, section on the continuous integration. No value of an installation here.
+name: ci
+
+on:
+  push: {}
+  pull_request:
+    branches: [develop, main]
+
+jobs:
+  secrets:
+    name: secret scan
+    # Fail fast: without SECRETS_RUNNER_TAG or CHECKS_RUNNER_TAG (unset or empty), the jobs would wait forever for a
+    # runner. Forgejo evaluates this matrix when it creates the run: format() then fails on its text, and Forgejo
+    # creates the run as failed, with this text in its error (checked by
+    # scripts/platform/test_continuous_integration.py).
+    strategy:
+      matrix:
+        runner_tags:
+          - "${{ vars.SECRETS_RUNNER_TAG && vars.CHECKS_RUNNER_TAG && 'set' || format('{0}: {Set the repository variables SECRETS_RUNNER_TAG and CHECKS_RUNNER_TAG in Settings, Actions, Variables: the jobs choose their runners by these tags}', 'Missing runner tags') }}"
+    # A pull request from a fork runs every job, like any other pull request, once a maintainer has approved its run
+    # in the forge. No job reads a secret: the job token, read-only for a fork, is all they need. A skipped check
+    # never counts as a pass (docs/verification.md, "Pull requests from forks").
+    runs-on: ${{ vars.SECRETS_RUNNER_TAG }}
+    timeout-minutes: 15
+    outputs:
+      open_pull_request: ${{ steps.pull_requests.outputs.open }}
+    steps:
+      - name: Check out the commit
+        env:
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          EVENT_REF: ${{ github.ref }}
+          EVENT_SHA: ${{ github.sha }}
+          # the token reaches git through its environment only: never on a command line, never on the disk
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: http.extraHeader
+          GIT_CONFIG_VALUE_0: "Authorization: token ${{ github.token }}"
+          # a forge that stops answering fails the step at once: under 1 KiB/s for 60 s, git aborts the transfer
+          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
+        run: |
+          export GIT_CONFIG_GLOBAL=/dev/null
+          # a folder of this job alone: a runner that serves several jobs never shares it or removes another job's
+          work="$(mktemp -d "$HOME/ci-job.XXXXXXXX")"
+          echo "CI_WORK=$work" >> "$GITHUB_ENV"
+          checkout="$work/repository"
+          git clone --quiet --no-checkout "$SERVER_URL/$REPOSITORY.git" "$checkout"
+          git -C "$checkout" fetch --quiet origin "$EVENT_REF"
+          git -C "$checkout" checkout --quiet --detach "$EVENT_SHA"
+          git -C "$checkout" rev-parse HEAD
+
+      - name: Scan the new commits for secrets
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SHA: ${{ github.sha }}
+          EVENT_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          EVENT_BRANCH: ${{ github.event_name == 'pull_request' && github.head_ref || github.ref_type == 'branch' && github.ref_name || '' }}
+          EVENT_BASE: ${{ github.event.pull_request.merge_base || github.event.before || '' }}
+          # the script fetches develop, main and tags from the forge; the token never reaches the disk
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: http.extraHeader
+          GIT_CONFIG_VALUE_0: "Authorization: token ${{ github.token }}"
+        run: |
+          cd "$CI_WORK/repository"
+          scripts/ci/leak_scan.sh
+
+      - name: Look for an open pull request of the branch
+        id: pull_requests
+        if: github.event_name == 'push' && github.ref_type == 'branch'
+        env:
+          TOKEN: ${{ github.token }}
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          cd "$CI_WORK/repository"
+          open="$(python3 -I scripts/ci/open_pull_request.py)"
+          echo "open=$open" >> "$GITHUB_OUTPUT"
+
+      - name: Remove the folder of the job
+        if: always()
+        run: |
+          [ -z "${CI_WORK:-}" ] || rm -rf "$CI_WORK"
+
+  # The verification jobs. Each has its group fixed here, in PLATFORM_VERIFY_GROUP, and verify_on_platform.sh refuses a
+  # group that is not the one the job id names (verify-<group>). Groups with steps at both tiers run on every
+  # branch push without an open pull request; the others only at the full tier. Each `if` starts with
+  # needs.secrets.result == 'success': on Forgejo 17, a job whose `needs` did not succeed starts when its own `if`
+  # is true, as for a skipped need, so each job checks the result of `secrets` itself
+  # (docs/verification.md, "Continuous integration on Forgejo").
+  verify-greycat:
+    needs: secrets
+    if: needs.secrets.result == 'success' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && needs.secrets.outputs.open_pull_request != 'true'))
+    runs-on: ${{ vars.CHECKS_RUNNER_TAG }}
+    # On GreyCat 8.4.666 and a 16-core Linux x86_64 runner, a group takes about 8 minutes, plus the installation of the
+    # tools.
+    timeout-minutes: 60
+    steps:
+      - name: Check out the commit
+        env:
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          EVENT_REF: ${{ github.ref }}
+          EVENT_SHA: ${{ github.sha }}
+          # the token reaches git through its environment only: never on a command line, never on the disk
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: http.extraHeader
+          GIT_CONFIG_VALUE_0: "Authorization: token ${{ github.token }}"
+          # a forge that stops answering fails the step at once: under 1 KiB/s for 60 s, git aborts the transfer
+          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
+        run: |
+          export GIT_CONFIG_GLOBAL=/dev/null
+          # a folder of this job alone: a runner that serves several jobs never shares it or removes another job's
+          work="$(mktemp -d "$HOME/ci-job.XXXXXXXX")"
+          echo "CI_WORK=$work" >> "$GITHUB_ENV"
+          checkout="$work/repository"
+          git clone --quiet --no-checkout "$SERVER_URL/$REPOSITORY.git" "$checkout"
+          git -C "$checkout" fetch --quiet origin "$EVENT_REF"
+          git -C "$checkout" checkout --quiet --detach "$EVENT_SHA"
+          git -C "$checkout" rev-parse HEAD
+
+      - name: Verify
+        env:
+          PLATFORM_VERIFY_GROUP: greycat
+          PLATFORM_VERIFY_LEVEL: ${{ (github.event_name == 'pull_request' || github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main') && 'full' || 'quick' }}
+        run: |
+          cd "$CI_WORK/repository"
+          scripts/platform/verify_on_platform.sh
+
+      - name: Remove the folder of the job
+        if: always()
+        run: |
+          [ -z "${CI_WORK:-}" ] || rm -rf "$CI_WORK"
+
+  verify-tools:
+    needs: secrets
+    if: needs.secrets.result == 'success' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && needs.secrets.outputs.open_pull_request != 'true' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')))
+    runs-on: ${{ vars.CHECKS_RUNNER_TAG }}
+    timeout-minutes: 60
+    steps:
+      - name: Check out the commit
+        env:
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          EVENT_REF: ${{ github.ref }}
+          EVENT_SHA: ${{ github.sha }}
+          # the token reaches git through its environment only: never on a command line, never on the disk
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: http.extraHeader
+          GIT_CONFIG_VALUE_0: "Authorization: token ${{ github.token }}"
+          # a forge that stops answering fails the step at once: under 1 KiB/s for 60 s, git aborts the transfer
+          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
+        run: |
+          export GIT_CONFIG_GLOBAL=/dev/null
+          # a folder of this job alone: a runner that serves several jobs never shares it or removes another job's
+          work="$(mktemp -d "$HOME/ci-job.XXXXXXXX")"
+          echo "CI_WORK=$work" >> "$GITHUB_ENV"
+          checkout="$work/repository"
+          git clone --quiet --no-checkout "$SERVER_URL/$REPOSITORY.git" "$checkout"
+          git -C "$checkout" fetch --quiet origin "$EVENT_REF"
+          git -C "$checkout" checkout --quiet --detach "$EVENT_SHA"
+          git -C "$checkout" rev-parse HEAD
+
+      - name: Verify
+        env:
+          PLATFORM_VERIFY_GROUP: tools
+          PLATFORM_VERIFY_LEVEL: ${{ (github.event_name == 'pull_request' || github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main') && 'full' || 'quick' }}
+        run: |
+          cd "$CI_WORK/repository"
+          scripts/platform/verify_on_platform.sh
+
+      - name: Remove the folder of the job
+        if: always()
+        run: |
+          [ -z "${CI_WORK:-}" ] || rm -rf "$CI_WORK"
+
+  # The bridge group starts with the checks of the bridge sources, `cargo fmt --check` then
+  # `cargo clippy --all-targets -- -D warnings` (verify.sh, steps format and clippy, 10 minutes each at most), before
+  # the builds and the tests.
+  verify-bridge:
+    needs: secrets
+    if: needs.secrets.result == 'success' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && needs.secrets.outputs.open_pull_request != 'true'))
+    runs-on: ${{ vars.CHECKS_RUNNER_TAG }}
+    timeout-minutes: 60
+    steps:
+      - name: Check out the commit
+        env:
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          EVENT_REF: ${{ github.ref }}
+          EVENT_SHA: ${{ github.sha }}
+          # the token reaches git through its environment only: never on a command line, never on the disk
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: http.extraHeader
+          GIT_CONFIG_VALUE_0: "Authorization: token ${{ github.token }}"
+          # a forge that stops answering fails the step at once: under 1 KiB/s for 60 s, git aborts the transfer
+          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
+        run: |
+          export GIT_CONFIG_GLOBAL=/dev/null
+          # a folder of this job alone: a runner that serves several jobs never shares it or removes another job's
+          work="$(mktemp -d "$HOME/ci-job.XXXXXXXX")"
+          echo "CI_WORK=$work" >> "$GITHUB_ENV"
+          checkout="$work/repository"
+          git clone --quiet --no-checkout "$SERVER_URL/$REPOSITORY.git" "$checkout"
+          git -C "$checkout" fetch --quiet origin "$EVENT_REF"
+          git -C "$checkout" checkout --quiet --detach "$EVENT_SHA"
+          git -C "$checkout" rev-parse HEAD
+
+      - name: Verify
+        env:
+          PLATFORM_VERIFY_GROUP: bridge
+          PLATFORM_VERIFY_LEVEL: ${{ (github.event_name == 'pull_request' || github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main') && 'full' || 'quick' }}
+        run: |
+          cd "$CI_WORK/repository"
+          scripts/platform/verify_on_platform.sh
+
+      - name: Remove the folder of the job
+        if: always()
+        run: |
+          [ -z "${CI_WORK:-}" ] || rm -rf "$CI_WORK"
+
+  # The integration tests of the bridge and the W3C conformance runs, at the full tier only: the longest suites that
+  # start GreyCat and the bridge (the smoke test, which starts them too, stays in verify-bridge). The first step of the
+  # group builds the bridge.
+  verify-bridge-stack:
+    needs: secrets
+    if: needs.secrets.result == 'success' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && needs.secrets.outputs.open_pull_request != 'true' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')))
+    runs-on: ${{ vars.CHECKS_RUNNER_TAG }}
+    timeout-minutes: 60
+    steps:
+      - name: Check out the commit
+        env:
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          EVENT_REF: ${{ github.ref }}
+          EVENT_SHA: ${{ github.sha }}
+          # the token reaches git through its environment only: never on a command line, never on the disk
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: http.extraHeader
+          GIT_CONFIG_VALUE_0: "Authorization: token ${{ github.token }}"
+          # a forge that stops answering fails the step at once: under 1 KiB/s for 60 s, git aborts the transfer
+          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
+        run: |
+          export GIT_CONFIG_GLOBAL=/dev/null
+          # a folder of this job alone: a runner that serves several jobs never shares it or removes another job's
+          work="$(mktemp -d "$HOME/ci-job.XXXXXXXX")"
+          echo "CI_WORK=$work" >> "$GITHUB_ENV"
+          checkout="$work/repository"
+          git clone --quiet --no-checkout "$SERVER_URL/$REPOSITORY.git" "$checkout"
+          git -C "$checkout" fetch --quiet origin "$EVENT_REF"
+          git -C "$checkout" checkout --quiet --detach "$EVENT_SHA"
+          git -C "$checkout" rev-parse HEAD
+
+      - name: Verify
+        env:
+          PLATFORM_VERIFY_GROUP: bridge-stack
+          PLATFORM_VERIFY_LEVEL: ${{ (github.event_name == 'pull_request' || github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main') && 'full' || 'quick' }}
+        run: |
+          cd "$CI_WORK/repository"
+          scripts/platform/verify_on_platform.sh
+
+      - name: Remove the folder of the job
+        if: always()
+        run: |
+          [ -z "${CI_WORK:-}" ] || rm -rf "$CI_WORK"
+
+  verify-bridge-debug:
+    needs: secrets
+    if: needs.secrets.result == 'success' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && needs.secrets.outputs.open_pull_request != 'true' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')))
+    runs-on: ${{ vars.CHECKS_RUNNER_TAG }}
+    timeout-minutes: 60
+    steps:
+      - name: Check out the commit
+        env:
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          EVENT_REF: ${{ github.ref }}
+          EVENT_SHA: ${{ github.sha }}
+          # the token reaches git through its environment only: never on a command line, never on the disk
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: http.extraHeader
+          GIT_CONFIG_VALUE_0: "Authorization: token ${{ github.token }}"
+          # a forge that stops answering fails the step at once: under 1 KiB/s for 60 s, git aborts the transfer
+          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
+        run: |
+          export GIT_CONFIG_GLOBAL=/dev/null
+          # a folder of this job alone: a runner that serves several jobs never shares it or removes another job's
+          work="$(mktemp -d "$HOME/ci-job.XXXXXXXX")"
+          echo "CI_WORK=$work" >> "$GITHUB_ENV"
+          checkout="$work/repository"
+          git clone --quiet --no-checkout "$SERVER_URL/$REPOSITORY.git" "$checkout"
+          git -C "$checkout" fetch --quiet origin "$EVENT_REF"
+          git -C "$checkout" checkout --quiet --detach "$EVENT_SHA"
+          git -C "$checkout" rev-parse HEAD
+
+      - name: Verify
+        env:
+          PLATFORM_VERIFY_GROUP: bridge-debug
+          PLATFORM_VERIFY_LEVEL: ${{ (github.event_name == 'pull_request' || github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main') && 'full' || 'quick' }}
+        run: |
+          cd "$CI_WORK/repository"
+          scripts/platform/verify_on_platform.sh
+
+      - name: Remove the folder of the job
+        if: always()
+        run: |
+          [ -z "${CI_WORK:-}" ] || rm -rf "$CI_WORK"
+
+  # The OpenTofu modules and the examples: the tests of their scripts and `tofu test`, with simulated providers. Nothing
+  # reaches Clever Cloud.
+  verify-deploy:
+    needs: secrets
+    if: needs.secrets.result == 'success' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && needs.secrets.outputs.open_pull_request != 'true'))
+    runs-on: ${{ vars.CHECKS_RUNNER_TAG }}
+    timeout-minutes: 60
+    steps:
+      - name: Check out the commit
+        env:
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          EVENT_REF: ${{ github.ref }}
+          EVENT_SHA: ${{ github.sha }}
+          # the token reaches git through its environment only: never on a command line, never on the disk
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: http.extraHeader
+          GIT_CONFIG_VALUE_0: "Authorization: token ${{ github.token }}"
+          # a forge that stops answering fails the step at once: under 1 KiB/s for 60 s, git aborts the transfer
+          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
+        run: |
+          export GIT_CONFIG_GLOBAL=/dev/null
+          # a folder of this job alone: a runner that serves several jobs never shares it or removes another job's
+          work="$(mktemp -d "$HOME/ci-job.XXXXXXXX")"
+          echo "CI_WORK=$work" >> "$GITHUB_ENV"
+          checkout="$work/repository"
+          git clone --quiet --no-checkout "$SERVER_URL/$REPOSITORY.git" "$checkout"
+          git -C "$checkout" fetch --quiet origin "$EVENT_REF"
+          git -C "$checkout" checkout --quiet --detach "$EVENT_SHA"
+          git -C "$checkout" rev-parse HEAD
+
+      - name: Verify
+        env:
+          PLATFORM_VERIFY_GROUP: deploy
+          PLATFORM_VERIFY_LEVEL: ${{ (github.event_name == 'pull_request' || github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main') && 'full' || 'quick' }}
+        run: |
+          cd "$CI_WORK/repository"
+          scripts/platform/verify_on_platform.sh
+
+      - name: Remove the folder of the job
+        if: always()
+        run: |
+          [ -z "${CI_WORK:-}" ] || rm -rf "$CI_WORK"
+
+  verify-other:
+    needs: secrets
+    if: needs.secrets.result == 'success' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && needs.secrets.outputs.open_pull_request != 'true'))
+    runs-on: ${{ vars.CHECKS_RUNNER_TAG }}
+    timeout-minutes: 60
+    steps:
+      - name: Check out the commit
+        env:
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          EVENT_REF: ${{ github.ref }}
+          EVENT_SHA: ${{ github.sha }}
+          # the token reaches git through its environment only: never on a command line, never on the disk
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: http.extraHeader
+          GIT_CONFIG_VALUE_0: "Authorization: token ${{ github.token }}"
+          # a forge that stops answering fails the step at once: under 1 KiB/s for 60 s, git aborts the transfer
+          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
+        run: |
+          export GIT_CONFIG_GLOBAL=/dev/null
+          # a folder of this job alone: a runner that serves several jobs never shares it or removes another job's
+          work="$(mktemp -d "$HOME/ci-job.XXXXXXXX")"
+          echo "CI_WORK=$work" >> "$GITHUB_ENV"
+          checkout="$work/repository"
+          git clone --quiet --no-checkout "$SERVER_URL/$REPOSITORY.git" "$checkout"
+          git -C "$checkout" fetch --quiet origin "$EVENT_REF"
+          git -C "$checkout" checkout --quiet --detach "$EVENT_SHA"
+          git -C "$checkout" rev-parse HEAD
+
+      - name: Verify
+        env:
+          PLATFORM_VERIFY_GROUP: other
+          PLATFORM_VERIFY_LEVEL: ${{ (github.event_name == 'pull_request' || github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main') && 'full' || 'quick' }}
+        run: |
+          cd "$CI_WORK/repository"
+          scripts/platform/verify_on_platform.sh
+
+      - name: Remove the folder of the job
+        if: always()
+        run: |
+          [ -z "${CI_WORK:-}" ] || rm -rf "$CI_WORK"

@@ -1,0 +1,3446 @@
+/// RDF graph model: one node per resource, whatever its position in a triple.
+///
+/// - A resource (IRI or blank node) is a `Resource` node, found by its term in the graph dictionary.
+///   Subject, predicate and object are positions in a triple, not kinds of node: the same node can
+///   hold the three.
+/// - A triple whose object is a literal is a `Value` kept by its subject. A long literal lives in
+///   its own `Content` node, cut into `Piece` nodes when it is longer than a piece.
+/// - A resource keeps its first `Resource::VALUES_INLINE` literals itself, the next ones in pages of its own
+///   (`ValuePage`). A term longer than `Resource::TERM_INLINE` bytes lives in a `Content` node.
+/// - A triple whose object is a resource is a `Link`: two references, the predicate node and the
+///   other end. It is written twice, as an outgoing link of the subject and as an incoming link of
+///   the object, so that it can be read from both ends.
+/// - Links are kept inside the resource up to `link_threshold` links per direction (`Resource::LINKS_INLINE` at
+///   most), then in a `nodeList` of their own, where adding a link only rewrites the last block of the list.
+///   A threshold of 0 always uses the list.
+/// - Why every node stays small: GreyCat 8.4 keeps the `node<T>` of one type created since it started in shared blocks
+///   of 128 nodes, and writes such a block again, whole, whenever one of its nodes is created or changed. The old copy
+///   of a block larger than about 4 MB is never given back, neither at rest, nor after a restart, nor by
+///   `Runtime::defrag` (on GreyCat 8.4.666, 15 literals of 512 KiB in their own nodes, then 10 literals of
+///   600 bytes, leave 83 MB of storage for 8 MB of data). The engine therefore keeps every node under a few kilobytes:
+///   a long text in pieces of `Piece::SIZE` bytes, a literal kept in a value under `Graph::inline_max` bytes, a few
+///   literals and links in a resource, a page of literals under `ValuePage::BYTES` bytes. GreyCat counts the size
+///   of a `String` in bytes.
+/// - Receiving and tidying are two steps. Receiving a triple writes what belongs to its subject:
+///   its literals and its outgoing links, which arrive grouped when the source is sorted by subject.
+///   The incoming link of the object is only queued. Tidying writes the queued incoming links later,
+///   one district at a time: resources are numbered in creation order, a district is a range of
+///   these numbers, and each district has its own queue. Resources created together are stored
+///   together, so tidying a district rewrites its blocks once, with every link that reaches them.
+///   Writing incoming links as they come would touch blocks all over the storage for each batch.
+/// - The dictionary is keyed by a number, a hash of the term (`term_hash`). GreyCat keeps a
+///   dictionary keyed by a text in the order of a hash of its own, which nothing outside can follow;
+///   one keyed by a number is kept in the order of the numbers, so a bulk load that sorts its terms
+///   by hash writes it from front to back. An entry also holds a second, independent hash of its
+///   term (`check`): a term is found when both agree. Two terms with the same first hash are a
+///   collision: the second goes to a small dictionary keyed by its second hash, `twins`, its term in its resource.
+///   No table is keyed by a text a client chooses: the first hash is public, and names of the same first hash are
+///   found offline (60 bits: about 2^30 hashes give a pair). Keyed by their text, such pairs would fill
+///   a leaf rewritten whole, never given back (see below).
+///   Two different terms that agree on both hashes, 120 bits in all, would be taken for one: the
+///   odds are those other triple stores accept when they identify a term by its hash. A term that meets the second
+///   hash of a twin whose term differs is refused, whole: nothing of the write is kept (`Graph::TWINS_MET`).
+/// - The dictionary follows the two-step rule too. Receiving a new term writes it in a small waiting
+///   dictionary, `recent`; the main one, `terms`, is only read. Tidying moves the waiting terms
+///   into the main dictionary by slices taken in hash order, so each slice rewrites one stretch of
+///   the main dictionary. A term is looked for in both.
+///
+/// The key of a resource is its term, or a folded form of it when the graph asks for one (`KeyMode`).
+///
+/// What is indexed: a resource by its term, the links leaving a resource, the links reaching it,
+/// the subjects that use a predicate (`predicate_index`), and the subjects that hold a literal
+/// (`value_hashes`, by a hash of the predicate and of the whole literal together: a literal such as
+/// "France"@fr is held by very many subjects, far fewer for one predicate). The last two give
+/// subjects, not triples:
+/// reading goes on to each subject and keeps what really matches. Removing a triple leaves them as
+/// they are, so they may list a subject that no longer matches: it is noted as a ghost. Adding the
+/// triple again takes the ghost back instead of listing the subject twice: a list never holds a
+/// subject twice.
+///
+/// A search is read page by page with a cursor: where the walk stopped, in the list it follows.
+/// The next page starts there, without reading again what was already given.
+///
+/// A graph is named `default`, or by an IRI in canonical form. A plain name `x` stands for
+/// `<urn:graph:x>`.
+///
+/// The graphs are found by a number, a hash of their name (`Graph::name_hash`), as resources are by `term_hash`. The
+/// name lives in the node of the graph. A leaf of a `nodeIndex` holds about a thousand keys, and GreyCat 8.4 writes the
+/// whole leaf again at each key added or removed: keyed by the names themselves, a thousand names of 4 096 bytes would
+/// make a leaf of 4 MB, rewritten at each creation, emptying or removal of a graph, by any account, and its old copies
+/// are not given back (on GreyCat 8.4.666, 987 graphs, then 10 CLEAR GRAPH of another account, keep 75 to 110 MB after
+/// a restart). Keyed by a number, a leaf holds a thousand numbers and references, whatever the length of the names.
+/// Two names with the same hash are a collision: the second goes to a small table keyed by its second hash,
+/// `graph_twins`, as a term goes to `twins`. The name in the node tells them apart. A name that meets both hashes of a
+/// stored one is refused.
+///
+/// The number of graphs has a bound (`TRIPLESTORE_GRAPHS_MAX`, `Graph::graphs_max`): what reads every graph (the list
+/// of the graphs, `GRAPH ?g`, the union, `CLEAR ALL`) reads one node per graph. A graph named by a request is found by
+/// its hash, whatever the number of graphs. The background tasks follow small tables of the graphs that have work
+/// (`settle_work`, `file_work`, `words_work`), never the list of all graphs.
+
+/// The graphs, by `Graph::name_hash` of their name.
+var graph_keys: nodeIndex<int, node<Graph>>;
+/// The graphs whose name has the same first hash as the name of another graph, by the second hash of their name
+/// (`Graph::name_check`). Empty unless two names meet on 60 bits.
+var graph_twins: nodeIndex<int, node<Graph>>;
+/// The graphs that may have waiting terms to move (`Graph.recent`), queued incoming links to write (`Graph.pending`),
+/// text values to list in the word index (`Graph.word_queue`). A write that gives a graph such work notes it here,
+/// in its own transaction (`Graph.noted`); the background task takes it out once it finds the graph without work of
+/// that kind, or no longer stored. Keyed by the node of the graph: a number, whatever its name.
+var settle_work: nodeIndex<node<Graph>, bool>;
+var file_work: nodeIndex<node<Graph>, bool>;
+var words_work: nodeIndex<node<Graph>, bool>;
+/// Where the slow sweep of the graphs stopped (`Graph::sweep_work`): the next key to read, below `Graph::SWEEP_TWINS`
+/// in `graph_keys`, from it (the key plus `SWEEP_TWINS`) in `graph_twins`. A write that meets a turn taking its graph
+/// out of a table may leave its work out of it (`noted`); the sweep puts it back.
+var work_swept: node<int?>;
+/// The graphs with a loose key (`KeyMode`): the bridge refuses a token that hides predicates and may read one
+/// (`sparql_api::loose_graphs`). Written when such a graph is created, taken out when it is removed.
+var loose_keys: nodeIndex<node<Graph>, bool>;
+/// The rate of creations of graphs of the writers without the permission `load` (`Graph::creation_taken`,
+/// `TRIPLESTORE_GRAPH_CREATIONS_PER_MINUTE`): what is left of it, and when it was counted. Written by each creation, in its
+/// transaction: a refused write takes nothing from it.
+var creation_budget: node<CreationBudget?>;
+
+/// What is left of the rate of creations of graphs (`creation_budget`).
+type CreationBudget {
+    /// The creations left, a part of a creation included.
+    left: float;
+    /// When `left` was counted, in milliseconds since 1970.
+    at_ms: int;
+}
+
+/// How the key of a resource is derived from its term. The term itself is stored unchanged.
+enum KeyMode {
+    /// The term as it is: two IRIs are the same resource only when identical character by character,
+    /// as RDF and SPARQL define it.
+    exact;
+    /// Scheme and host in lowercase: <HTTP://Fr.Example.ORG/x> and <http://fr.example.org/x> are one resource.
+    host_lowercase;
+    /// Unicode compatibility decomposition and case folding of the whole term: case and the way an
+    /// accent is encoded are ignored. Two resources that differ by case only become one.
+    folded;
+}
+
+/// A link between two resources: the predicate, and the other end.
+/// In `out` the other end is the object; in `in` it is the subject.
+type Link {
+    predicate: node<Resource>;
+    target: node<Resource>;
+}
+
+/// An incoming link waiting to be written on its target.
+type PendingLink {
+    predicate: node<Resource>;
+    target: node<Resource>;
+    source: node<Resource>;
+}
+
+/// What the graph dictionary holds for a term: the resource, and its creation number, which gives
+/// its district without reading the resource.
+type Entry {
+    n: node<Resource>;
+    seq: int;
+    /// second hash of the term, `Graph::term_check`
+    check: int;
+}
+
+/// A large literal, or a long term, in a node of its own: in `text` when it holds in one piece (`Piece::SIZE` bytes),
+/// else cut into pieces, in order, in `pieces`.
+type Content {
+    text: String?;
+    pieces: nodeList<node<Piece>>?;
+
+    /// The content of `text`: the text itself up to `Piece::SIZE` bytes, its pieces beyond. A piece ends on a whole
+    /// character: GreyCat counts and cuts a `String` in bytes.
+    static fn of(text: String): node<Content> {
+        if (text.size() <= Piece::SIZE) {
+            return node<Content> { Content { text: text, pieces: null } };
+        }
+        var pieces = nodeList<node<Piece>> {};
+        var from = 0;
+        // bounded: one piece per `Piece::SIZE` bytes, less three at most, of a text already received whole
+        while (from < text.size()) {
+            var to = from + Piece::SIZE;
+            if (to >= text.size()) {
+                to = text.size();
+            } else {
+                to = Content::boundary(text, to);
+            }
+            pieces.add(node<Piece> { Piece { text: text.slice(from, to) } });
+            from = to;
+        }
+        return node<Content> { Content { text: null, pieces: pieces } };
+    }
+
+    /// The start of the character that holds the byte `cut` of `text`, a valid UTF-8 string, `cut` inside it. GreyCat
+    /// reads U+FFFD at a byte that continues a character: the byte starts a character when it reads otherwise, or
+    /// when it starts a real U+FFFD (three bytes, EF BF BD). A character has four bytes at most.
+    static fn boundary(text: String, cut: int): int {
+        var i = cut;
+        // bounded: three bytes in a row at most within a character
+        while (i > 0 && (text.get(i) as int) == 65533 && text.slice(i, i + 3) != "\uFFFD") {
+            i--;
+        }
+        return i;
+    }
+
+    fn get(): String {
+        var t = this.text;
+        if (t != null) {
+            return t;
+        }
+        var b = Buffer {};
+        // bounded: the pieces of a text written whole by a single write
+        for (_, p in this.pieces!!) {
+            b.add(p.resolve().text);
+        }
+        return b.toString();
+    }
+}
+
+/// A piece of a long text (`Content`): `SIZE` bytes at most, and a whole number of characters. 128 pieces of one
+/// block of GreyCat make 128 KiB at most.
+type Piece {
+    text: String;
+
+    static SIZE: int = 1024;
+}
+
+/// A literal of a resource, in canonical N-Triples form: "text", "text"@lang or "text"^^<datatype>.
+type Value {
+    predicate: node<Resource>;
+    text: String?;
+    content: node<Content>?;
+
+    fn get(): String {
+        var t = this.text;
+        if (t != null) {
+            return t;
+        }
+        return this.content!!.resolve().get();
+    }
+
+    /// What the value weighs in a page (`ValuePage.bytes`): its text kept in the value, and a few bytes for the
+    /// predicate and the reference to its content.
+    fn weight(): int {
+        return (this.text?.size() ?? 0) + 16;
+    }
+}
+
+/// Literals of a resource beyond the ones it keeps itself (`Resource::VALUES_INLINE`), in order: `VALUES` literals and
+/// `BYTES` bytes at most (`Value::weight`), each one under `Graph::inline_max` bytes or in its content.
+type ValuePage {
+    values: Array<Value>;
+    bytes: int;
+
+    static VALUES: int = 64;
+    static BYTES: int = 4096;
+}
+
+@volatile
+type TripleRow {
+    g: String;
+    s: String;
+    p: String;
+    o: String;
+}
+
+/// A subject listed in the predicate index that no longer uses the predicate.
+type GhostPredicate {
+    s: node<Resource>;
+    p: node<Resource>;
+}
+
+/// A subject listed in the value index under a hash it no longer holds.
+type GhostValue {
+    s: node<Resource>;
+    h: int;
+}
+
+/// A (subject, word) pair the background indexing has listed in the word index: `s` is listed under the word whose
+/// key is `h` (`Words::key`). The index never loses an entry, and a subject is listed by the background indexing once
+/// at most under a word, whatever the texts that bring the word and the removals between them.
+type ListedText {
+    s: node<Resource>;
+    h: int;
+}
+
+/// A text value added one by one and not yet listed in the word index: its subject, its predicate, its text kept
+/// where the value keeps it (`Value`), its language, and, for a short text, the words the write already cut to check
+/// their ceiling. Waits in `Graph.word_queue` until the background indexing lists it (`Graph.index_queued`); a word
+/// search reads it directly meanwhile (`Graph.search_until`).
+type QueuedText {
+    s: node<Resource>;
+    p: node<Resource>;
+    text: String?;
+    content: node<Content>?;
+    /// the language of the literal, as a search compares it (`Words::lang`)
+    lang: String;
+    /// The words of the literal (`Words::of`), each between two spaces, when this string is shorter than
+    /// `Graph::inline_max(content_min)` bytes; null otherwise, and the text is cut again when it is read. The ceiling is
+    /// on the words, not on the text: a long text of few distinct words keeps them. Long words kept in the queue would make each turn of the
+    /// background indexing rewrite the blocks of the queue that hold them, and a node of their own would stay in the
+    /// storage for ever (GreyCat frees no node).
+    words: String?;
+
+    fn get(): String {
+        var t = this.text;
+        if (t != null) {
+            return t;
+        }
+        return this.content!!.resolve().get();
+    }
+}
+
+/// The clock of a request: its deadline, when it has one, and the longest time spent between two readings. The
+/// engine and the graph reads share the same clock: what the graph reads during a long search counts in the
+/// engine's measure (`SpLimits.silence`).
+@volatile
+type Clock {
+    deadline: time?;
+    /// when the clock was last read, in milliseconds
+    at_ms: int;
+    /// the longest time spent between two readings, in milliseconds
+    gap: int;
+    /// what a request stopped at its deadline says, when it is not the deadline of a SPARQL query
+    late: String?;
+    /// how many times the clock was read: the measure of a request's work, which the tests compare without a stopwatch
+    reads: int?;
+
+    static fn until(deadline: time?): Clock {
+        return Clock { deadline: deadline, at_ms: time::now().to(DurationUnit::milliseconds), gap: 0, late: null };
+    }
+
+    /// A clock whose deadline, once passed, stops the request with this message.
+    static fn until_saying(deadline: time?, late: String): Clock {
+        return Clock { deadline: deadline, at_ms: time::now().to(DurationUnit::milliseconds), gap: 0, late: late };
+    }
+
+    /// Reads the clock, and stops the request when its deadline has passed.
+    fn read() {
+        this.reads = (this.reads ?? 0) + 1;
+        var deadline = this.deadline;
+        if (deadline != null) {
+            var now = time::now();
+            var at_ms = now.to(DurationUnit::milliseconds);
+            if (at_ms - this.at_ms > this.gap) {
+                this.gap = at_ms - this.at_ms;
+            }
+            this.at_ms = at_ms;
+            if (now > deadline) {
+                var late = this.late;
+                if (late != null) {
+                    throw late;
+                }
+                throw "execution: deadline exceeded: the query ran longer than TRIPLESTORE_QUERY_TIMEOUT_SECONDS";
+            }
+        }
+    }
+
+    /// The longest time spent without reading the clock, up to now.
+    fn silence(): int {
+        var since = time::now().to(DurationUnit::milliseconds) - this.at_ms;
+        if (since > this.gap) {
+            return since;
+        }
+        return this.gap;
+    }
+}
+
+/// Collects one page of matches. `accept` returns false once the page is full, to stop the walk.
+/// A walk follows a list, element by element, and tells where it is with `at`: a phase (which list)
+/// and a position in it. When the page is full, the place of the first match left out is kept:
+/// its phase, its position, and how many matches of that element were already given.
+@volatile
+type MatchCollector {
+    graph: String;
+    skip: int;
+    limit: int;
+    rows: Array<TripleRow>;
+    more: bool;
+    phase: int;
+    pos: int;
+    /// matches met in the current element, given or skipped
+    seen: int;
+    next_phase: int;
+    next_pos: int;
+    next_inner: int;
+    /// The reader's deadline, when it has one: a large offset skips as many triples without returning one, and the
+    /// clock is read every 4,096 triples skipped.
+    clock: Clock?;
+    /// how many list elements the read has gone past, for the clock: a list about to be read counts whole
+    read: int;
+    /// the weight of the page's rows, in bytes
+    held: int;
+    /// What the reads of the query have loaded from storage, when the engine counts it (`ReadLedger`); null
+    /// otherwise, and nothing is counted. Set by `counted`.
+    ledger: ReadLedger?;
+    /// the blocks the ledger held when the page began
+    blocks_from: int;
+
+    /// The most bytes a page holds, on top of its first row.
+    static PAGE_BYTES: int = 4194304;
+    /// The most blocks of storage a page loads, on top of those of its first row, when the reads are counted: the
+    /// engine charges them to the budget of the query between pages, so it refuses a query in steps of 256 blocks
+    /// (128 MiB counted), not of a page of 10,000 rows (up to 2 GB).
+    static PAGE_BLOCKS: int = 256;
+
+    /// Counts an element whose reading costs according to a size (the hash of a long value, computed again for each
+    /// predicate of the graph), and reads the deadline when the count passes 4,096.
+    fn weigh(bytes: int) {
+        var before = this.read;
+        this.read = before + 1 + bytes / 128;
+        if (this.read / 4096 != before / 4096) {
+            Graph::late(this.clock, 0, 1);
+        }
+    }
+
+    static fn new(graph: String, skip: int, limit: int): MatchCollector {
+        return MatchCollector {
+            graph: graph, skip: skip, limit: limit, rows: Array<TripleRow> {}, more: false,
+            phase: 0, pos: 0, seen: 0, next_phase: 0, next_pos: 0, next_inner: 0, clock: null, read: 0, held: 0, ledger: null,
+            blocks_from: 0,
+        };
+    }
+
+    /// Counts what the page loads in `ledger`, from now on.
+    fn counted(ledger: ReadLedger?) {
+        this.ledger = ledger;
+        this.blocks_from = ledger?.loaded ?? 0;
+    }
+
+    /// The resource of `n`, counted in the ledger the first time the query loads it.
+    fn load(n: node<Resource>): Resource {
+        var ledger = this.ledger;
+        if (ledger == null) {
+            return n.resolve();
+        }
+        return ledger.resource(n);
+    }
+
+    /// `count` entries of the dictionary walked: counted on each walk.
+    fn walked(count: int) {
+        var ledger = this.ledger;
+        if (ledger != null) {
+            ledger.elements = ledger.elements + count;
+        }
+    }
+
+    /// The list `list` walked up to the place `extent` (`ReadLedger.reach`).
+    fn reach(list: any, extent: int) {
+        var ledger = this.ledger;
+        if (ledger != null) {
+            ledger.reach(list, extent);
+        }
+    }
+
+    /// The pages of literals of `r` read (`Resource.all_values`).
+    fn paged(r: Resource) {
+        var ledger = this.ledger;
+        if (ledger != null) {
+            ledger.paged(r);
+        }
+    }
+
+    /// The text of `v`, its content counted when it is kept in a node of its own (`ReadLedger.content`).
+    fn text(v: Value): String {
+        var t = v.text;
+        if (t != null) {
+            return t;
+        }
+        var ledger = this.ledger;
+        if (ledger != null) {
+            return ledger.content(v.content!!).get();
+        }
+        return v.get();
+    }
+
+    /// The walk enters an element of the list it follows.
+    fn at(phase: int, pos: int) {
+        this.phase = phase;
+        this.pos = pos;
+        this.seen = 0;
+    }
+
+    /// Counts a list element read, returned or not, and reads the deadline every 4,096: a long list where nothing
+    /// matches is thus read under the clock.
+    fn pass() {
+        this.read = this.read + 1;
+        if (this.read % 4096 == 0) {
+            Graph::late(this.clock, 0, 1);
+        }
+    }
+
+    /// Counts in one go the elements of a list about to be read, and reads the deadline when the count passes a
+    /// multiple of 4,096: one call per list, not one per element, which would cost every ordinary read.
+    fn passes(count: int) {
+        var before = this.read;
+        this.read = before + count;
+        if (this.read / 4096 != before / 4096) {
+            Graph::late(this.clock, 0, 1);
+        }
+    }
+
+    fn accept(s: String, p: String, o: String): bool {
+        this.seen = this.seen + 1;
+        if (this.skip > 0) {
+            this.skip = this.skip - 1;
+            Graph::late(this.clock, this.skip, 4096);
+            return true;
+        }
+        var heavy = this.held >= MatchCollector::PAGE_BYTES || (this.ledger != null && this.ledger!!.loaded - this.blocks_from >= MatchCollector::PAGE_BLOCKS);
+        if (this.rows.size() >= this.limit || (heavy && this.rows.size() > 0)) {
+            // a page is also full by its weight, or by the blocks it loaded: the reader counts it page after page, and
+            // never holds more than one page beyond its budget
+            this.more = true;
+            this.next_phase = this.phase;
+            this.next_pos = this.pos;
+            this.next_inner = this.seen - 1;
+            return false;
+        }
+        this.rows.add(TripleRow { g: this.graph, s: s, p: p, o: o });
+        this.held = this.held + s.size() + p.size() + o.size();
+        return true;
+    }
+}
+
+/// What the reads of one query have loaded from storage, each part counted once: GreyCat keeps what a task loads in
+/// the cache of its worker until the task ends, so reading the same node again loads nothing more. The engine charges
+/// the totals to the memory budget of the query (`SpLimits.load`).
+///
+/// GreyCat stores the nodes of one type in blocks of 128, in the order they are created, and loads a whole block to
+/// read one of its nodes: one resource read among many costs the cache a whole block, while 128 resources created one
+/// after the other cost the same block (the identifier of a node gives its block). The ledger therefore counts
+/// blocks, not nodes:
+/// - the block of each resource loaded whole: a subject given by a list, the object of a link returned, the source of
+///   an incoming link, the subject or the object a read starts from;
+/// - the block of each page of literals of a subject (all read at once by `Resource.all_values`);
+/// - the block of each literal kept in a node of its own, and of its pieces, when a read takes its text;
+/// - the block of each list a read walks (outgoing or incoming links, pages, an index, a queue).
+/// It counts each list once more (`lists`): its leaves lie in blocks the identifiers do not show, counted 12 KiB a
+/// list (`SpLimits::READ_LIST`). And it counts the elements of each list up to the furthest place a read reached
+/// (a place, not a count: a hole left by a removal counts as an element).
+/// Not counted: the resources of predicates, and the nodes of the dictionary a term is looked up in. On French DBpedia
+/// they lie within the cache misses beyond the blocks and lists counted (docs/measurements.md, "French DBpedia").
+/// Each entry of the tables below counts as a key (`SpLimits::KEY`): the ledger itself takes memory.
+@volatile
+type ReadLedger {
+    blocks: Map<int, bool>;
+    /// how far each list was walked, a place, by the identifier of the list
+    furthest: Map<int, int>;
+    /// blocks counted
+    loaded: int;
+    /// lists walked
+    lists: int;
+    /// elements of lists
+    elements: int;
+    /// entries of the two tables
+    entries: int;
+
+    /// The identifiers of the nodes of one block: GreyCat 8.4 numbers the 128 nodes of a block within 4,096
+    /// identifiers (checked by `read_weight_test`).
+    static BLOCK_IDS: int = 4096;
+
+    static fn new(): ReadLedger {
+        return ReadLedger { blocks: Map<int, bool> {}, furthest: Map<int, int> {}, loaded: 0, lists: 0, elements: 0, entries: 0 };
+    }
+
+    /// The identifier of a node or of a node list.
+    static fn id(stored: any): int {
+        return stored as int;
+    }
+
+    /// The block of the node or node list `stored`, counted the first time.
+    fn block(stored: any) {
+        var b = ReadLedger::id(stored) / ReadLedger::BLOCK_IDS;
+        if (this.blocks.get(b) == null) {
+            this.blocks.set(b, true);
+            this.loaded = this.loaded + 1;
+            this.entries = this.entries + 1;
+        }
+    }
+
+    /// The resource of `n`, its block counted the first time.
+    fn resource(n: node<Resource>): Resource {
+        this.block(n);
+        return n.resolve();
+    }
+
+    /// The list `list` walked up to the place `extent`: the list and its block the first time, then the elements
+    /// beyond the furthest place an earlier read reached. Returns true the first time.
+    fn reach(list: any, extent: int): bool {
+        var id = ReadLedger::id(list);
+        var before = this.furthest.get(id) ?? -1;
+        var first = before < 0;
+        if (first) {
+            this.entries = this.entries + 1;
+            this.lists = this.lists + 1;
+            this.block(list);
+            before = 0;
+        }
+        if (first || extent > before) {
+            this.furthest.set(id, extent);
+        }
+        if (extent > before) {
+            this.elements = this.elements + extent - before;
+        }
+        return first;
+    }
+
+    /// The pages of literals of `r`, read whole: the list and the block of each page, the first time.
+    fn paged(r: Resource) {
+        var pages = r.value_pages;
+        if (pages != null && this.reach(pages, 0)) {
+            // counted: the pages of one subject, all read by `Resource.all_values` just before
+            for (_, page in pages) {
+                this.block(page);
+            }
+        }
+    }
+
+    /// The content of a literal kept in a node of its own, `n`: its block, and the list and blocks of its pieces, the
+    /// first time.
+    fn content(n: node<Content>): Content {
+        this.block(n);
+        var c = n.resolve();
+        var pieces = c.pieces;
+        if (pieces != null && this.reach(pieces, pieces.size())) {
+            // counted: the pieces of one literal, all read by `Content.get` just after
+            for (_, piece in pieces) {
+                this.block(piece);
+            }
+        }
+        return c;
+    }
+}
+
+/// What the subject being loaded already holds, kept in memory for the time of one transaction.
+/// Looking for a duplicate by reading the list of the subject is fine for a few links, and
+/// quadratic for a subject with hundreds of thousands of them. Triples arrive grouped by subject:
+/// the lists of a large subject are read once into this cache, then each triple is one lookup.
+@volatile
+type SubjectCache {
+    subject: node<Resource>?;
+    /// predicate -> objects, read only when a duplicate has to be looked for (`fill`)
+    links: Map<node<Resource>, Map<node<Resource>, bool>>;
+    /// predicate -> literals, the same
+    values: Map<node<Resource>, Map<String, bool>>;
+    /// the predicates the subject uses: read first, alone (`prepare`). One pass, no text read.
+    predicates: Map<node<Resource>, bool>;
+    /// true once `links` and `values` hold everything the subject holds
+    full: bool;
+
+    /// Lists shorter than this are read directly.
+    static MIN: int = 64;
+    /// How many elements of a list are read between two readings of the clock of the request.
+    static CLOCK_EVERY: int = 16384;
+
+    static fn new(): SubjectCache {
+        return SubjectCache {
+            subject: null,
+            links: Map<node<Resource>, Map<node<Resource>, bool>> {},
+            values: Map<node<Resource>, Map<String, bool>> {},
+            predicates: Map<node<Resource>, bool> {},
+            full: false,
+        };
+    }
+
+    /// Makes the cache serve `n`: the predicates it uses are read, once. The literals and links themselves
+    /// are only read if a triple may be a duplicate (`fill`): most triples added are new, and the value index
+    /// reports it without reading the subject.
+    fn prepare(n: node<Resource>, r: Resource, clock: Clock?) {
+        if (this.subject == n) {
+            return;
+        }
+        this.subject = n;
+        this.links = Map<node<Resource>, Map<node<Resource>, bool>> {};
+        this.values = Map<node<Resource>, Map<String, bool>> {};
+        this.predicates = Map<node<Resource>, bool> {};
+        this.full = false;
+        var read = 0;
+        var values = r.all_values();
+        if (values != null) {
+            for (_, v in values) {
+                this.predicates.set(v.predicate, true);
+                read = SubjectCache::turn(read, clock);
+            }
+        }
+        var inside = r.out;
+        if (inside != null) {
+            for (_, l in inside) {
+                this.predicates.set(l.predicate, true);
+            }
+        }
+        var list = r.out_list;
+        if (list != null) {
+            for (_, l in list) {
+                this.predicates.set(l.predicate, true);
+                read = SubjectCache::turn(read, clock);
+            }
+        }
+    }
+
+    /// Reads the clock of the request every `CLOCK_EVERY` elements of a long list. Returns the count to keep.
+    static fn turn(read: int, clock: Clock?): int {
+        if (clock != null && read % SubjectCache::CLOCK_EVERY == SubjectCache::CLOCK_EVERY - 1) {
+            clock.read();
+        }
+        return read + 1;
+    }
+
+    /// Makes the cache hold the links and literals of its subject `r`, reading them once.
+    fn fill(r: Resource, clock: Clock?) {
+        if (this.full) {
+            return;
+        }
+        this.full = true;
+        var read = 0;
+        var values = r.all_values();
+        if (values != null) {
+            for (_, v in values) {
+                this.add_value(v.predicate, v.get());
+                read = SubjectCache::turn(read, clock);
+            }
+        }
+        var inside = r.out;
+        if (inside != null) {
+            for (_, l in inside) {
+                this.add_link(l.predicate, l.target);
+            }
+        }
+        var list = r.out_list;
+        if (list != null) {
+            for (_, l in list) {
+                this.add_link(l.predicate, l.target);
+                read = SubjectCache::turn(read, clock);
+            }
+        }
+    }
+
+    /// Makes the cache hold everything `n` holds, at once: for a caller that compares every literal and link.
+    fn load(n: node<Resource>, r: Resource) {
+        this.prepare(n, r, null);
+        this.fill(r, null);
+    }
+
+    /// Notes a literal just added to the subject.
+    fn note_value(predicate: node<Resource>, text: String) {
+        this.predicates.set(predicate, true);
+        if (this.full) {
+            this.add_value(predicate, text);
+        }
+    }
+
+    /// Notes a link just added to the subject.
+    fn note_link(predicate: node<Resource>, object: node<Resource>) {
+        this.predicates.set(predicate, true);
+        if (this.full) {
+            this.add_link(predicate, object);
+        }
+    }
+
+    fn has_link(predicate: node<Resource>, object: node<Resource>): bool {
+        return this.links.get(predicate)?.get(object) != null;
+    }
+
+    fn add_link(predicate: node<Resource>, object: node<Resource>) {
+        var objects = this.links.get(predicate);
+        if (objects == null) {
+            objects = Map<node<Resource>, bool> {};
+            this.links.set(predicate, objects);
+        }
+        objects.set(object, true);
+    }
+
+    fn has_value(predicate: node<Resource>, text: String): bool {
+        return this.values.get(predicate)?.get(text) != null;
+    }
+
+    fn add_value(predicate: node<Resource>, text: String) {
+        var texts = this.values.get(predicate);
+        if (texts == null) {
+            texts = Map<String, bool> {};
+            this.values.set(predicate, texts);
+        }
+        texts.set(text, true);
+    }
+
+    /// True when the subject already has a literal or a link with this predicate.
+    fn uses(predicate: node<Resource>): bool {
+        return this.predicates.get(predicate) != null;
+    }
+}
+
+/// The triples to remove from one subject with very many literals or links, kept for the time of one update. The
+/// removal of one triple reads the list of its subject to find the place of the literal or of the link: 400
+/// removals from a subject of 300 000 literals read it 400 times, 120 million literals. An update gives its
+/// removals to `Graph.remove_grouped`: those of a large subject wait here, and are taken off together, the list
+/// read once (`Graph.remove_group`), when another subject or another graph comes, or at `Removals.flush`.
+/// The same for the other end of a link: taking a link off the incoming side of its object reads the incoming
+/// links of that object. The links removed from an object with very many incoming links wait here too
+/// (`Graph.detach_later`), and are taken off together, its incoming links read once (`Graph.detach_group`).
+@volatile
+type Removals {
+    graph: node<Graph>?;
+    subject: String?;
+    rows: Array<TripleRow>;
+    /// the graph whose incoming sides wait, and for each object: the links to take off (`target` is the subject)
+    incoming_graph: node<Graph>?;
+    incoming: Map<node<Resource>, Array<Link>>;
+    entries: Map<node<Resource>, Entry>;
+
+    /// From how many incoming links an object is served by the group.
+    static INCOMING_MIN: int = 1024;
+
+    static fn new(): Removals {
+        return Removals { graph: null, subject: null, rows: Array<TripleRow> {}, incoming_graph: null,
+            incoming: Map<node<Resource>, Array<Link>> {}, entries: Map<node<Resource>, Entry> {} };
+    }
+
+    /// Takes off the incoming sides that wait.
+    fn flush_incoming(clock: Clock?) {
+        var g = this.incoming_graph;
+        var waiting = this.incoming;
+        var entries = this.entries;
+        this.incoming_graph = null;
+        this.incoming = Map<node<Resource>, Array<Link>> {};
+        this.entries = Map<node<Resource>, Entry> {};
+        if (g != null) {
+            for (object, links in waiting) {
+                g.resolve().detach_group(entries.get(object)!!, links, clock);
+            }
+        }
+    }
+
+    /// Takes off what waits. To call after the last removal of a loop, before anything reads or adds.
+    fn flush(clock: Clock?): int {
+        var removed = this.flush_subject(clock);
+        this.flush_incoming(clock);
+        return removed;
+    }
+
+    /// Takes off the triples of the large subject that wait. The incoming sides wait on, until `flush`: the links of
+    /// many subjects to one object are taken off its incoming side together, its incoming links read once.
+    /// Taking the incoming sides off at each change of subject would make each subject of 64 triples or more read
+    /// again all the incoming links of their common object: 2 500 such subjects linked to an object of 302 500
+    /// incoming links would read 756 million incoming links under the write lock of the bridge.
+    fn flush_subject(clock: Clock?): int {
+        var g = this.graph;
+        var subject = this.subject;
+        var rows = this.rows;
+        this.graph = null;
+        this.subject = null;
+        this.rows = Array<TripleRow> {};
+        var removed = 0;
+        if (g != null && subject != null && rows.size() > 0) {
+            removed = g.resolve().remove_group(subject, rows, clock, this);
+        }
+        return removed;
+    }
+}
+
+type Resource {
+    /// The term, which is also the key of the resource: <iri> or _:label. Empty when the term is longer than
+    /// `TERM_INLINE` bytes: it is then in `long_term`. Read it by `term()`.
+    iri: String;
+    /// The first `VALUES_INLINE` literals.
+    values: Array<Value>?;
+    out: Array<Link>?;
+    in: Array<Link>?;
+    out_list: nodeList<Link>?;
+    in_list: nodeList<Link>?;
+    /// The literals after the first `VALUES_INLINE` ones, in order, once there are more.
+    value_pages: nodeList<node<ValuePage>>?;
+    /// How many literals the pages hold.
+    paged: int?;
+    /// The term, when it is longer than `TERM_INLINE` bytes.
+    long_term: node<Content>?;
+
+    /// Literals kept in the resource itself; the next ones go to its pages.
+    static VALUES_INLINE: int = 8;
+    /// A term longer than this, in bytes, is kept in a `Content` node.
+    static TERM_INLINE: int = 512;
+    /// Links kept in the resource itself, per direction, whatever the threshold of the graph.
+    static LINKS_INLINE: int = 64;
+
+    static fn of(term: String): Resource {
+        // the last check before a term is stored, whatever the entry point it came through
+        NTriples::bounded_term(term);
+        if (term.size() > Resource::TERM_INLINE) {
+            return Resource {
+                iri: "", values: null, out: null, in: null, out_list: null, in_list: null, value_pages: null, paged: null, long_term: Content::of(term),
+            };
+        }
+        return Resource {
+            iri: term, values: null, out: null, in: null, out_list: null, in_list: null, value_pages: null, paged: null, long_term: null,
+        };
+    }
+
+    /// The term of the resource: <iri> or _:label.
+    fn term(): String {
+        var long = this.long_term;
+        if (long != null) {
+            return long.resolve().get();
+        }
+        return this.iri;
+    }
+
+    /// How many literals the resource holds.
+    fn value_count(): int {
+        return (this.values?.size() ?? 0) + (this.paged ?? 0);
+    }
+
+    /// The literals of the resource, in order: those it keeps, then those of its pages. The array it keeps, when it has
+    /// no page: only read it.
+    fn all_values(): Array<Value>? {
+        var pages = this.value_pages;
+        if (pages == null) {
+            return this.values;
+        }
+        var all = Array<Value> {};
+        var inside = this.values;
+        if (inside != null) {
+            all.add_all(inside);
+        }
+        // bounded: the subject's literals, read once
+        for (_, p in pages) {
+            all.add_all(p.resolve().values);
+        }
+        return all;
+    }
+
+    /// Takes off the literals at these places of `all_values()`, in increasing order.
+    fn remove_values_at(places: Array<int>) {
+        if (places.size() == 0) {
+            return;
+        }
+        var inside = this.values;
+        var kept = inside?.size() ?? 0;
+        // the places in the resource, from the last to the first
+        var k = places.size() - 1;
+        while (k >= 0 && places[k] >= kept) {
+            k--;
+        }
+        for (var i = k; i >= 0; i--) {
+            inside!!.remove(places[i]);
+        }
+        if (k == places.size() - 1) {
+            return;
+        }
+        // the places in the pages
+        var next = k + 1;
+        var start = kept;
+        // bounded: one page per `ValuePage::VALUES` literals at most
+        for (_, n in this.value_pages!!) {
+            if (next >= places.size()) {
+                return;
+            }
+            var page = n.resolve();
+            var end = start + page.values.size();
+            var mine = Array<int> {};
+            while (next < places.size() && places[next] < end) {
+                mine.add(places[next] - start);
+                next++;
+            }
+            for (var j = mine.size() - 1; j >= 0; j--) {
+                page.bytes = page.bytes - page.values[mine[j]].weight();
+                page.values.remove(mine[j]);
+            }
+            this.paged = this.paged!! - mine.size();
+            start = end;
+        }
+        if (next < places.size()) {
+            throw "a place ${places[next]} is beyond the ${start} literals of the resource";
+        }
+    }
+
+    fn out_count(): int {
+        return (this.out?.size() ?? 0) + (this.out_list?.size() ?? 0);
+    }
+
+    fn in_count(): int {
+        return (this.in?.size() ?? 0) + (this.in_list?.size() ?? 0);
+    }
+
+    fn has_value(predicate: node<Resource>, text: String): bool {
+        var values = this.all_values();
+        if (values != null) {
+            for (_, v in values) {
+                if (v.predicate == predicate && v.get() == text) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Those of `wanted` the resource still uses, as the predicate of a literal or of an outgoing link: its lists read
+    /// once at most, until all are found, the clock read on the way (`SubjectCache::turn`). Asking `uses`
+    /// once per predicate taken off a large subject would read the whole subject each time the predicate is gone:
+    /// 20 000 predicates taken off a subject of 300 000 literals would read it 20 000 times, 6 billion literals,
+    /// under the write lock of the bridge.
+    fn used_among(wanted: Map<node<Resource>, bool>, clock: Clock?): Map<node<Resource>, bool> {
+        var found = Map<node<Resource>, bool> {};
+        var read = 0;
+        var values = this.all_values();
+        if (values != null) {
+            for (_, v in values) {
+                if (found.size() == wanted.size()) {
+                    return found;
+                }
+                read = SubjectCache::turn(read, clock);
+                if (wanted.get(v.predicate) != null) {
+                    found.set(v.predicate, true);
+                }
+            }
+        }
+        var inside = this.out;
+        if (inside != null) {
+            for (_, l in inside) {
+                if (wanted.get(l.predicate) != null) {
+                    found.set(l.predicate, true);
+                }
+            }
+        }
+        var list = this.out_list;
+        if (list != null) {
+            for (_, l in list) {
+                if (found.size() == wanted.size()) {
+                    return found;
+                }
+                read = SubjectCache::turn(read, clock);
+                if (wanted.get(l.predicate) != null) {
+                    found.set(l.predicate, true);
+                }
+            }
+        }
+        return found;
+    }
+
+    /// True when the resource already has a literal or an outgoing link with this predicate. Its lists are read
+    /// without the clock: under an update, it is only asked of a subject of fewer than `SubjectCache::MIN` literals
+    /// and links (a larger one goes through `SubjectCache` or `used_among`).
+    fn uses(predicate: node<Resource>): bool {
+        var values = this.all_values();
+        if (values != null) {
+            for (_, v in values) {
+                if (v.predicate == predicate) {
+                    return true;
+                }
+            }
+        }
+        var inside = this.out;
+        if (inside != null) {
+            for (_, l in inside) {
+                if (l.predicate == predicate) {
+                    return true;
+                }
+            }
+        }
+        var list = this.out_list;
+        if (list != null) {
+            for (_, l in list) {
+                if (l.predicate == predicate) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Removes one link from where it is kept. False when it is not there. `clock`: the clock of the request, read
+    /// while the list is read: the incoming links of an object very often cited are read here for each link removed,
+    /// under the clock of the request.
+    static fn unlink(inside: Array<Link>?, list: nodeList<Link>?, predicate: node<Resource>, target: node<Resource>, clock: Clock?): bool {
+        if (inside != null) {
+            var found = -1;
+            for (i, l in inside) {
+                if (found < 0 && l.predicate == predicate && l.target == target) {
+                    found = i;
+                }
+            }
+            if (found >= 0) {
+                inside.remove(found);
+                return true;
+            }
+        }
+        if (list != null) {
+            // a node container cannot be modified while it is read: find first, remove after
+            var pos = -1;
+            var read = 0;
+            for (i, l in list) {
+                read = SubjectCache::turn(read, clock);
+                if (l.predicate == predicate && l.target == target) {
+                    pos = i;
+                    break;
+                }
+            }
+            if (pos >= 0) {
+                list.remove(pos);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Takes off the incoming side the links of `wanted` (predicate -> subjects), its incoming links read once, the
+    /// clock read on the way. What is found leaves `wanted`. Returns how many were taken off.
+    fn take_in(wanted: Map<node<Resource>, Map<node<Resource>, bool>>, clock: Clock?): int {
+        var found = 0;
+        var read = 0;
+        var inside = this.in;
+        if (inside != null) {
+            var places = Array<int> {};
+            for (i, l in inside) {
+                var sources = wanted.get(l.predicate);
+                if (sources != null && sources.get(l.target) != null) {
+                    sources.remove(l.target);
+                    places.add(i);
+                }
+            }
+            for (var k = places.size() - 1; k >= 0; k--) {
+                inside.remove(places[k]);
+            }
+            found = found + places.size();
+        }
+        var list = this.in_list;
+        if (list != null) {
+            // a node container cannot be modified while it is read: find first, remove after
+            var places = Array<int> {};
+            for (i, l in list) {
+                read = SubjectCache::turn(read, clock);
+                var sources = wanted.get(l.predicate);
+                if (sources != null && sources.get(l.target) != null) {
+                    sources.remove(l.target);
+                    places.add(i);
+                }
+            }
+            for (var k = places.size() - 1; k >= 0; k--) {
+                list.remove(places[k]);
+            }
+            found = found + places.size();
+        }
+        return found;
+    }
+
+    static fn holds(inside: Array<Link>?, list: nodeList<Link>?, predicate: node<Resource>, target: node<Resource>): bool {
+        if (inside != null) {
+            for (_, l in inside) {
+                if (l.predicate == predicate && l.target == target) {
+                    return true;
+                }
+            }
+        }
+        if (list != null) {
+            for (_, l in list) {
+                if (l.predicate == predicate && l.target == target) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    fn has_out(predicate: node<Resource>, object: node<Resource>): bool {
+        return Resource::holds(this.out, this.out_list, predicate, object);
+    }
+
+    fn has_in(predicate: node<Resource>, subject: node<Resource>): bool {
+        return Resource::holds(this.in, this.in_list, predicate, subject);
+    }
+
+    /// Adds a literal, and returns the value written: a literal of `Graph::inline_max(content_min)` bytes or more
+    /// lives in a node of its own (`Content`). The first `VALUES_INLINE` literals stay in the resource, the next ones go
+    /// to its pages, at the end of the last one while it has room: the order of the literals is the order they came in.
+    fn add_value(predicate: node<Resource>, text: String, content_min: int): Value {
+        var value = Value { predicate: predicate, text: text, content: null };
+        if (text.size() >= Graph::inline_max(content_min)) {
+            value = Value { predicate: predicate, text: null, content: Content::of(text) };
+        }
+        var pages = this.value_pages;
+        if (pages == null) {
+            var values = this.values;
+            if (values == null) {
+                values = Array<Value> {};
+                this.values = values;
+            }
+            if (values.size() < Resource::VALUES_INLINE) {
+                values.add(value);
+                return value;
+            }
+            pages = nodeList<node<ValuePage>> {};
+            this.value_pages = pages;
+            this.paged = 0;
+        }
+        var last = pages.last();
+        var page: ValuePage? = null;
+        if (last != null) {
+            page = last.resolve();
+            if (page.values.size() >= ValuePage::VALUES || page.bytes + value.weight() > ValuePage::BYTES) {
+                page = null;
+            }
+        }
+        if (page == null) {
+            pages.add(node<ValuePage> { ValuePage { values: Array<Value> { value }, bytes: value.weight() } });
+        } else {
+            page.values.add(value);
+            page.bytes = page.bytes + value.weight();
+        }
+        this.paged = (this.paged ?? 0) + 1;
+        return value;
+    }
+
+    fn add_out(link: Link, threshold: int) {
+        var list = this.out_list;
+        if (list == null) {
+            var inside = this.out;
+            if (inside == null) {
+                inside = Array<Link> {};
+                this.out = inside;
+            }
+            if (inside.size() < threshold && inside.size() < Resource::LINKS_INLINE) {
+                inside.add(link);
+                return;
+            }
+            list = nodeList<Link> {};
+            // a link already stored in the resource cannot be attached elsewhere: it is copied
+            for (_, l in inside) {
+                list.add(Link { predicate: l.predicate, target: l.target });
+            }
+            this.out_list = list;
+            this.out = null;
+        }
+        list.add(link);
+    }
+
+    fn add_in(link: Link, threshold: int) {
+        var list = this.in_list;
+        if (list == null) {
+            var inside = this.in;
+            if (inside == null) {
+                inside = Array<Link> {};
+                this.in = inside;
+            }
+            if (inside.size() < threshold && inside.size() < Resource::LINKS_INLINE) {
+                inside.add(link);
+                return;
+            }
+            list = nodeList<Link> {};
+            // a link already stored in the resource cannot be attached elsewhere: it is copied
+            for (_, l in inside) {
+                list.add(Link { predicate: l.predicate, target: l.target });
+            }
+            this.in_list = list;
+            this.in = null;
+        }
+        list.add(link);
+    }
+
+    /// Literals of this resource, as triples (this, predicate, literal). False when the page is full. What the read
+    /// loads is counted (`MatchCollector.ledger`): the pages, and the content of a literal kept in a node of its own.
+    fn emit_values(c: MatchCollector, predicate: node<Resource>?, text: String?): bool {
+        var values = this.all_values();
+        if (values != null) {
+            c.passes(values.size());
+            // the pages are all read by `all_values`, whatever the walk takes from them
+            c.paged(this);
+            // counted: the length of the list has just been counted, in a single call (`c.passes`)
+            for (_, v in values) {
+                if (predicate == null || v.predicate == predicate) {
+                    var t = c.text(v);
+                    if (text == null || t == text) {
+                        if (!c.accept(this.term(), v.predicate.resolve().term(), t)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    /// Outgoing links, as triples (this, predicate, object). False when the page is full. The object of each link
+    /// returned is loaded whole to give its term, and counted (`MatchCollector.load`).
+    fn emit_out(c: MatchCollector, predicate: node<Resource>?, object: node<Resource>?): bool {
+        var inside = this.out;
+        if (inside != null) {
+            c.passes(inside.size());
+            // counted: the length of the list has just been counted, in a single call (`c.passes`)
+            for (_, l in inside) {
+                if ((predicate == null || l.predicate == predicate) && (object == null || l.target == object)) {
+                    if (!c.accept(this.term(), l.predicate.resolve().term(), c.load(l.target).term())) {
+                        return false;
+                    }
+                }
+            }
+        }
+        var list = this.out_list;
+        if (list != null) {
+            c.passes(list.size());
+            // the place after the last element reached
+            var extent = 0;
+            // counted: the length of the list has just been counted, in a single call (`c.passes`)
+            for (i, l in list) {
+                extent = i + 1;
+                if ((predicate == null || l.predicate == predicate) && (object == null || l.target == object)) {
+                    if (!c.accept(this.term(), l.predicate.resolve().term(), c.load(l.target).term())) {
+                        c.reach(list, extent);
+                        return false;
+                    }
+                }
+            }
+            c.reach(list, extent);
+        }
+        return true;
+    }
+}
+
+type Graph {
+    name: String;
+    /// The dictionary: a resource by `term_hash` of its key.
+    terms: nodeIndex<int, Entry>;
+    /// Resources whose key has the same `term_hash` as another one, by `term_check` of their key; the key is the term
+    /// of the resource (`key`). Null: none yet.
+    twins: nodeIndex<int, Entry>?;
+    /// The node that holds this graph: the tables of the work to do are keyed by it (`noted`). Set at creation.
+    own: node<Graph>?;
+    /// Links kept inside a resource, per direction, before they move to a list of their own. 0: always a list.
+    link_threshold: int;
+    /// A literal at least this long, in bytes, lives in a `Content` node of its own; `VALUE_INLINE` at most
+    /// whatever the setting (`inline_max`).
+    content_min: int;
+    /// Counters, kept up to date by `add`.
+    triples: int;
+    values: int;
+    links: int;
+    /// How a term becomes the key of its resource. Null: exact.
+    key_mode: KeyMode?;
+    /// Resources per district.
+    district_size: int;
+    /// Queue of incoming links to write, per district.
+    pending: nodeIndex<int, nodeList<PendingLink>>;
+    /// Incoming links queued since the graph exists, all districts together. Those still waiting: `waiting`.
+    pending_count: int;
+    /// Incoming links written.
+    tidied: int;
+    /// True during an initial load: incoming links are queued and nothing is tidied.
+    /// False: the queues are emptied as they fill, district by district.
+    loading: bool;
+    /// Creation number of the next resource. Kept here because asking the dictionary for its size
+    /// at each creation is slow on a large graph.
+    next_seq: int?;
+    /// Terms created since the main dictionary was last tidied, waiting to be moved into it.
+    recent: nodeIndex<int, Entry>?;
+    /// Size of `recent` from which it is tidied even during an initial load. Null: RECENT_MAX.
+    recent_max: int?;
+    /// Resources by creation number: the position is the number. A bulk load finds its
+    /// resources there, and a search with nothing to start from follows it.
+    by_seq: nodeList<node<Resource>>?;
+    /// Subjects that use a predicate.
+    predicate_index: nodeIndex<node<Resource>, nodeList<node<Resource>>>?;
+    /// Subjects that hold a literal, by `value_hash` of the predicate and the literal. A dictionary keyed by a number is
+    /// kept in the order of its keys, which a bulk load can follow; one keyed by a text is kept in
+    /// the order of a hash only GreyCat knows.
+    value_hashes: nodeIndex<int, nodeList<node<Resource>>>?;
+    /// True when the index covers every triple of the graph: a search may then rely on it.
+    /// False while a bulk load has not written it yet: the search reads every resource.
+    predicates_done: bool?;
+    values_done: bool?;
+    /// Subjects an index still lists although they no longer match, since a triple was removed.
+    /// Looked up when a triple is added, so that such a subject is not listed a second time.
+    ghost_predicates: nodeIndex<GhostPredicate, bool>?;
+    ghost_values: nodeIndex<GhostValue, bool>?;
+    /// The word index (words.gcl): the hash of a word gives the subjects that hold it in a text
+    /// value. `words_done` is true when every text value of the graph is in it or in `word_queue`.
+    /// A write never writes it: a text value added one by one waits in `word_queue`, and the background indexing
+    /// lists it (`index_queued`). A removal leaves it as it is: the search reads the values of the subjects it lists.
+    words: nodeIndex<int, nodeList<node<Resource>>>?;
+    words_done: bool?;
+    /// The text values added one by one and not yet in the word index, by order of arrival (`word_next`). Written
+    /// by the writes (an entry per text value, whatever its number of words), emptied by the background indexing.
+    /// Null once emptied (`drop_word_queue`), until a text value is added one by one.
+    word_queue: nodeIndex<int, QueuedText>?;
+    /// The number of the next entry of `word_queue`. Written by the writes only, never by the background indexing.
+    word_next: int?;
+    /// A number written by each turn of the background indexing, and by the bulk operations that replace the word
+    /// index (bulk_api.gcl): the two never overlap, GreyCat refuses the second to end ("incompatible fusion").
+    word_turn: int?;
+    /// The pairs the background indexing has listed (`ListedText`), one per subject and word, kept as long as the index
+    /// is.
+    /// Null on a graph whose index received nothing from the queue.
+    word_listed: nodeIndex<ListedText, bool>?;
+    /// For each pass of a bulk load, the number of lines already written (bulk_api.gcl).
+    bulk_progress: nodeIndex<String, int>?;
+    /// True once a triple was added or removed one by one, outside a bulk load, and nothing says
+    /// which one. The sorted files then no longer say everything the graph holds: an index emptied and
+    /// loaded again from them would lose these triples (bulk_api.gcl refuses it).
+    /// On a graph loaded by a bulk load, `edits` is kept instead, as long as it stays small.
+    edited: bool?;
+    /// The triples by which a graph loaded in bulk differs from its sorted files, by the hash of the
+    /// triple: 1 for a triple added since the load, -1 for a triple of the load removed since. A triple
+    /// added then removed, or removed then added again, leaves nothing here: the graph says again what its
+    /// sorted files say. Null on a graph that was never edited, or whose list outgrew `EDITS_MAX` (`edited`).
+    edits: nodeIndex<int, int>?;
+    /// A number written by every transaction that changes the graph one triple at a time, and by the bulk
+    /// operations that must not overlap such a write (see `note_edit`). Null on a graph never written since.
+    guard: int?;
+    /// A number written by the tidying of a district, and by the removal of a link whose incoming side is still
+    /// queued: see `tidy_district`.
+    tidy_turn: int?;
+    /// Incoming links taken out of the queues by the tidying, since the graph exists. The links waiting are
+    /// `pending_count` minus this (`waiting`). The tidying does not write `pending_count`, which every write that
+    /// adds a link writes: sharing the field, a long write of links would be refused when it ends because the
+    /// background tidying ran meanwhile. Null: nothing filed since.
+    filed: int?;
+    /// The number of the sorted set whose loader holds the graph, closed to one-by-one writes, the time of a proof,
+    /// of the emptying of an index and of the passes that load it again (bulk_api.gcl, `bulk_hold`).
+    /// Null: not held.
+    closed: int?;
+    /// The mark of the launch of that loader: two loaders of the same sorted set are told apart, and only the one
+    /// that holds the graph releases it (bulk_api.gcl, `bulk_release`). Null with `closed`.
+    closed_mark: int?;
+    /// The last heartbeat of the loader that holds the graph, in seconds since 1970, by the clock of
+    /// GreyCat (bulk_api.gcl, `bulk_hold`, `bulk_beat`). Null: the graph is not held.
+    closed_seen: int?;
+    /// How many seconds without a heartbeat before another loader may take the hold over. Null with
+    /// `closed_seen`.
+    closed_lease: int?;
+    /// How many ghosts are noted, both kinds together.
+    ghosts: int?;
+
+    /// The graph a query reads when it names none.
+    static DEFAULT: String = "default";
+
+    /// Name under which a graph is stored: `default`, an IRI in canonical form, or
+    /// `<urn:graph:name>` for a plain name. Refused beyond the IRI length ceiling
+    /// (`TRIPLESTORE_IRI_MAX_BYTES`): the name lives in the node of the graph, written again with its block at every
+    /// write of the graph.
+    static fn canonical_name(name: String): String {
+        if (name == Graph::DEFAULT) {
+            return name;
+        }
+        // A received name has already been parsed: it is checked, never decoded a second time
+        if (name.startsWith("<")) {
+            return NTriples::bracketed_value(name);
+        }
+        return NTriples::iri_value("urn:graph:${name}");
+    }
+
+    /// The graph to write into, or to read for a write: its name passes the IRI length ceiling
+    /// (`NTriples::check_iri`, `TRIPLESTORE_IRI_MAX_BYTES`). A graph stored under a longer name, while the setting was
+    /// higher, is not written: the remedy is `load_api::drop_graph`, then a compaction (docs/operations.md).
+    static fn by_name(name: String): node<Graph>? {
+        return Graph::held(Graph::canonical_name(name));
+    }
+
+    /// The key of a graph in `graph_keys`: a hash of its name, as `term_hash` is of a term.
+    static fn name_hash(name: String): int {
+        return Graph::hash(name, 0);
+    }
+
+    /// The key of a graph in `graph_twins`: a second hash of its name, independent of `name_hash`, as `term_check` is.
+    static fn name_check(name: String): int {
+        return Graph::hash(name, 15);
+    }
+
+    /// The start of the refusal of a name or a term that meets both hashes of another one. The bridge knows it by
+    /// these words.
+    static TWINS_MET: String = "hash collision: ";
+
+    /// The graph stored under `name`, written as it is stored (`canonical_name`, `stored_name`). Null when none. The
+    /// name in the node tells a graph from another one whose name has the same hash, kept in `graph_twins`.
+    static fn held(name: String): node<Graph>? {
+        var n = graph_keys.get(Graph::name_hash(name));
+        if (n != null && n.resolve().name == name) {
+            return n;
+        }
+        // a graph of the same first hash as another one; the other one may have gone since
+        var twin = graph_twins.get(Graph::name_check(name));
+        if (twin != null && twin.resolve().name == name) {
+            return twin;
+        }
+        return null;
+    }
+
+    /// Stores the graph `n` under `name`, which no graph holds (the caller has asked `held`), and which is the name in
+    /// its node. Always in `graph_keys`, or `graph_twins`.
+    /// A name whose two hashes are those of names already stored is refused, whole: nothing of the call is kept.
+    static fn hold(name: String, n: node<Graph>) {
+        var h = Graph::name_hash(name);
+        var there = graph_keys.get(h);
+        if (there == null || there.resolve().name == name) {
+            graph_keys.set(h, n);
+            return;
+        }
+        var c = Graph::name_check(name);
+        if (graph_twins.get(c) != null) {
+            throw "${Graph::TWINS_MET}the name of this graph has the two hashes of the names of two stored graphs (${h}, ${c}): refused, nothing was written. Give it another name";
+        }
+        graph_twins.set(c, n);
+    }
+
+    /// Takes the graph stored under `name` out of the tables, while the name in its node is still `name`.
+    static fn release(name: String) {
+        var h = Graph::name_hash(name);
+        var there = graph_keys.get(h);
+        if (there != null && there.resolve().name == name) {
+            graph_keys.remove(h);
+            return;
+        }
+        var c = Graph::name_check(name);
+        var twin = graph_twins.get(c);
+        if (twin != null && twin.resolve().name == name) {
+            graph_twins.remove(c);
+        }
+    }
+
+    /// The start of a long name or term, for a message: 200 bytes at most, cut on an ASCII byte.
+    static fn cut(text: String): String {
+        if (text.size() <= 200) {
+            return text;
+        }
+        var end = 200;
+        // bounded: 200 turns at most; never in the middle of a character
+        while (end > 0 && (text.get(end) as int) > 127) {
+            end = end - 1;
+        }
+        return "${text.slice(0, end)}…";
+    }
+
+    /// How many graphs are stored, in both tables.
+    static fn count(): int {
+        return graph_keys.size() + graph_twins.size();
+    }
+
+    /// The bound of the number of graphs when `TRIPLESTORE_GRAPHS_MAX` is not set. Real uses hold a few graphs to a few
+    /// thousand (one per source, one per document of a collection). What reads every graph reads one node per graph:
+    /// with a cache of 256 MB, 200 000 graphs take 86 MB and a list of the graphs 1 s (GreyCat 8.4.666).
+    static GRAPHS_MAX_DEFAULT: int = 100000;
+    /// The values the setting may take. The start (`scripts/run.sh`) refuses any other.
+    static GRAPHS_MAX_LEAST: int = 1;
+    static GRAPHS_MAX_MOST: int = 1000000;
+    /// The start of the refusal of a new graph beyond the bound. The bridge knows it by these words.
+    static TOO_MANY: String = "too many graphs: ";
+
+    /// The bound of the number of graphs: the setting `TRIPLESTORE_GRAPHS_MAX`, read at each creation of a graph,
+    /// `GRAPHS_MAX_DEFAULT` without it.
+    static fn graphs_max(): int {
+        var text = System::getEnv("TRIPLESTORE_GRAPHS_MAX");
+        if (text == null || text.trim() == "") {
+            return Graph::GRAPHS_MAX_DEFAULT;
+        }
+        try {
+            var value = int::parse(text.trim());
+            if (value >= Graph::GRAPHS_MAX_LEAST && value <= Graph::GRAPHS_MAX_MOST) {
+                return value;
+            }
+        } catch {
+        }
+        throw "execution: the setting TRIPLESTORE_GRAPHS_MAX is a whole number from ${Graph::GRAPHS_MAX_LEAST} to ${Graph::GRAPHS_MAX_MOST}";
+    }
+
+    /// Refuses a new graph when `count` graphs are stored and the ceiling is `most`: the whole call fails, nothing of
+    /// it is written. Asked by every creation of a graph (`get_or_create`), whatever the entry point.
+    static fn room(count: int, most: int) {
+        if (count >= most) {
+            throw "${Graph::TOO_MANY}${count} graphs are stored, the ceiling is ${most} (TRIPLESTORE_GRAPHS_MAX): refused, nothing was written. Remove graphs, or raise the ceiling";
+        }
+    }
+
+    /// The creations of graphs per minute of the writers without the permission `load` (the accounts of the
+    /// bridge) when `TRIPLESTORE_GRAPH_CREATIONS_PER_MINUTE` is not set. Real uses create a few graphs to a few thousand per
+    /// set of data: a set of 5 000 graphs passes in one write. Without it, one write of the bridge (an N-Quads document
+    /// of 5 MB) would create the 100 000 graphs of the ceiling, and bar the creation of graphs to every account. With
+    /// it, the default ceiling takes at least 19 minutes to reach.
+    static CREATIONS_PER_MINUTE_DEFAULT: int = 5000;
+    /// The values the setting may take. The start (`scripts/run.sh`) refuses any other.
+    static CREATIONS_PER_MINUTE_LEAST: int = 1;
+    static CREATIONS_PER_MINUTE_MOST: int = 1000000;
+    /// The start of the refusal of a new graph beyond the rate of creations. The bridge knows it by these words.
+    static TOO_FAST: String = "too many graph creations: ";
+
+    /// The rate of creations of graphs: the setting `TRIPLESTORE_GRAPH_CREATIONS_PER_MINUTE`, read at each creation of a graph
+    /// by a writer without `load`, `CREATIONS_PER_MINUTE_DEFAULT` without it.
+    static fn creations_per_minute(): int {
+        var text = System::getEnv("TRIPLESTORE_GRAPH_CREATIONS_PER_MINUTE");
+        if (text == null || text.trim() == "") {
+            return Graph::CREATIONS_PER_MINUTE_DEFAULT;
+        }
+        try {
+            var value = int::parse(text.trim());
+            if (value >= Graph::CREATIONS_PER_MINUTE_LEAST && value <= Graph::CREATIONS_PER_MINUTE_MOST) {
+                return value;
+            }
+        } catch {
+        }
+        throw "execution: the setting TRIPLESTORE_GRAPH_CREATIONS_PER_MINUTE is a whole number from ${Graph::CREATIONS_PER_MINUTE_LEAST} to ${Graph::CREATIONS_PER_MINUTE_MOST}";
+    }
+
+    /// Takes one creation of a graph from `budget` at `now_ms` (milliseconds), for `per_minute` creations a minute: a
+    /// bucket that holds `per_minute` creations at most, filled again at that rate. Throws when it holds less than one:
+    /// the whole call fails, nothing of it is written, the budget with it (it is written in the same transaction).
+    static fn spend_creation(budget: CreationBudget?, now_ms: int, per_minute: int): CreationBudget {
+        var full = per_minute as float;
+        var left = full;
+        var at_ms = now_ms;
+        if (budget != null) {
+            left = budget.left;
+            // time does not go back: a clock set back regains nothing
+            if (now_ms > budget.at_ms) {
+                left = left + ((now_ms - budget.at_ms) as float) * full / 60000.0;
+            } else {
+                at_ms = budget.at_ms;
+            }
+            if (left > full) {
+                left = full;
+            }
+        }
+        if (left < 1.0) {
+            throw "${Graph::TOO_FAST}the writers without the permission load have used their rate of ${per_minute} graph creations a minute (TRIPLESTORE_GRAPH_CREATIONS_PER_MINUTE): refused, nothing was written. Try again in a minute. A write that creates more graphs than the rate never goes through: split it, or load it with the loaders";
+        }
+        return CreationBudget { left: left - 1.0, at_ms: at_ms };
+    }
+
+    /// Takes one creation of a graph from the budget of the writers without `load` (`creation_budget`), or throws.
+    /// The loaders and the administrator (`load`) do not take from it: their loads are started by the operator,
+    /// out of the service, and the bound of the number of graphs holds for them as for everyone.
+    static fn creation_taken() {
+        if (Identity::has_permission("load")) {
+            return;
+        }
+        creation_budget.set(Graph::spend_creation(creation_budget.resolve(), time::now().to(DurationUnit::milliseconds), Graph::creations_per_minute()));
+    }
+
+    /// The graphs outside `graph_keys`: those of `graph_twins`, few. What reads every graph walks `graph_keys` itself,
+    /// then these.
+    static fn others(): Array<node<Graph>> {
+        var out = Array<node<Graph>> {};
+        // bounded: the 60-bit collisions
+        for (_, n in graph_twins) {
+            out.add(n);
+        }
+        return out;
+    }
+
+    /// Every graph, in the order of the hashes of their names, then the others (`others`). For the tests and the
+    /// tools: it builds a list of every graph, which the server never does while it serves a request.
+    static fn every(): Array<node<Graph>> {
+        var out = Array<node<Graph>> {};
+        // bounded: one step per stored graph, `Graph::graphs_max` at most
+        for (_, n in graph_keys) {
+            out.add(n);
+        }
+        for (_, n in Graph::others()) {
+            out.add(n);
+        }
+        return out;
+    }
+
+    /// Notes in `table` (`settle_work`, `file_work`, `words_work`) that this graph has work for the background task
+    /// that reads it. Written once: a graph already listed is not written again, so two writes of the graph do not
+    /// meet here.
+    fn noted(table: nodeIndex<node<Graph>, bool>) {
+        var n = this.own!!;
+        if (table.get(n) == null) {
+            table.set(n, true);
+        }
+    }
+
+    /// Notes this graph in each table of the background work (`settle_work`, `file_work`, `words_work`) whose work it
+    /// has. Writes nothing when it is already noted, or has no work.
+    fn note_work() {
+        if (this.recent_count() > 0) {
+            this.noted(settle_work);
+        }
+        if (this.waiting() > 0) {
+            this.noted(file_work);
+        }
+        if (this.words_waiting() > 0) {
+            this.noted(words_work);
+        }
+    }
+
+    /// Graphs read by a turn of the slow sweep (`sweep_work`), at most.
+    static SWEEP_PAGE: int = 1000;
+    /// The keys of `graph_keys` and `graph_twins` are 60 bits (`Graph::hash`): from this number, `work_swept` names a
+    /// key of `graph_twins`.
+    static SWEEP_TWINS: int = 1152921504606846976;
+
+    /// A turn of the slow sweep of the graphs: `page` graphs at most, from where the turn before stopped (`work_swept`),
+    /// in `graph_keys`, then in `graph_twins`, then again from the start. Each graph with work that a table of the
+    /// background work does not list is put back in it (`note_work`). Returns how many graphs were read.
+    /// A write notes its graph in a table only when it is not there (`noted`): a write that meets a turn taking its
+    /// graph out, because the turn found it without work, leaves its work out of the table. Without the sweep, its queue
+    /// would wait for the next write of the same kind of work in that graph. A write that wrote its entry each time would
+    /// meet every other write of the graph (409). The sweep bounds the wait instead: one pass at most,
+    /// `(graphs / page) + 1` turns.
+    /// Pages are read by their key (`nodeIndex::sample`, dense, ordered by key): a turn reads its page only, whatever
+    /// the number of graphs.
+    static fn sweep_work(page: int): int {
+        var next = work_swept.resolve() ?? 0;
+        var read = 0;
+        var wraps = 0;
+        // bounded: `page` graphs read at most, and two table switches at most (one full round)
+        while (read < page && wraps < 2) {
+            var refs = Array<nodeIndex> {};
+            var base = 0;
+            if (next >= Graph::SWEEP_TWINS) {
+                refs.add(graph_twins);
+                base = Graph::SWEEP_TWINS;
+            } else {
+                refs.add(graph_keys);
+            }
+            var asked = page - read;
+            var rows = nodeIndex::sample(refs, next - base, asked, SamplingMode::dense);
+            var last = next - base;
+            for (var i = 0; i < rows.rows(); i++) {
+                last = rows.get_cell(i, 0) as int;
+                (rows.get_cell(i, 1) as node<Graph>).resolve().note_work();
+            }
+            read = read + rows.rows();
+            if (rows.rows() < asked) {
+                // the end of this table: the other one, from its start
+                wraps = wraps + 1;
+                next = Graph::SWEEP_TWINS - base;
+            } else {
+                next = base + last + 1;
+            }
+        }
+        if (work_swept.resolve() != next) {
+            work_swept.set(next);
+        }
+        return read;
+    }
+
+    /// True while the graph of node `n` is stored under the name in its node: false once it was removed (or replaced,
+    /// by CLEAR).
+    static fn still_held(n: node<Graph>): bool {
+        return Graph::held(n.resolve().name) == n;
+    }
+
+    /// Name under which a graph may already be stored, read as `canonical_name` without the IRI length
+    /// ceiling: a name stored under a higher `TRIPLESTORE_IRI_MAX_BYTES` stays readable (`found`) and removable
+    /// (`drop_even_closed`).
+    static fn stored_name(name: String): String {
+        if (name == Graph::DEFAULT) {
+            return name;
+        }
+        var iri = "urn:graph:${name}";
+        if (name.startsWith("<")) {
+            if (!name.endsWith(">") || name.size() < 2) {
+                throw "an IRI is written between angle brackets: <http://example.org/name>";
+            }
+            iri = name.slice(1, name.size() - 1);
+        }
+        NTriples::check_iri_form(iri);
+        return "<${iri}>";
+    }
+
+    /// The graph to read, whatever the length of its name: nothing is written. Null when it does not exist.
+    static fn found(name: String): node<Graph>? {
+        return Graph::held(Graph::stored_name(name));
+    }
+
+    /// Detaches a graph. False when it does not exist. Refuses a graph a loader holds: asked here, in the
+    /// model, so that no caller can forget to ask: the SPARQL engine calls `drop` and `clear` itself, and CLEAR,
+    /// DROP, COPY and MOVE must not go through a held graph.
+    static fn drop(name: String): bool {
+        var held = Graph::by_name(name);
+        if (held == null) {
+            return false;
+        }
+        held.resolve().writable();
+        return Graph::drop_even_closed(name);
+    }
+
+    /// The same, held or not: the explicit entry point of the operator who removes a graph by hand
+    /// (`load_api::drop_graph`). Nothing else calls it.
+    /// The name is read without the IRI length ceiling: a graph stored under a name longer than the ceiling now set is
+    /// removed here.
+    static fn drop_even_closed(name: String): bool {
+        var key = Graph::stored_name(name);
+        var held = Graph::held(key);
+        if (held == null) {
+            return false;
+        }
+        // The graph that goes takes a number of its own, as every write one triple at a time does (`note_edit`).
+        // A write that began before this removal, and ends after, writes into the graph that is gone: GreyCat
+        // would silently merge the two, and the write would be acknowledged and lost (a CLEAR in the middle of
+        // an INSERT DATA of 9 000 triples: both answered 200, no triple stored). Both write this field: the second of
+        // the two to end is refused, and its client sends it again.
+        held.resolve().guard = Graph::drawn();
+        Graph::release(key);
+        if (loose_keys.get(held) != null) {
+            loose_keys.remove(held);
+        }
+        return true;
+    }
+
+    /// Empties a graph: it is replaced by a new one with the same settings. False when it does not exist.
+    static fn clear(name: String): bool {
+        var n = Graph::by_name(name);
+        if (n == null) {
+            return false;
+        }
+        var g = n.resolve();
+        // the graph put in place would be a new one, open and bound to nothing, under the loader that holds it
+        g.writable();
+        var threshold = g.link_threshold;
+        var content_min = g.content_min;
+        var mode = g.key_mode;
+        var district = g.district_size;
+        Graph::drop(name);
+        Graph::made(name, threshold, content_min, mode, district, false);
+        return true;
+    }
+
+    /// Gives a graph another name. Throws when the new name is taken; false when the graph does not exist.
+    static fn rename(old: String, name: String): bool {
+        var from = Graph::canonical_name(old);
+        var to = Graph::canonical_name(name);
+        var n = Graph::held(from);
+        if (n == null) {
+            return false;
+        }
+        if (from == to) {
+            return true;
+        }
+        // a held graph keeps its name: under another one its loader could neither load it nor release it
+        n.resolve().writable();
+        if (Graph::held(to) != null) {
+            throw "graph ${to} already exists";
+        }
+        Graph::release(from);
+        n.resolve().name = to;
+        Graph::hold(to, n);
+        return true;
+    }
+
+    /// Moduli of the hashes: four primes just below 2^31.
+    /// Hash of a text: a number below 2^60, taken from its SHA-256 as GreyCat's library computes it.
+    /// `from` is where the 15 hexadecimal digits are read in the digest: two places give two
+    /// independent hashes. The same computation is in extensions/sparql/tools/bulk_sort.py.
+    static fn hash(text: String, from: int): int {
+        return parseHex(Crypto::sha256hex(text).slice(from, from + 15));
+    }
+
+    /// A number drawn from the cryptographic generator of GreyCat (`Uuid::v4`), from 1 to 2^48: the last 12
+    /// hexadecimal digits of a version 4 UUID, all random. For the numbers that must differ from every other drawn
+    /// one: the turn numbers that make GreyCat refuse one of two overlapping transactions (`guard`, `tidy_turn`,
+    /// `word_turn`), and the seed of each RAND (UUID, STRUUID and BNODE take `Uuid::v4` whole). Not `Random {}`:
+    /// without a seed it is seeded by the clock, and two draws in the same microsecond of a task give the same value.
+    static fn drawn(): int {
+        return parseHex(Uuid::v4().slice(24, 36)) + 1;
+    }
+
+    /// Key of a term in the dictionary, from the key of its resource.
+    static fn term_hash(key: String): int {
+        return Graph::hash(key, 0);
+    }
+
+    /// Second hash of a term, kept in its entry.
+    static fn term_check(key: String): int {
+        return Graph::hash(key, 15);
+    }
+
+    /// Key of a triple whose object is a literal, in the value index: the hash of its predicate
+    /// and its literal, written one after the other with a space between.
+    /// The predicate is given as the graph keys it (`key`): when keys are loose, two writings of one
+    /// predicate are one resource, and must give one entry of the index.
+    static fn value_hash(predicate: String, text: String): int {
+        return Graph::hash("${predicate} ${text}", 0);
+    }
+
+    /// True while a bulk load has not declared its indexes complete. Such a graph cannot be
+    /// searched yet: a search by predicate or by literal would have to read every resource.
+    fn bulk_loading(): bool {
+        return this.predicates_done != true || this.values_done != true;
+    }
+
+    /// Above this many triples added or removed since a bulk load, they are no longer listed one by one:
+    /// the graph is simply marked `edited`, for good.
+    static EDITS_MAX: int = 100000;
+
+    /// Notes a triple added (`delta` 1) or removed (`delta` -1) one by one, outside a bulk load.
+    /// A graph that starts with a triple added one by one has no sorted files to differ from: it is only
+    /// marked `edited`.
+    /// On a graph loaded in bulk, the triple is listed, and taken off the list when the opposite change
+    /// comes: a triple added then removed no longer forbids loading an index again (bulk_api.gcl).
+    /// A graph already marked `edited` stays so, nothing says which triples made it differ, until it is
+    /// proved again to be the graph of its sorted set (`proved`).
+    fn note_edit(subject: String, predicate: String, object: String, delta: int) {
+        this.writable();
+        // Every transaction that changes the graph one triple at a time writes a number of its own here.
+        // GreyCat refuses, when it ends, a transaction that wrote a field another transaction changed
+        // meanwhile to another value ("incompatible fusion"). The proof of a sorted set, the emptying of an
+        // index and the passes that load it again write this field too (bulk_api.gcl, `Bulk::guard`): a write
+        // whose transaction overlaps one of them is refused, or makes it fail, whichever began or ended first.
+        // And the proof keeps the number it wrote last: a write that came between two of its slices changed it.
+        this.guard = Graph::drawn();
+        var progress = this.bulk_progress;
+        if (progress != null && progress.get("trust") != null) {
+            // A graph that held nothing took the number of a sorted set on trust (bulk_api.gcl, `bulk_stamp`),
+            // and now receives a triple one by one before any bulk load: it holds something no sorted set
+            // gave, it is bound to none.
+            progress.remove("trust");
+            progress.remove("sort");
+        }
+        if (this.edited == true) {
+            return;
+        }
+        if (progress == null && delta == 1 && this.triples <= 1) {
+            // the first triple of an empty graph comes one by one: this graph is not a bulk load, it has no
+            // sorted files to differ from, and its triples are not listed
+            this.edited = true;
+            return;
+        }
+        var edits = this.edits;
+        if (edits == null) {
+            edits = nodeIndex<int, int> {};
+            this.edits = edits;
+        }
+        var key = Graph::hash("${subject} ${predicate} ${object}", 0);
+        var held = edits.get(key);
+        if (held == null) {
+            edits.set(key, delta);
+            if (edits.size() > Graph::EDITS_MAX) {
+                this.edited = true;
+                this.edits = null;
+            }
+        } else if (held != delta) {
+            edits.remove(key);
+        }
+    }
+
+    /// Called once the graph is proved, term by term, value by value and link by link, to be the graph of a
+    /// sorted set (bulk_api.gcl, `bulk_adopt`): whatever was noted of its changes no longer holds.
+    fn proved() {
+        this.edited = null;
+        this.edits = null;
+    }
+
+    /// Forgets the ghosts of the value index: called when this index is emptied. A ghost says "the index
+    /// still lists this subject under this value, do not list it again". Once the index is emptied it lists
+    /// nothing: a ghost left behind would make a value added later take it back instead of being listed, and
+    /// the value would not be found by its value.
+    fn drop_value_ghosts() {
+        var ghosts = this.ghost_values;
+        if (ghosts != null) {
+            var left = this.ghosts!! - ghosts.size();
+            if (left < 0) {
+                left = 0;
+            }
+            this.ghosts = left;
+            this.ghost_values = null;
+        }
+    }
+
+    /// Refuses a one-by-one write while a loader holds the graph. A proof lasts hours on a large
+    /// graph and any write cancels it; a slice of words fails entirely when a write files a word in a list it fills.
+    /// The loader holds the graph itself, rather than rely on an instruction ("no write during step 4"), and a
+    /// write is told so at once, instead of making the loader fail much later.
+    fn writable() {
+        if (this.closed != null) {
+            throw "graph ${this.name} is held by a bulk load (sorted set ${this.closed}): it is closed to writes until the load ends. If the loader was killed, launch it again, or open the graph by hand (bulk_api::bulk_open, RELEASE_HOLD=1 for the loader)";
+        }
+    }
+
+    /// False when the value index says for sure that `subject` holds no literal of key `key`: the index lists every
+    /// subject under each (predicate, literal) it holds, and a write only comes once the index is complete
+    /// (`bulk_loading` refuses it before). True when the subject is listed, or when its list of subjects is at
+    /// least as long as `size`, the number of literals of the subject: reading it would cost as much. A subject
+    /// listed may no longer hold the literal (a ghost, two keys of the same hash): the caller then reads its values.
+    fn listed_value(subject: node<Resource>, key: int, size: int, clock: Clock?): bool {
+        var list = this.value_hashes!!.get(key);
+        if (list == null) {
+            return false;
+        }
+        if (list.size() >= size) {
+            return true;
+        }
+        var read = 0;
+        for (_, n in list) {
+            read = SubjectCache::turn(read, clock);
+            if (n == subject) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// True when `s` already holds this literal. The value index is asked first: a literal that is new is known to
+    /// be so without reading the subject. Reading the literals of the subject for each triple added would make 400
+    /// literals added to a subject of 300 000 read 120 million literals.
+    fn holds_value(subject: node<Resource>, s: Resource, predicate: node<Resource>, key: int, text: String): bool {
+        var size = s.value_count();
+        if (size >= SubjectCache::MIN && !this.listed_value(subject, key, size, null)) {
+            return false;
+        }
+        return s.has_value(predicate, text);
+    }
+
+    /// True when `s` already holds this link. Once nothing waits in the queues, every link is written on the
+    /// incoming side of its object too: the shorter of the two lists is read (a subject with very many links).
+    fn holds_link(subject: node<Resource>, s: Resource, predicate: node<Resource>, object: node<Resource>): bool {
+        var out = s.out_count();
+        if (out >= SubjectCache::MIN && this.waiting() == 0) {
+            var o = object.resolve();
+            if (o.in_count() < out) {
+                return o.has_in(predicate, subject);
+            }
+        }
+        return s.has_out(predicate, object);
+    }
+
+    /// Incoming links queued and not yet written by the tidying.
+    fn waiting(): int {
+        return this.pending_count - (this.filed ?? 0);
+    }
+
+    /// True when the graph holds triples its sorted files do not, or lacks triples they hold.
+    fn is_edited(): bool {
+        return this.edited == true || (this.edits?.size() ?? 0) > 0;
+    }
+
+    /// Takes back the ghost of (subject, predicate) if there is one. True when there was.
+    fn unghost_predicate(subject: node<Resource>, predicate: node<Resource>): bool {
+        var ghosts = this.ghost_predicates;
+        if (this.ghosts!! == 0 || ghosts == null) {
+            return false;
+        }
+        var key = GhostPredicate { s: subject, p: predicate };
+        if (ghosts.get(key) == null) {
+            return false;
+        }
+        ghosts.remove(key);
+        this.ghosts = this.ghosts!! - 1;
+        return true;
+    }
+
+    fn unghost_value(subject: node<Resource>, hash: int): bool {
+        var ghosts = this.ghost_values;
+        if (this.ghosts!! == 0 || ghosts == null) {
+            return false;
+        }
+        var key = GhostValue { s: subject, h: hash };
+        if (ghosts.get(key) == null) {
+            return false;
+        }
+        ghosts.remove(key);
+        this.ghosts = this.ghosts!! - 1;
+        return true;
+    }
+
+    /// After a removal: notes the index entries of `subject` that no longer match.
+    fn ghost(subject: node<Resource>, s: Resource, predicate: node<Resource>, hash: int?) {
+        this.ghost_predicate(subject, s, predicate);
+        if (hash != null) {
+            this.ghost_value(subject, hash);
+        }
+    }
+
+    /// After the removal of the last triple of `subject` with `predicate`: its entry in the predicate index
+    /// matches nothing. To call once per predicate, after the removals.
+    fn ghost_predicate(subject: node<Resource>, s: Resource, predicate: node<Resource>) {
+        if (!s.uses(predicate)) {
+            this.ghost_gone_predicate(subject, predicate);
+        }
+    }
+
+    /// The same, for the predicates taken off a subject together (`remove_group`): the subject is read once for all
+    /// of them (`Resource.used_among`), not once per predicate.
+    fn ghost_predicates_of(subject: node<Resource>, s: Resource, touched: Map<node<Resource>, bool>, clock: Clock?) {
+        var kept = s.used_among(touched, clock);
+        for (nP, _ in touched) {
+            if (kept.get(nP) == null) {
+                this.ghost_gone_predicate(subject, nP);
+            }
+        }
+    }
+
+    /// Notes that `subject` no longer holds `predicate`: its entry in the predicate index matches nothing.
+    fn ghost_gone_predicate(subject: node<Resource>, predicate: node<Resource>) {
+        var ghosts = this.ghost_predicates;
+        if (ghosts == null) {
+            ghosts = nodeIndex<GhostPredicate, bool> {};
+            this.ghost_predicates = ghosts;
+        }
+        ghosts.set(GhostPredicate { s: subject, p: predicate }, true);
+        this.ghosts = this.ghosts!! + 1;
+    }
+
+    /// A subject holds a given predicate and literal once: once removed, its index entry matches nothing.
+    fn ghost_value(subject: node<Resource>, hash: int) {
+        var ghosts = this.ghost_values;
+        if (ghosts == null) {
+            ghosts = nodeIndex<GhostValue, bool> {};
+            this.ghost_values = ghosts;
+        }
+        ghosts.set(GhostValue { s: subject, h: hash }, true);
+        this.ghosts = this.ghosts!! + 1;
+    }
+
+    /// Notes that `subject` uses `predicate`.
+    fn index_predicate(predicate: node<Resource>, subject: node<Resource>) {
+        var index = this.predicate_index!!;
+        var list = index.get(predicate);
+        if (list == null) {
+            list = nodeList<node<Resource>> {};
+            index.set(predicate, list);
+        }
+        list.add(subject);
+    }
+
+    /// Notes that `subject` holds a literal of this hash.
+    fn index_value(key: int, subject: node<Resource>) {
+        var index = this.value_hashes!!;
+        var list = index.get(key);
+        if (list == null) {
+            list = nodeList<node<Resource>> {};
+            index.set(key, list);
+        }
+        list.add(subject);
+    }
+
+    /// A word search reads the list of another word when it is at most this many times longer
+    /// than the list of the rarest one.
+    static WORDS_NARROW: int = 50;
+
+    /// Puts a text value just added to `subject` in the queue of the word index (`word_queue`): one entry, whatever
+    /// the number of its words. The write does not touch the index itself: written at once, a value of many words, or
+    /// many values, would write one list entry per word in the transaction of the write, and a write of many values
+    /// under the bound of words per literal would make GreyCat spill its transaction to the disk, hundreds of megabytes
+    /// in a few seconds.
+    /// `words`: the words of the literal, cut by the write to check their bound (`Words::of_indexed`).
+    fn queue_words(subject: node<Resource>, value: Value, literal: String, words: Array<String>) {
+        var queue = this.word_queue;
+        if (queue == null) {
+            queue = nodeIndex<int, QueuedText> {};
+            this.word_queue = queue;
+        }
+        // the words of the literal are kept, each between two spaces, when they make less than `inline_max` bytes
+        var b = Buffer {};
+        b.add(" ");
+        // bounded: at most `TRIPLESTORE_WORDS_PER_LITERAL_MAX` words, already cut while reading the write's clock
+        for (_, w in words) {
+            b.add(w);
+            b.add(" ");
+        }
+        var listed: String? = b.toString();
+        if (listed!!.size() >= Graph::inline_max(this.content_min)) {
+            listed = null;
+        }
+        var next = this.word_next!!;
+        queue.set(next, QueuedText { s: subject, p: value.predicate, text: value.text, content: value.content, lang: Words::lang(literal), words: listed });
+        this.word_next = next + 1;
+        this.noted(words_work);
+    }
+
+    /// How many text values wait to be listed in the word index.
+    fn words_waiting(): int {
+        return this.word_queue?.size() ?? 0;
+    }
+
+    /// Empties the queue of the word index: called when the index is emptied to be loaded again from the sorted
+    /// files of the graph (bulk_api.gcl), which hold every value the queue could name.
+    fn drop_word_queue() {
+        this.word_queue = null;
+        this.word_listed = null;
+        this.word_turn = Graph::drawn();
+    }
+
+    /// True when the word index of this graph follows the writes: it is declared complete, or it is being loaded
+    /// from the sorted files (`words_live`, set by the first slice of `bulk_words` or by an emptying), and the values
+    /// written meanwhile are listed once it is complete. A graph loaded sorted without its pass of words (no `LOAD_WORDS=1`)
+    /// has no index written: a word search finds nothing there, and a later load of its index empties the queue
+    /// (bulk_api.gcl). A text value written there is not queued: the queue would never be listed, and would grow by one
+    /// entry per text value, for good.
+    fn words_followed(): bool {
+        return this.words_done == true || this.bulk_progress?.get("words_live") != null;
+    }
+
+    /// True when the background indexing may write the word index of this graph now: the index exists and is
+    /// declared complete, and no loader holds the graph (a slice of `bulk_words` writes the same lists).
+    fn indexes_in_background(): bool {
+        return this.words_done == true && this.closed == null && !this.bulk_loading();
+    }
+
+    /// Lists in the word index the oldest values of `word_queue`, then takes them out of the queue: as long as
+    /// `until` has not passed, and one at least when `first`. One transaction, that of the caller (the background
+    /// indexing, `index_words_turn`). Returns how many values were listed.
+    /// A word already listed for its subject (`word_listed`) is not listed again: cycles of adding and removing texts,
+    /// the same or others, list a subject once under a word. The lists may hold a subject that lost the text: the search
+    /// reads the values of the subjects it finds.
+    fn index_queued(until: time, first: bool): int {
+        var queue = this.word_queue;
+        if (queue == null || !this.indexes_in_background()) {
+            return 0;
+        }
+        var listed = this.word_listed;
+        if (listed == null) {
+            listed = nodeIndex<ListedText, bool> {};
+            this.word_listed = listed;
+        }
+        var done = Array<int> {};
+        // bounded: at least one value, then as long as the turn has time (`until`); each value carries at most
+        // `TRIPLESTORE_WORDS_PER_LITERAL_MAX` words, checked when it was written
+        for (k, queued in queue) {
+            if ((done.size() > 0 || !first) && time::now() >= until) {
+                break;
+            }
+            var listed_words = queued.words;
+            var cut = Array<String> {};
+            if (listed_words != null) {
+                cut = listed_words.split(' ');
+            } else {
+                cut = Words::of(queued.get());
+            }
+            for (_, word in cut) {
+                if (word.size() > 0) {
+                    var key = Words::key(word);
+                    var pair = ListedText { s: queued.s, h: key };
+                    if (listed.get(pair) == null) {
+                        this.index_word(key, queued.s);
+                        listed.set(pair, true);
+                    }
+                }
+            }
+            done.add(k);
+        }
+        // a node container cannot be modified while it is read: the values listed are taken out after
+        for (_, k in done) {
+            queue.remove(k);
+        }
+        if (done.size() > 0) {
+            this.word_turn = Graph::drawn();
+        }
+        return done.size();
+    }
+
+    /// Lists a subject under the hash of a word of one of its text values.
+    fn index_word(key: int, subject: node<Resource>) {
+        var index = this.words!!;
+        var list = index.get(key);
+        if (list == null) {
+            list = nodeList<node<Resource>> {};
+            index.set(key, list);
+        }
+        list.add(subject);
+    }
+
+    /// The longest word list that a search puts into a map to narrow it by the lists of the other words. Beyond it,
+    /// the list is walked without being stored.
+    static WORDS_TABLE: int = 100000;
+
+    /// How many refused subjects a search without a map remembers, so as not to read again a subject listed several
+    /// times under the same word, whatever its number of values.
+    static WORDS_REFUSED: int = 1024;
+
+    /// The list of the rarest word of a question, or null when one of its words has no list: nothing can then match
+    /// the question.
+    fn rarest(words: Array<String>): nodeList<node<Resource>>? {
+        var index = this.words!!;
+        if (words.size() == 0) {
+            return null;
+        }
+        var rarest: nodeList<node<Resource>>? = null;
+        // counted: the words of the question, a value read from the query text or computed, counted before the call
+        for (_, word in words) {
+            var list = index.get(Words::key(word));
+            if (list == null) {
+                return null;
+            }
+            if (rarest == null || list.size() < rarest.size()) {
+                rarest = list;
+            }
+        }
+        return rarest;
+    }
+
+    /// True when the search puts the list of the rarest word into a map and narrows it by the list of another word:
+    /// the rarest list is short (`WORDS_TABLE`), and another list is short enough to be read (`WORDS_NARROW`). With a
+    /// single word, or a long list, the list is walked without being stored.
+    fn narrows(words: Array<String>, rarest: nodeList<node<Resource>>): bool {
+        var index = this.words!!;
+        if (rarest.size() > Graph::WORDS_TABLE) {
+            return false;
+        }
+        // counted: the words of the question, a value read from the query text or computed, counted before the call
+        for (_, word in words) {
+            var list = index.get(Words::key(word));
+            if (list != null && list != rarest && list.size() <= rarest.size() * Graph::WORDS_NARROW) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// How many map entries a search for `limit` subjects will hold at most: the searcher counts them in its budget
+    /// before searching. They are the subjects kept, `limit` at most, the refused subjects remembered, and the list of
+    /// the rarest word when it is stored to be narrowed. Counting and storing the whole list, whatever the limit, would
+    /// count 600 MB for one requested row (4,168,729 subjects under "fr" in DBpedia).
+    fn search_tables(question: String, limit: int): int {
+        var words = Words::asked(question);
+        var rarest = this.rarest(words);
+        if (rarest == null) {
+            return 0;
+        }
+        var listed = rarest.size();
+        var kept = listed;
+        if (limit < kept) {
+            kept = limit;
+        }
+        if (this.narrows(words, rarest)) {
+            return listed + kept;
+        }
+        var refused = listed;
+        if (refused > Graph::WORDS_REFUSED) {
+            refused = Graph::WORDS_REFUSED;
+        }
+        return kept + refused;
+    }
+
+    /// The subjects worth reading for a question: those listed under its rarest word, narrowed by
+    /// the lists of its other words, each once. They may not hold the words any more, or not all in
+    /// one value: `search` reads their values to tell.
+    /// A list much longer than the rarest one is not read: its word is checked on the values.
+    ///
+    /// The requester's deadline is read every 1,024 entries of the lists walked (`Graph::late`).
+    /// The search (`search_until`) does not go through this array, which stores the whole list. It is used by the tests
+    /// and the probes: it tells what the search would read.
+    fn candidates(words: Array<String>, deadline: Clock?): Array<node<Resource>> {
+        var read = 0;
+        var out = Array<node<Resource>> {};
+        var rarest = this.rarest(words);
+        if (rarest == null) {
+            return out;
+        }
+        var listed = this.listed(words, rarest, deadline);
+        var wanted = this.lists_read(words, rarest);
+        var seen = Map<node<Resource>, bool> {};
+        for (_, subject in rarest) {
+            read = Graph::late(deadline, read, 1024);
+            if (seen.get(subject) == null && listed.get(subject) == wanted) {
+                seen.set(subject, true);
+                out.add(subject);
+            }
+        }
+        return out;
+    }
+
+    /// How many lists `listed` reads for a question: that of the rarest word, and that of every other word short
+    /// enough to be read. A subject is to be read when `listed` gives it this count.
+    fn lists_read(words: Array<String>, rarest: nodeList<node<Resource>>): int {
+        var index = this.words!!;
+        var wanted = 1;
+        // counted: the words of the question, a value read from the query text or computed, counted before the call
+        for (_, word in words) {
+            var list = index.get(Words::key(word));
+            if (list != null && list != rarest && list.size() <= rarest.size() * Graph::WORDS_NARROW) {
+                wanted = wanted + 1;
+            }
+        }
+        return wanted;
+    }
+
+    /// The subjects of the rarest word's list, each with the number of lists it appears in: its own, then that of every
+    /// other word short enough to be read, as long as it is in all the previous ones.
+    fn listed(words: Array<String>, rarest: nodeList<node<Resource>>, deadline: Clock?): Map<node<Resource>, int> {
+        var read = 0;
+        var index = this.words!!;
+        // the subjects of the rarest word, each with the number of words it is listed under
+        var listed = Map<node<Resource>, int> {};
+        for (_, subject in rarest) {
+            read = Graph::late(deadline, read, 1024);
+            listed.set(subject, 1);
+        }
+        var wanted = 1;
+        // counted: the words of the question, a value read from the query text or computed, counted before the call
+        for (_, word in words) {
+            var list = index.get(Words::key(word));
+            if (list != null && list != rarest && list.size() <= rarest.size() * Graph::WORDS_NARROW) {
+                wanted = wanted + 1;
+                for (_, subject in list) {
+                    read = Graph::late(deadline, read, 1024);
+                    var count = listed.get(subject);
+                    if (count != null && count == wanted - 1) {
+                        listed.set(subject, wanted);
+                    }
+                }
+            }
+        }
+        return listed;
+    }
+
+    /// The subjects that hold every word of the question in one text value, `limit` at most.
+    /// The question is a literal: its language, when it has one, is the language of the values read.
+    fn search(question: String, limit: int): Array<node<Resource>> {
+        return this.search_until(question, limit, null);
+    }
+
+    /// Counts one more read, and reads the clock every `every` reads: the word search stops when its requester's
+    /// deadline has passed, with the refusal the engine gives for a deadline.
+    /// Moves a count forward by `more` in one go, and reads the clock when it passes a multiple of `every`.
+    static fn passed(clock: Clock?, read: int, more: int, every: int): int {
+        if (clock != null && (read + more) / every != read / every) {
+            clock.read();
+        }
+        return read + more;
+    }
+
+    static fn late(clock: Clock?, read: int, every: int): int {
+        if (clock != null && read % every == 0) {
+            clock.read();
+        }
+        return read + 1;
+    }
+
+    /// `search`, stopped at the deadline `deadline` when it receives one: once the deadline has passed, the search
+    /// fails; it never returns part of the subjects. Each candidate subject is read from the storage: the clock is read
+    /// every 64 subjects, and during a subject's values according to what they weigh.
+    ///
+    /// Two sources of candidates, read one after the other:
+    /// - the word index: the list of the rarest word is walked in its order, without being stored, and the walk stops at
+    ///   the `limit`-th subject kept. Only the subjects kept enter a map, which sets aside those the list gives twice.
+    ///   With several words, the rarest list is stored and narrowed by the others when it is short (`narrows`). The
+    ///   narrowing only sets aside subjects that reading their values would set aside.
+    /// - the index queue (`word_queue`): the values written and not yet indexed are read one by one. A value that holds
+    ///   the words makes its subject be read, since the subject may have lost it meanwhile.
+    /// The index may list a subject that has lost the value, or the same subject twice: each candidate is read in its
+    /// current values. The response is therefore exact: a subject is returned if and only if one of its values holds the
+    /// words.
+    fn search_until(question: String, limit: int, deadline: Clock?): Array<node<Resource>> {
+        var read = 0;
+        var found = Array<node<Resource>> {};
+        if (this.words_done != true) {
+            throw "execution: the word index of this graph has not been built";
+        }
+        var words = Words::asked(question);
+        var lang = Words::lang(question);
+        if (words.size() == 0 || limit < 1) {
+            return found;
+        }
+        var kept = Map<node<Resource>, bool> {};
+        var rarest = this.rarest(words);
+        if (rarest != null) {
+            var listed: Map<node<Resource>, int>? = null;
+            var wanted = 0;
+            if (this.narrows(words, rarest)) {
+                listed = this.listed(words, rarest, deadline);
+                wanted = this.lists_read(words, rarest);
+            }
+            var refused = Map<node<Resource>, bool> {};
+            for (_, subject in rarest) {
+                // The clock is read when the count passes a multiple of 64, not when it lands exactly on one: a place
+                // skipped without a read (subject already kept or already refused) moves the count one step, a place
+                // read moves it two.
+                read = Graph::passed(deadline, read, 1, 64);
+                if (kept.get(subject) != null || refused.get(subject) != null) {
+                    continue;
+                }
+                if (listed != null) {
+                    if (listed.get(subject) != wanted) {
+                        continue;
+                    }
+                    // read once: a second place in the list does not make it read again
+                    listed.set(subject, 0);
+                }
+                var count = Graph::values_holding(subject, words, lang, deadline);
+                if (count < 0) {
+                    kept.set(subject, true);
+                    found.add(subject);
+                    if (found.size() >= limit) {
+                        return found;
+                    }
+                } else if (listed == null) {
+                    // a subject that does not match the question may be listed several times under the word (a bulk
+                    // load, then the background indexing): without this map it would be
+                    // read whole again at every place, whatever its number of values
+                    if (refused.size() >= Graph::WORDS_REFUSED) {
+                        refused = Map<node<Resource>, bool> {};
+                    }
+                    refused.set(subject, true);
+                }
+            }
+        }
+        var queue = this.word_queue;
+        if (queue == null || queue.size() == 0) {
+            return found;
+        }
+        // the clock is read before the queue, then according to what its values weigh
+        deadline?.read();
+        // The queued values, each counted according to what it weighs: a short text by the words the write cut, a long
+        // text cut again while reading the clock.
+        for (_, queued in queue) {
+            var listed = queued.words;
+            var text = "";
+            if (listed == null) {
+                text = queued.get();
+            }
+            read = Graph::passed(deadline, read, 1 + (listed?.size() ?? text.size()) / 1024, 64);
+            if (kept.get(queued.s) != null || (lang != "" && queued.lang != lang)) {
+                continue;
+            }
+            if (listed != null && !Graph::all_in(words, listed)) {
+                continue;
+            }
+            if (listed == null && !Words::holds_until(text, words, lang, deadline)) {
+                continue;
+            }
+            // the queued value may have been removed since: it is looked up in the subject's current values
+            if (Graph::still_holds(queued, deadline)) {
+                kept.set(queued.s, true);
+                found.add(queued.s);
+                if (found.size() >= limit) {
+                    return found;
+                }
+            }
+        }
+        return found;
+    }
+
+    /// True when every word asked for is in `listed`, words each between two spaces (`QueuedText.words`).
+    static fn all_in(words: Array<String>, listed: String): bool {
+        // counted: the words of the question, a value read from the query text or computed, counted before the call
+        for (_, w in words) {
+            if (!listed.contains(" ${w} ")) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// True when the subject of a queued value still holds it: its values with the same predicate are compared to its
+    /// text, the clock read according to what they weigh.
+    static fn still_holds(queued: QueuedText, deadline: Clock?): bool {
+        var values = queued.s.resolve().all_values();
+        if (values == null) {
+            return false;
+        }
+        var text = queued.get();
+        var read = 0;
+        for (_, v in values) {
+            read = Graph::passed(deadline, read, 1 + text.size() / 1024, 64);
+            if (v.predicate == queued.p && v.get() == text) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// -1 when a value of `subject` holds every word asked for (in the language asked for, if any), else the number of
+    /// its values. The clock is read according to what the values weigh, and while each is cut into words.
+    static fn values_holding(subject: node<Resource>, words: Array<String>, lang: String, deadline: Clock?): int {
+        var values = subject.resolve().all_values();
+        if (values == null) {
+            return 0;
+        }
+        var read = 0;
+        for (_, v in values) {
+            var text = v.get();
+            // a large value counts for what it weighs; the clock is read when the count passes a multiple of 64
+            read = Graph::passed(deadline, read, 1 + text.size() / 1024, 64);
+            if (Words::holds_until(text, words, lang, deadline)) {
+                return -1;
+            }
+        }
+        return values.size();
+    }
+
+    /// True when the subject `subject` holds every word of the question in one of its values: the response of
+    /// `search_until` for this subject, read from its values without going through the index. The cost is that of the
+    /// subject's values, whatever the number of subjects under the words. Finding every subject of the word and then
+    /// setting the others aside would be refused beyond 100,000 subjects under the word, and redone for every subject
+    /// bound by a join.
+    /// The index and the values say the same thing: a subject is listed under every word of each of its text values,
+    /// and the search reads its values again with the same rule (`Words::holds`).
+    fn subject_holds(subject: String, words: Array<String>, lang: String, deadline: Clock?): bool {
+        if (this.words_done != true) {
+            throw "execution: the word index of this graph has not been built";
+        }
+        if (words.size() == 0) {
+            return false;
+        }
+        var n = this.find(subject);
+        if (n == null) {
+            return false;
+        }
+        var r = n.resolve();
+        var values = r.all_values();
+        // (a graph with folded keys finds a subject written differently: the search returns the stored name, not the other)
+        if (values == null || r.term() != subject) {
+            return false;
+        }
+        // the clock is read according to what the values read weigh, as in `search_until`
+        var read = 1;
+        for (_, v in values) {
+            var text = v.get();
+            read = Graph::passed(deadline, read, 1 + text.size() / 1024, 64);
+            if (Words::holds_until(text, words, lang, deadline)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Default size of the waiting dictionary, and terms moved by one tidying transaction.
+    static RECENT_MAX: int = 2000000;
+    static SETTLE_SLICE: int = 500000;
+
+    /// Dictionary entry of a key, in the main dictionary or among the waiting terms.
+    fn lookup(key: String): Entry? {
+        var h = Graph::term_hash(key);
+        var e = this.terms.get(h);
+        if (e == null) {
+            e = this.recent!!.get(h);
+            if (e == null) {
+                return null;
+            }
+        }
+        var check = Graph::term_check(key);
+        if (e.check == check) {
+            return e;
+        }
+        // another term has this hash: this one is among the twins, or not stored
+        var twin = this.twins?.get(check);
+        if (twin != null && this.key(twin.n.resolve().term()) == key) {
+            return twin;
+        }
+        return null;
+    }
+
+    /// Terms waiting to be moved into the main dictionary.
+    fn recent_count(): int {
+        return this.recent!!.size();
+    }
+
+    /// Resources of the graph, tidied or not.
+    fn resource_count(): int {
+        return this.terms.size() + this.recent_count() + (this.twins?.size() ?? 0);
+    }
+
+    /// True when waiting terms must be moved now: the waiting dictionary is full, or the graph is
+    /// not in an initial load and some terms wait.
+    fn must_settle(): bool {
+        var n = this.recent_count();
+        if (n == 0) {
+            return false;
+        }
+        return !this.loading || n >= (this.recent_max ?? Graph::RECENT_MAX);
+    }
+
+    /// Moves at most `max` waiting terms into the main dictionary, the first ones in hash order.
+    /// One transaction. Returns how many were moved.
+    fn settle(max: int): int {
+        var recent = this.recent!!;
+        var keys = Array<int> {};
+        for (k, e in recent) {
+            if (keys.size() >= max) {
+                break;
+            }
+            this.terms.set(k, Entry { n: e.n, seq: e.seq, check: e.check });
+            keys.add(k);
+        }
+        for (_, k in keys) {
+            recent.remove(k);
+        }
+        return keys.size();
+    }
+
+    /// Key of a resource, from its term, according to `key_mode`.
+    fn key(term: String): String {
+        var mode = this.key_mode;
+        if (mode == null || mode == KeyMode::exact) {
+            return term;
+        }
+        if (mode == KeyMode::folded) {
+            return term.nfkd_casefold();
+        }
+        if (!term.startsWith("<")) {
+            return term;
+        }
+        // scheme, then the authority when the IRI has one
+        var end = term.indexOf(':');
+        var slashes = term.indexOfString("://");
+        if (slashes > 0 && slashes == end) {
+            end = term.indexOfFrom('/', slashes + 3);
+            if (end < 0) {
+                end = term.size() - 1;
+            }
+        }
+        return "${term.slice(0, end).lowercase()}${term.slice(end, term.size())}";
+    }
+
+    /// The resource of a term, null when the graph does not hold it.
+    fn find(term: String): node<Resource>? {
+        return this.lookup(this.key(term))?.n;
+    }
+
+    fn district(seq: int): int {
+        return (seq - seq % this.district_size) / this.district_size;
+    }
+
+    /// The longest literal, in bytes, kept in a value or a page and not in a `Content` node of its own, is one
+    /// less than this: `content_min`, and `VALUE_INLINE` at most. A setting of the graph above it would only change
+    /// where literals are kept: nodes of a few kilobytes at most are what keeps the blocks of GreyCat small.
+    static VALUE_INLINE: int = 256;
+
+    static fn inline_max(content_min: int): int {
+        if (content_min > Graph::VALUE_INLINE) {
+            return Graph::VALUE_INLINE;
+        }
+        return content_min;
+    }
+
+    /// The graph `name`, created on first use with the given settings. An existing graph keeps its own.
+    /// A new graph beyond the bound of the number of graphs (`graphs_max`), or beyond the rate of creations of the
+    /// writers without `load` (`creation_taken`), is refused, and the whole call with it.
+    static fn get_or_create(name: String, link_threshold: int, content_min: int, key_mode: KeyMode?, district_size: int): node<Graph> {
+        return Graph::made(name, link_threshold, content_min, key_mode, district_size, true);
+    }
+
+    /// `get_or_create`. `new_graph` false: the graph put back in place by `clear`, which creates none, takes nothing
+    /// from the rate of creations.
+    static fn made(name: String, link_threshold: int, content_min: int, key_mode: KeyMode?, district_size: int, new_graph: bool): node<Graph> {
+        name = Graph::canonical_name(name);
+        var res = Graph::held(name);
+        if (res == null) {
+            Graph::room(Graph::count(), Graph::graphs_max());
+            if (new_graph) {
+                Graph::creation_taken();
+            }
+            res = node<Graph> {
+                Graph {
+                    name: name,
+                    terms: nodeIndex<int, Entry> {},
+                    twins: null,
+                    own: null,
+                    link_threshold: link_threshold,
+                    content_min: content_min,
+                    triples: 0,
+                    values: 0,
+                    links: 0,
+                    key_mode: key_mode,
+                    district_size: district_size,
+                    pending: nodeIndex<int, nodeList<PendingLink>> {},
+                    pending_count: 0,
+                    tidied: 0,
+                    loading: false,
+                    next_seq: 0,
+                    recent: nodeIndex<int, Entry> {},
+                    recent_max: null,
+                    by_seq: nodeList<node<Resource>> {},
+                    predicate_index: nodeIndex<node<Resource>, nodeList<node<Resource>>> {},
+                    value_hashes: nodeIndex<int, nodeList<node<Resource>>> {},
+                    predicates_done: true,
+                    values_done: true,
+                    ghost_predicates: null,
+                    ghost_values: null,
+                    ghosts: 0,
+                    words: nodeIndex<int, nodeList<node<Resource>>> {},
+                    words_done: true,
+                    word_queue: nodeIndex<int, QueuedText> {},
+                    word_next: 0,
+                    word_turn: null,
+                    word_listed: null,
+                    bulk_progress: null,
+                    edited: null,
+                    edits: null,
+                    guard: null,
+                    tidy_turn: null,
+                    filed: null,
+                    closed: null,
+                    closed_mark: null,
+                    closed_seen: null,
+                    closed_lease: null,
+                }
+            };
+            res.resolve().own = res;
+            Graph::hold(name, res);
+            if (key_mode != null && key_mode != KeyMode::exact) {
+                loose_keys.set(res, true);
+            }
+        }
+        return res;
+    }
+
+    /// The dictionary entry of a term, its resource created on first use.
+    /// The resource keeps the term it was first seen with.
+    fn entry(term: String): Entry {
+        var key = this.key(term);
+        var h = Graph::term_hash(key);
+        var check = Graph::term_check(key);
+        var e = this.terms.get(h);
+        if (e == null) {
+            e = this.recent!!.get(h);
+        }
+        var collision = false;
+        if (e != null) {
+            if (e.check == check) {
+                return e;
+            }
+            collision = true;
+            var twin = this.twins?.get(check);
+            if (twin != null) {
+                if (this.key(twin.n.resolve().term()) == key) {
+                    return twin;
+                }
+                // both hashes of this term are taken by two other terms: it would be taken for one of them
+                throw "${Graph::TWINS_MET}the term ${Graph::cut(term)} has the two hashes of two terms of graph ${Graph::cut(this.name)} (${h}, ${check}): refused, nothing was written";
+            }
+        }
+        var n = node<Resource> {
+            Resource::of(term)
+        };
+        var seq = this.next_seq!!;
+        e = Entry { n: n, seq: seq, check: check };
+        if (collision) {
+            var twins = this.twins;
+            if (twins == null) {
+                twins = nodeIndex<int, Entry> {};
+                this.twins = twins;
+            }
+            twins.set(check, e);
+        } else {
+            // a new term waits in the small dictionary: the main one is not written during reception
+            this.recent!!.set(h, e);
+            this.noted(settle_work);
+        }
+        this.next_seq = seq + 1;
+        // a graph built by a bulk load keeps its numbering usable for a later one
+        this.by_seq!!.add(n);
+        return e;
+    }
+
+    /// Adds one triple, its terms in canonical N-Triples form. Returns false when it was already stored.
+    /// What belongs to the subject is written at once. The incoming link of the object is queued.
+    fn add(subject: String, predicate: String, object: String): bool {
+        return this.add_cached(subject, predicate, object, null);
+    }
+
+    /// Same as `add`, for a load: `cache` is shared by the triples of one transaction, so that a
+    /// subject with very many links or literals is not read again for each of its triples.
+    fn add_cached(subject: String, predicate: String, object: String, cache: SubjectCache?): bool {
+        return this.add_within(subject, predicate, object, cache, null);
+    }
+
+    /// Same as `add_cached`, for a request with a deadline: `clock` is read while a long list is read.
+    fn add_within(subject: String, predicate: String, object: String, cache: SubjectCache?, clock: Clock?): bool {
+        // asked before anything is written: a refusal leaves the graph as it was
+        this.writable();
+        var added = this.add_unmarked(subject, predicate, object, cache, clock);
+        if (added) {
+            this.note_edit(subject, predicate, object, 1);
+        }
+        return added;
+    }
+
+    fn add_unmarked(subject: String, predicate: String, object: String, cache: SubjectCache?, clock: Clock?): bool {
+        if (this.bulk_loading()) {
+            throw "graph ${this.name} is in a bulk load: triples are added once it is finished";
+        }
+        // A long literal is cut while reading the clock, before any write: otherwise a single addition of tens of
+        // megabytes of U+FDFA holds the write lock for seconds. Beyond `TRIPLESTORE_WORDS_PER_LITERAL_MAX` distinct
+        // words, the literal is refused whole, before any write, its terms included: never an incomplete write, and
+        // nothing of the line in a load that counts its refused lines (`Loader::add_line`). Its words are not written
+        // here: the literal waits in the word index queue (`queue_words`).
+        var words: Array<String>? = null;
+        if (object.startsWith("\"")) {
+            words = Words::of_indexed(object, clock, Words::max_per_literal());
+        }
+        var nS = this.entry(subject).n;
+        var nP = this.entry(predicate).n;
+        var s = nS.resolve();
+        // A subject with many literals or links is read once into the cache, then looked up there: its predicates
+        // first, its literals and links only when the triple may be a duplicate.
+        var size = (s.value_count()) + s.out_count();
+        var big = cache != null && size >= SubjectCache::MIN;
+        if (big) {
+            cache!!.prepare(nS, s, clock);
+        } else if (clock != null && size >= SubjectCache::CLOCK_EVERY) {
+            // no cache: the lists of the subject may be read whole for this triple
+            clock.read();
+        }
+        var used = false;
+        if (big) {
+            used = cache!!.uses(nP);
+        } else {
+            used = s.uses(nP);
+        }
+        if (object.startsWith("\"")) {
+            if (big) {
+                // the value index first: a literal it does not list under this subject is new
+                if (used && this.listed_value(nS, Graph::value_hash(this.key(predicate), object), s.value_count(), clock)) {
+                    cache!!.fill(s, clock);
+                    if (cache!!.has_value(nP, object)) {
+                        return false;
+                    }
+                }
+                cache!!.note_value(nP, object);
+            } else if (used && this.holds_value(nS, s, nP, Graph::value_hash(this.key(predicate), object), object)) {
+                return false;
+            }
+            var value = s.add_value(nP, object, this.content_min);
+            // the triple is new, so the subject is not listed yet under this predicate and literal
+            var key = Graph::value_hash(this.key(predicate), object);
+            if (!this.unghost_value(nS, key)) {
+                this.index_value(key, nS);
+            }
+            if (words != null && words.size() > 0 && this.words_followed()) {
+                this.queue_words(nS, value, object, words);
+            }
+            this.values = this.values + 1;
+        } else {
+            var eO = this.entry(object);
+            if (big) {
+                if (used) {
+                    cache!!.fill(s, clock);
+                    if (cache!!.has_link(nP, eO.n)) {
+                        return false;
+                    }
+                }
+                cache!!.note_link(nP, eO.n);
+            } else if (used && this.holds_link(nS, s, nP, eO.n)) {
+                return false;
+            }
+            s.add_out(Link { predicate: nP, target: eO.n }, this.link_threshold);
+            var d = this.district(eO.seq);
+            var queue = this.pending.get(d);
+            if (queue == null) {
+                queue = nodeList<PendingLink> {};
+                this.pending.set(d, queue);
+            }
+            queue.add(PendingLink { predicate: nP, target: eO.n, source: nS });
+            this.pending_count = this.pending_count + 1;
+            this.noted(file_work);
+            this.links = this.links + 1;
+        }
+        if (!used && !this.unghost_predicate(nS, nP)) {
+            this.index_predicate(nP, nS);
+        }
+        this.triples = this.triples + 1;
+        return true;
+    }
+
+    /// Removes one triple, its terms in canonical N-Triples form. Returns false when it was not stored.
+    /// The predicate and value indexes are left as they are: what they still list is noted as a ghost.
+    fn remove(subject: String, predicate: String, object: String): bool {
+        return this.remove_with(subject, predicate, object, null, null);
+    }
+
+    /// Same as `remove`; with `batch`, the incoming side of a link to an object with very many incoming links
+    /// waits in it (`detach_later`).
+    fn remove_with(subject: String, predicate: String, object: String, batch: Removals?, clock: Clock?): bool {
+        this.writable();
+        var removed = this.remove_unmarked(subject, predicate, object, batch, clock);
+        if (removed) {
+            this.note_edit(subject, predicate, object, -1);
+        }
+        return removed;
+    }
+
+    fn remove_unmarked(subject: String, predicate: String, object: String, batch: Removals?, clock: Clock?): bool {
+        if (this.bulk_loading()) {
+            throw "graph ${this.name} is in a bulk load: triples are removed once it is finished";
+        }
+        var nS = this.find(subject);
+        var nP = this.find(predicate);
+        if (nS == null || nP == null) {
+            return false;
+        }
+        var s = nS.resolve();
+        if (object.startsWith("\"")) {
+            var count = s.value_count();
+            if (count == 0) {
+                return false;
+            }
+            // a literal the value index does not list under this subject is not stored: nothing is read
+            if (count >= SubjectCache::MIN && !this.listed_value(nS, Graph::value_hash(this.key(predicate), object), count, clock)) {
+                return false;
+            }
+            var values = s.all_values()!!;
+            var pos = -1;
+            for (i, v in values) {
+                if (pos < 0 && v.predicate == nP && v.get() == object) {
+                    pos = i;
+                }
+            }
+            if (pos < 0) {
+                return false;
+            }
+            s.remove_values_at(Array<int> { pos });
+            this.values = this.values - 1;
+            // the word index is left as it is: the search reads the values of the subjects it lists
+            this.ghost(nS, s, nP, Graph::value_hash(this.key(predicate), object));
+        } else {
+            var eO = this.lookup(this.key(object));
+            if (eO == null || !Resource::unlink(s.out, s.out_list, nP, eO.n, clock)) {
+                return false;
+            }
+            this.detach_later(nS, nP, eO, batch, clock);
+            this.links = this.links - 1;
+            this.ghost(nS, s, nP, null);
+        }
+        this.triples = this.triples - 1;
+        return true;
+    }
+
+    /// Takes the link off the incoming side of its object now, or, for an object with very many incoming links
+    /// and an update that gave a `batch`, later and together with the others (`Removals.flush`).
+    fn detach_later(nS: node<Resource>, nP: node<Resource>, eO: Entry, batch: Removals?, clock: Clock?) {
+        var me = Graph::held(this.name);
+        if (batch == null || me == null || eO.n.resolve().in_count() < Removals::INCOMING_MIN) {
+            this.detach_incoming(nS, nP, eO, clock);
+            return;
+        }
+        if (batch.incoming_graph != me) {
+            batch.flush_incoming(clock);
+            batch.incoming_graph = me;
+        }
+        var links = batch.incoming.get(eO.n);
+        if (links == null) {
+            links = Array<Link> {};
+            batch.incoming.set(eO.n, links);
+            batch.entries.set(eO.n, eO);
+        }
+        links.add(Link { predicate: nP, target: nS });
+    }
+
+    /// Takes several links off the incoming side of one object, its incoming links read once. `links`: for each,
+    /// its predicate and, as `target`, its subject. The links still queued are filed first, the queue of the district
+    /// written once, then taken off in a second reading of the incoming links: twice in all, whatever their number.
+    /// Sending each link still queued to `detach_incoming` would read all the incoming links of the object again for
+    /// each: 10 000 links just loaded towards an object of 300 000 incoming links, removed by a `DELETE WHERE` of
+    /// 82 bytes, would read 3 billion incoming links under the write lock of the bridge.
+    fn detach_group(eO: Entry, links: Array<Link>, clock: Clock?) {
+        var wanted = Map<node<Resource>, Map<node<Resource>, bool>> {};
+        for (_, l in links) {
+            var sources = wanted.get(l.predicate);
+            if (sources == null) {
+                sources = Map<node<Resource>, bool> {};
+                wanted.set(l.predicate, sources);
+            }
+            sources.set(l.target, true);
+        }
+        var found = eO.n.resolve().take_in(wanted, clock);
+        this.tidied = this.tidied - found;
+        var left = 0;
+        for (_, sources in wanted) {
+            left = left + sources.size();
+        }
+        // what was not filed is still queued: the queue is written, then the incoming links read once more
+        if (left > 0 && this.tidy_district(this.district(eO.seq), clock) > 0) {
+            this.tidied = this.tidied - eO.n.resolve().take_in(wanted, clock);
+        }
+    }
+
+    /// Takes the link (subject, predicate) off the incoming side of its object `eO`, filed or still queued.
+    /// `clock`: the clock of the request, read while the queue and the incoming links are read.
+    fn detach_incoming(nS: node<Resource>, nP: node<Resource>, eO: Entry, clock: Clock?) {
+        var o = eO.n.resolve();
+        if (Resource::unlink(o.in, o.in_list, nP, nS, clock)) {
+            this.tidied = this.tidied - 1;
+            return;
+        }
+        // Its incoming side is still queued. The queue of its district is written first, then the link is
+        // taken off the incoming side like any other. The queue is read once, by the first removal: reading it
+        // from its first link for each removal would read n times n links for n queued links (4 billion for 64 000).
+        // `tidy_district` writes `tidy_turn`: a
+        // background tidying of this queue that overlaps this removal is refused, or this is.
+        this.tidy_district(this.district(eO.seq), clock);
+        var filed = eO.n.resolve();
+        if (Resource::unlink(filed.in, filed.in_list, nP, nS, clock)) {
+            this.tidied = this.tidied - 1;
+        }
+    }
+
+    /// Removes one triple of an update that may remove many from the same subject. A subject with few literals and
+    /// links is served at once. The triples of a large subject wait in `batch` and are taken off together, its
+    /// lists read once: the caller ends with `batch.flush`. `clock`: the clock of the request, read while a long
+    /// list is read.
+    fn remove_grouped(subject: String, predicate: String, object: String, batch: Removals, clock: Clock?) {
+        this.writable();
+        var me = Graph::held(this.name);
+        var nS = this.find(subject);
+        var size = 0;
+        if (nS != null) {
+            var s = nS.resolve();
+            size = (s.value_count()) + s.out_count();
+        }
+        if (me == null || size < SubjectCache::MIN) {
+            // (the triples of a large subject that wait are taken off first: the order of the update is kept)
+            if (batch.rows.size() > 0) {
+                batch.flush_subject(clock);
+            }
+            if (clock != null) {
+                clock.read();
+            }
+            this.remove_with(subject, predicate, object, batch, clock);
+            return;
+        }
+        if (batch.graph != me || batch.subject != subject) {
+            // the incoming sides wait until the end of the loop (`Removals.flush_subject`)
+            batch.flush_subject(clock);
+            batch.graph = me;
+            batch.subject = subject;
+        }
+        batch.rows.add(TripleRow { g: this.name, s: subject, p: predicate, o: object });
+    }
+
+    /// Removes several triples of one subject, `rows` (their `p` and `o`), reading its literals and its links
+    /// once. Returns how many were stored. What each removal leaves is what `remove` leaves: counters, ghosts of
+    /// the indexes, incoming sides, the list of edits. The order of what stays is kept.
+    fn remove_group(subject: String, rows: Array<TripleRow>, clock: Clock?, batch: Removals?): int {
+        this.writable();
+        if (this.bulk_loading()) {
+            throw "graph ${this.name} is in a bulk load: triples are removed once it is finished";
+        }
+        var nS = this.find(subject);
+        if (nS == null) {
+            return 0;
+        }
+        var s = nS.resolve();
+        // what is asked, by predicate: literal -> predicate as written, object -> object as written
+        var texts = Map<node<Resource>, Map<String, String>> {};
+        var targets = Map<node<Resource>, Map<node<Resource>, String>> {};
+        var written = Map<node<Resource>, String> {};
+        var entries = Map<node<Resource>, Entry> {};
+        for (_, row in rows) {
+            var nP = this.find(row.p);
+            if (nP != null) {
+                written.set(nP, row.p);
+                if (row.o.startsWith("\"")) {
+                    var asked = texts.get(nP);
+                    if (asked == null) {
+                        asked = Map<String, String> {};
+                        texts.set(nP, asked);
+                    }
+                    asked.set(row.o, row.p);
+                } else {
+                    var eO = this.lookup(this.key(row.o));
+                    if (eO != null) {
+                        var asked = targets.get(nP);
+                        if (asked == null) {
+                            asked = Map<node<Resource>, String> {};
+                            targets.set(nP, asked);
+                        }
+                        asked.set(eO.n, row.o);
+                        entries.set(eO.n, eO);
+                    }
+                }
+            }
+        }
+        var removed = 0;
+        var touched = Map<node<Resource>, bool> {};
+        var read = 0;
+        // the literals: one reading, then the places found are taken off from the last to the first
+        var values: Array<Value>? = null;
+        if (texts.size() > 0) {
+            values = s.all_values();
+        }
+        if (values != null && texts.size() > 0) {
+            var places = Array<int> {};
+            var gone = Array<TripleRow> {};
+            var hashes = Array<int> {};
+            for (i, v in values) {
+                read = SubjectCache::turn(read, clock);
+                var asked = texts.get(v.predicate);
+                if (asked != null) {
+                    var text = v.get();
+                    var p = asked.get(text);
+                    if (p != null) {
+                        asked.remove(text);
+                        places.add(i);
+                        gone.add(TripleRow { g: this.name, s: subject, p: p, o: text });
+                        hashes.add(Graph::value_hash(this.key(p), text));
+                        touched.set(v.predicate, true);
+                    }
+                }
+            }
+            s.remove_values_at(places);
+            // the word index is not touched: the search reads again the values of the subjects it gives
+            for (k, row in gone) {
+                read = Graph::passed(clock, read, 1, 64);
+                this.values = this.values - 1;
+                this.triples = this.triples - 1;
+                this.ghost_value(nS, hashes[k]);
+                this.note_edit(subject, row.p, row.o, -1);
+                removed = removed + 1;
+            }
+        }
+        // the links: the same, in the resource then in its list
+        if (targets.size() > 0) {
+            var found = Array<Link> {};
+            var names = Array<TripleRow> {};
+            var inside = s.out;
+            if (inside != null) {
+                var places = Array<int> {};
+                for (i, l in inside) {
+                    var p = targets.get(l.predicate)?.get(l.target);
+                    if (p != null) {
+                        targets.get(l.predicate)!!.remove(l.target);
+                        places.add(i);
+                        found.add(Link { predicate: l.predicate, target: l.target });
+                        names.add(TripleRow { g: this.name, s: subject, p: written.get(l.predicate)!!, o: p });
+                    }
+                }
+                for (var k = places.size() - 1; k >= 0; k--) {
+                    inside.remove(places[k]);
+                }
+            }
+            var list = s.out_list;
+            if (list != null) {
+                // a node container cannot be modified while it is read: find first, remove after
+                var places = Array<int> {};
+                for (i, l in list) {
+                    read = SubjectCache::turn(read, clock);
+                    var p = targets.get(l.predicate)?.get(l.target);
+                    if (p != null) {
+                        targets.get(l.predicate)!!.remove(l.target);
+                        places.add(i);
+                        found.add(Link { predicate: l.predicate, target: l.target });
+                        names.add(TripleRow { g: this.name, s: subject, p: written.get(l.predicate)!!, o: p });
+                    }
+                }
+                for (var k = places.size() - 1; k >= 0; k--) {
+                    list.remove(places[k]);
+                }
+            }
+            for (k, l in found) {
+                this.detach_later(nS, l.predicate, entries.get(l.target)!!, batch, clock);
+                this.links = this.links - 1;
+                this.triples = this.triples - 1;
+                this.note_edit(subject, names[k].p, names[k].o, -1);
+                touched.set(l.predicate, true);
+                removed = removed + 1;
+                if (clock != null) {
+                    // the incoming side of each object is read to find the link: see `detach_incoming`
+                    clock.read();
+                }
+            }
+        }
+        // after the removals: is the subject still listed rightly under each predicate touched? One reading for all
+        if (touched.size() > 0) {
+            this.ghost_predicates_of(nS, s, touched, clock);
+        }
+        return removed;
+    }
+
+    /// Writes the queued incoming links of one district, in one transaction. Returns how many. `clock`: the clock of
+    /// the request whose removal files the queue (`detach_incoming`, `detach_group`), read on the way; null
+    /// for the background tidying, which runs in a transaction of its own, out of the write lock of the bridge.
+    fn tidy_district(d: int, clock: Clock?): int {
+        var queue = this.pending.get(d);
+        if (queue == null) {
+            return 0;
+        }
+        var n = 0;
+        for (_, link in queue) {
+            SubjectCache::turn(n, clock);
+            link.target.resolve().add_in(Link { predicate: link.predicate, target: link.source }, this.link_threshold);
+            n = n + 1;
+        }
+        queue.removeAll();
+        // not `pending_count`, which every write that adds a link writes: see `filed`
+        this.filed = (this.filed ?? 0) + n;
+        this.tidied = this.tidied + n;
+        // The tidying runs in the background, beside the writes. A removal that takes out of the queue the very
+        // links this transaction is filing must not be merged with it: the links would stay on the incoming side
+        // of a triple that is gone. Most of the time the two write different counts and GreyCat refuses the
+        // second; when the removal takes the whole queue, both write the same count, and would be silently
+        // merged (33 333 triples added then removed, one district, and a graph that "bears" incoming links of
+        // triples it does not hold). Both write a number of their own here.
+        this.tidy_turn = Graph::drawn();
+        return n;
+    }
+
+    /// Tidies the first district that has queued links. Returns how many links were written, 0 when nothing waits.
+    fn tidy_next(): int {
+        for (d, queue in this.pending) {
+            if (queue.size() > 0) {
+                return this.tidy_district(d, null);
+            }
+        }
+        return 0;
+    }
+
+    /// Walks the triples matching a pattern, a null term matching anything. False when the page is full.
+    fn match(s: String?, p: String?, o: String?, c: MatchCollector): bool {
+        return this.walk(s, p, o, c, 0, 0);
+    }
+
+    /// Same as `match`, starting where a previous page stopped: at `pos` in the list of `phase`.
+    /// What a walk follows depends on the pattern:
+    /// - a subject: that resource alone;
+    /// - an object that is a resource: its incoming links kept inside (phase 0), its list of
+    ///   incoming links (phase 1), then the links still queued for its district (phase 2);
+    /// - a predicate and a literal: the subjects listed under their hash; a literal alone: the same
+    ///   for each predicate of the graph in turn (the phase is the rank of the predicate);
+    /// - a predicate alone: the subjects that use it;
+    /// - nothing: every resource, by creation number.
+    fn walk(s: String?, p: String?, o: String?, c: MatchCollector, phase: int, pos: int): bool {
+        var nP: node<Resource>? = null;
+        if (p != null) {
+            nP = this.find(p);
+            if (nP == null) {
+                return true;
+            }
+        }
+        var literal = o != null && o.startsWith("\"");
+        var nO: node<Resource>? = null;
+        if (o != null && !literal) {
+            nO = this.find(o);
+            if (nO == null) {
+                return true;
+            }
+        }
+        if (s != null) {
+            var nS = this.find(s);
+            if (nS == null) {
+                return true;
+            }
+            c.at(0, 0);
+            return Graph::emit(nS, nP, nO, o, literal, c);
+        }
+        if (nO != null) {
+            // A link is written on its object or queued, never both: the response is complete whatever waits.
+            var target = c.load(nO);
+            var inside = target.in;
+            if (phase == 0 && inside != null) {
+                c.at(0, 0);
+                c.passes(inside.size());
+                // counted: the length of the list has just been counted, in a single call (`c.passes`)
+                for (_, l in inside) {
+                    if (nP == null || l.predicate == nP) {
+                        if (!c.accept(c.load(l.target).term(), l.predicate.resolve().term(), target.term())) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            var list = target.in_list;
+            if (phase <= 1 && list != null) {
+                var from = 0;
+                if (phase == 1) {
+                    from = pos;
+                }
+                c.passes(list.size());
+                // the place after the last element reached
+                var extent = from;
+                // counted: the length of the list has just been counted, in a single call (`c.passes`)
+                for (i, l in list[from..]) {
+                    extent = i + 1;
+                    if (nP == null || l.predicate == nP) {
+                        c.at(1, i);
+                        if (!c.accept(c.load(l.target).term(), l.predicate.resolve().term(), target.term())) {
+                            c.reach(list, extent);
+                            return false;
+                        }
+                    }
+                }
+                c.reach(list, extent);
+            }
+            if (this.waiting() > 0) {
+                var queue = this.pending.get(this.district(this.lookup(this.key(o!!))!!.seq));
+                if (queue != null) {
+                    var from = 0;
+                    if (phase == 2) {
+                        from = pos;
+                    }
+                    c.passes(queue.size());
+                    var extent = from;
+                    // counted: the length of the list has just been counted, in a single call (`c.passes`)
+                    for (i, l in queue[from..]) {
+                        extent = i + 1;
+                        if (l.target == nO && (nP == null || l.predicate == nP)) {
+                            c.at(2, i);
+                            if (!c.accept(c.load(l.source).term(), l.predicate.resolve().term(), target.term())) {
+                                c.reach(queue, extent);
+                                return false;
+                            }
+                        }
+                    }
+                    c.reach(queue, extent);
+                }
+            }
+            return true;
+        }
+        var subjects = this.by_seq;
+        if (literal && this.values_done == true) {
+            if (nP == null) {
+                // a literal alone: the value index is asked for each predicate of the graph in turn.
+                // The phase is the rank of the predicate, the position is in its list.
+                var predicates = this.predicate_index!!;
+                var rank = 0;
+                for (predicate, _ in predicates) {
+                    // the hash of the predicate and the value is computed again for each predicate (it is the key of
+                    // the value index): its cost follows the size of the value
+                    c.weigh(o!!.size());
+                    if (rank >= phase) {
+                        var listed = this.value_hashes!!.get(Graph::value_hash(this.key(predicate.resolve().term()), o!!));
+                        if (listed != null) {
+                            var from = 0;
+                            if (rank == phase) {
+                                from = pos;
+                            }
+                            c.passes(listed.size());
+                            var extent = from;
+                            // counted: the length of the list has just been counted, in a single call (`c.passes`)
+                            for (i, n in listed[from..]) {
+                                extent = i + 1;
+                                c.at(rank, i);
+                                if (!c.load(n).emit_values(c, predicate, o)) {
+                                    c.reach(listed, extent);
+                                    return false;
+                                }
+                            }
+                            c.reach(listed, extent);
+                        }
+                    }
+                    rank = rank + 1;
+                }
+                return true;
+            }
+            // from the predicate and the literal: the subjects listed under their hash
+            subjects = this.value_hashes!!.get(Graph::value_hash(this.key(p!!), o!!));
+        } else if (nP != null && this.predicates_done == true) {
+            // from the predicate: the subjects that use it
+            subjects = this.predicate_index!!.get(nP);
+        }
+        // else nothing to start from, or an index a bulk load has not written yet: every resource is read
+        if (subjects == null) {
+            return true;
+        }
+        c.passes(subjects.size());
+        var extent = pos;
+        // counted: the length of the list has just been counted, in a single call (`c.passes`)
+        for (i, n in subjects[pos..]) {
+            extent = i + 1;
+            c.at(0, i);
+            if (!Graph::emit(n, nP, nO, o, literal, c)) {
+                c.reach(subjects, extent);
+                return false;
+            }
+        }
+        c.reach(subjects, extent);
+        return true;
+    }
+
+    /// Triples of one subject, the resource of `n`, matching the predicate and the object. The subject is loaded whole,
+    /// and counted (`MatchCollector.load`).
+    static fn emit(n: node<Resource>, nP: node<Resource>?, nO: node<Resource>?, o: String?, literal: bool, c: MatchCollector): bool {
+        var r = c.load(n);
+        if (o == null || literal) {
+            if (!r.emit_values(c, nP, o)) {
+                return false;
+            }
+        }
+        if (o == null || !literal) {
+            if (!r.emit_out(c, nP, nO)) {
+                return false;
+            }
+        }
+        return true;
+    }
+}

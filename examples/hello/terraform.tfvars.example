@@ -1,0 +1,30 @@
+# Settings of one installation. Copy to terraform.tfvars (ignored by git) and fill in.
+# Secrets never go in this file: export TF_VAR_clever_token, TF_VAR_clever_secret and TF_VAR_state_passphrase.
+
+organisation = "orga_00000000-0000-0000-0000-000000000000"
+
+# This repository, at a commit you have read: GreyCat is built from it. Take the commit of a release tag, or one that
+# a branch or a tag of repository keeps pointing to: every later plan, destroy included, needs one to point to it.
+# target=cke fetches the code from an https:// address only.
+code = {
+  repository = "https://git.example.com/greycat-clever-cloud.git"
+  commit     = "<commit you have read, 40 hexadecimal characters>"
+}
+
+# Sizes on linux: GreyCat holds greycat_cache in memory.
+# greycat_flavor = "S"
+# greycat_cache  = "1GB"
+
+# A public address on linux; without it, GreyCat answers inside its Network Group only.
+# public_domain = "greycat.example.com"
+
+# Scheduled backups of the store (linux only). With an S3 bucket of your own (repository), its keys are secrets:
+# TF_VAR_backup_repository_key_id and TF_VAR_backup_repository_key_secret.
+# backup = {
+#   interval_hours       = 6
+#   keep_daily           = 7
+#   keep_weekly          = 4
+#   keep_monthly         = 6
+#   check_interval_hours = 24
+#   max_age_hours        = 18
+# }

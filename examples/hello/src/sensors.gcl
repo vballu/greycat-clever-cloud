@@ -1,0 +1,121 @@
+/// Sensors and their readings, one time series per sensor.
+
+/// A sensor: the unit of its readings, and the readings by time.
+type Sensor {
+    unit: String;
+    readings: nodeTime<float>;
+}
+
+/// Every sensor, by name.
+var sensors: nodeIndex<String, node<Sensor>>;
+
+/// What summary returns. min, max, mean, last and last_time are null for a sensor without readings.
+@volatile
+type Summary {
+    sensor: String;
+    unit: String;
+    count: int;
+    min: float?;
+    max: float?;
+    mean: float?;
+    last: float?;
+    last_time: time?;
+}
+
+abstract type Sensors {
+    static NAME_MAX: int = 64;
+    static UNIT_MAX: int = 16;
+
+    /// The setting SENSORS_VALUE_MAX: the largest absolute value of a reading, or null when it is not set. The launcher
+    /// stops the start on a value out of its range (launcher.ranges in the configuration); any other is an error here.
+    static fn value_max(): int? {
+        var text = System::getEnv("SENSORS_VALUE_MAX");
+        if (text == null || text == "") {
+            return null;
+        }
+        return int::parse(text);
+    }
+
+    /// A reading of at most `max` in absolute value, when `max` is not null, or an error that says so.
+    static fn check_value(value: float, max: int?) {
+        if (max != null && (value > (max as float) || value < -(max as float))) {
+            throw "a reading is at most ${max} in absolute value (SENSORS_VALUE_MAX)";
+        }
+    }
+
+    /// A name of 1 to NAME_MAX characters and a unit of 1 to UNIT_MAX characters, or an error that says which.
+    static fn check(sensor: String, unit: String) {
+        if (sensor.size() == 0 || sensor.size() > Sensors::NAME_MAX) {
+            throw "sensor is a name of 1 to ${Sensors::NAME_MAX} characters";
+        }
+        if (unit.size() == 0 || unit.size() > Sensors::UNIT_MAX) {
+            throw "unit is 1 to ${Sensors::UNIT_MAX} characters";
+        }
+    }
+
+    /// Records one reading at `moment`. The first reading of a sensor creates it with its unit; a later reading in
+    /// another unit is refused, and nothing is written. A reading at the time of an earlier one replaces it.
+    /// Returns the number of readings of the sensor.
+    static fn add(sensor: String, unit: String, moment: time, value: float): int {
+        Sensors::check(sensor, unit);
+        var n = sensors.get(sensor);
+        if (n == null) {
+            n = node<Sensor> { Sensor { unit: unit, readings: nodeTime<float> {} } };
+            sensors.set(sensor, n);
+        } else if (n->unit != unit) {
+            throw "sensor ${sensor} records in ${n->unit}, not in ${unit}";
+        }
+        n->readings.setAt(moment, value);
+        return n->readings.size();
+    }
+
+    /// The summary of every reading of a sensor. An unknown sensor is an error.
+    static fn summarise(sensor: String): Summary {
+        var n = sensors.get(sensor);
+        if (n == null) {
+            throw "unknown sensor: ${sensor}";
+        }
+        var count = 0;
+        var low = 0.0;
+        var high = 0.0;
+        var total = 0.0;
+        for (_, v in n->readings) {
+            if (count == 0 || v < low) {
+                low = v;
+            }
+            if (count == 0 || v > high) {
+                high = v;
+            }
+            total = total + v;
+            count = count + 1;
+        }
+        if (count == 0) {
+            return Summary { sensor: sensor, unit: n->unit, count: 0, min: null, max: null, mean: null, last: null, last_time: null };
+        }
+        return Summary {
+            sensor: sensor,
+            unit: n->unit,
+            count: count,
+            min: low,
+            max: high,
+            mean: total / (count as float),
+            last: n->readings.last(),
+            last_time: n->readings.lastTime(),
+        };
+    }
+}
+
+/// Records a reading now, within SENSORS_VALUE_MAX. Permission `record`: the role sensor.
+@expose
+@permission("record")
+fn record(sensor: String, unit: String, value: float): int {
+    Sensors::check_value(value, Sensors::value_max());
+    return Sensors::add(sensor, unit, time::now(), value);
+}
+
+/// The summary of the readings of a sensor. Permission `read`: the role reader.
+@expose
+@permission("read")
+fn summary(sensor: String): Summary {
+    return Sensors::summarise(sensor);
+}

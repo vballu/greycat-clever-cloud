@@ -1,0 +1,160 @@
+/// In the GreyCat-native architecture, an update receives the rights and limits of the token, like a read. What the
+/// pattern reads is read under these rights; what is written is checked before it is written.
+
+/// Applies an update for a token. Returns "" when it goes through, otherwise the bare refusal message.
+fn dw_update(text: String, readable: Array<String>?, closed: Array<String>?, visible: Array<String>?, hidden: Array<String>?, writable: Array<String>?, seconds: int, rows: int, no_words: bool): String {
+    try {
+        update_within(text, false, "m", null, null, readable, closed, visible, hidden, writable, seconds, rows, no_words);
+    } catch (e) {
+        return e.message ?? "no message";
+    }
+    return "";
+}
+
+fn dw_data() {
+    for (_, name in graphs()) {
+        if (name == "default" || name.startsWith("<http://example.org/")) {
+            drop_graph(name);
+        }
+    }
+    ingest("default", ["<http://example.org/s> <http://example.org/label> \"secret de Nantes\" .", "<http://example.org/s> <http://example.org/pop> \"7\"^^<http://www.w3.org/2001/XMLSchema#integer> ."]);
+    ingest("<http://example.org/alice>", ["<http://example.org/a1> <http://example.org/label> \"pont\" .", "<http://example.org/a2> <http://example.org/label> \"gare\" .", "<http://example.org/a3> <http://example.org/pop> \"3\"^^<http://www.w3.org/2001/XMLSchema#integer> ."]);
+    ingest("<http://example.org/victim>", ["<http://example.org/v1> <http://example.org/label> \"hidden\" .", "<http://example.org/v2> <http://example.org/pop> \"9\"^^<http://www.w3.org/2001/XMLSchema#integer> ."]);
+}
+
+/// Everything the test graphs hold, as sorted rows: to assert that nothing changed.
+fn dw_state(): String {
+    var b = Buffer {};
+    for (_, name in ["default", "<http://example.org/alice>", "<http://example.org/victim>", "<http://example.org/neuf>"]) {
+        b.add("${name}: ${sorted_rows(name, null, null, null)}\n");
+    }
+    return b.toString();
+}
+
+fn dw_denied(told: String): bool {
+    return told.startsWith("execution: permission denied");
+}
+
+@test
+fn test_a_computed_word_search_and_too_many_copied_rows_are_refused() {
+    dw_data();
+    var before = dw_state();
+    // word search through a computed predicate, under a token that forbids it
+    var by_words = dw_update("INSERT { ?s <http://example.org/a> \"calcule\" } WHERE { BIND(IRI(CONCAT(\"urn:greycat:\",\"words\")) AS ?p) ?s ?p \"secret\" }", null, null, null, null, null, 0, 0, true);
+    Assert::isTrue(dw_denied(by_words) && by_words.contains("word search"));
+    Assert::equals(dw_state(), before);
+    // five triples copied under a limit of one triple
+    var over_rows = dw_update("INSERT { GRAPH <http://example.org/neuf> { ?s ?p ?o } } WHERE { GRAPH ?g { ?s ?p ?o } }", null, null, null, null, null, 0, 1, false);
+    Assert::isTrue(over_rows.startsWith("execution: limit exceeded") && over_rows.contains("TRIPLESTORE_SOLUTIONS_MAX"));
+    Assert::equals(dw_state(), before);
+    // without these rules, both go through
+    Assert::equals(dw_update("INSERT { ?s <http://example.org/a> \"calcule\" } WHERE { BIND(IRI(CONCAT(\"urn:greycat:\",\"words\")) AS ?p) ?s ?p \"secret\" }", null, null, null, null, null, 0, 0, false), "");
+    Assert::equals(dw_update("INSERT { GRAPH <http://example.org/neuf> { ?s ?p ?o } } WHERE { GRAPH ?g { ?s ?p ?o } }", null, null, null, null, null, 0, 100, false), "");
+    Assert::equals(sorted_rows("<http://example.org/neuf>", null, null, null).size(), 5);
+    dw_data();
+}
+
+@test
+fn test_what_an_update_reads_is_read_under_the_rights_of_the_token() {
+    dw_data();
+    var alice = ["http://example.org/alice"];
+    // a closed graph, or one outside the readable graphs, is not read in a WHERE: nothing is copied
+    Assert::equals(dw_update("INSERT { GRAPH <http://example.org/alice> { ?s <http://example.org/vu> ?o } } WHERE { GRAPH <http://example.org/victim> { ?s ?p ?o } }", null, ["http://example.org/victim"], null, null, null, 0, 0, false), "");
+    Assert::equals(dw_update("INSERT { GRAPH <http://example.org/alice> { ?s <http://example.org/vu> ?o } } WHERE { GRAPH ?g { ?s <http://example.org/label> ?o FILTER(?g != <http://example.org/alice>) } }", alice, null, null, null, null, 0, 0, false), "");
+    Assert::equals(dw_update("INSERT { GRAPH <http://example.org/alice> { ?s <http://example.org/vu> ?o } } USING <http://example.org/victim> WHERE { ?s ?p ?o }", alice, null, null, null, null, 0, 0, false), "");
+    Assert::equals(dw_update("WITH <http://example.org/alice> INSERT { ?s <http://example.org/vu> ?o } WHERE { ?x ?y ?z FILTER EXISTS { GRAPH <http://example.org/victim> { ?s ?p ?o } } }", alice, null, null, null, null, 0, 0, false), "");
+    Assert::equals(sorted_rows("<http://example.org/alice>", null, "<http://example.org/vu>", null).size(), 0);
+    // ADD, COPY and MOVE do not read a closed graph: for the token, it does not exist
+    for (_, text in ["ADD <http://example.org/victim> TO <http://example.org/alice>", "COPY <http://example.org/victim> TO <http://example.org/alice>", "MOVE <http://example.org/victim> TO <http://example.org/alice>"]) {
+        var told = dw_update(text, alice, null, null, null, null, 0, 0, false);
+        Assert::isTrue(told.contains("does not exist"));
+        Assert::equals(dw_update(text.replace(" <http://example.org/victim>", " SILENT <http://example.org/victim>"), alice, null, null, null, null, 0, 0, false), "");
+    }
+    Assert::equals(sorted_rows("<http://example.org/alice>", null, null, null).size(), 3);
+    Assert::equals(sorted_rows("<http://example.org/victim>", null, null, null).size(), 2);
+    // a hidden predicate is not read in a WHERE, whatever the spelling
+    var hidden = ["<http://example.org/pop>"];
+    Assert::equals(dw_update("INSERT { GRAPH <http://example.org/alice> { ?s <http://example.org/vu> ?o } } WHERE { GRAPH ?g { ?s <http://example.org/pop> ?o } }", null, null, null, hidden, null, 0, 0, false), "");
+    Assert::equals(dw_update("INSERT { GRAPH <http://example.org/alice> { ?s <http://example.org/vu> ?o } } WHERE { GRAPH ?g { ?s ?p ?o FILTER(isNumeric(?o)) } }", null, null, null, hidden, null, 0, 0, false), "");
+    Assert::equals(dw_update("INSERT { GRAPH <http://example.org/alice> { ?s <http://example.org/vu> ?o } } WHERE { VALUES ?p { <http://example.org/pop> } GRAPH ?g { ?s ?p ?o } }", null, null, ["<http://example.org/label>", "<http://example.org/vu>"], null, null, 0, 0, false), "");
+    Assert::equals(sorted_rows("<http://example.org/alice>", null, "<http://example.org/vu>", null).size(), 0);
+    // word search: through the predicate, through the function, and under a token that hides predicates
+    var by_predicate = dw_update("INSERT { ?s <http://example.org/vu> true } WHERE { ?s <urn:greycat:words> \"secret\" }", null, null, null, null, null, 0, 0, true);
+    var by_function = dw_update("INSERT { ?s <http://example.org/vu> true } WHERE { ?s <http://example.org/label> ?l FILTER(<urn:greycat:contains>(?l, \"secret\")) }", null, null, null, null, null, 0, 0, true);
+    var under_hidden = dw_update("INSERT { ?s <http://example.org/vu> true } WHERE { ?s <urn:greycat:words> \"secret\" }", null, null, null, hidden, null, 0, 0, false);
+    Assert::isTrue(dw_denied(by_predicate) && dw_denied(by_function) && dw_denied(under_hidden));
+    // the limits of the token: rows, deadline
+    var rows = dw_update("INSERT { ?s <http://example.org/vu> ?o } WHERE { GRAPH ?g { ?s ?p ?o } }", null, null, null, null, null, 0, 2, false);
+    Assert::isTrue(rows.startsWith("execution: limit exceeded"));
+    var many = Buffer {};
+    for (var i = 0; i < 3000; i++) {
+        many.add("${i} ");
+    }
+    var late = dw_update("INSERT { <http://example.org/s> <http://example.org/vu> ?a } WHERE { VALUES ?a { ${many.toString()} } VALUES ?b { ${many.toString()} } FILTER(?a + ?b < 0) }", null, null, null, null, null, 1, 0, false);
+    Assert::isTrue(late.startsWith("execution: deadline exceeded") || late.startsWith("execution: limit exceeded"));
+    Assert::equals(sorted_rows("default", null, "<http://example.org/vu>", null).size(), 0);
+    dw_data();
+}
+
+@test
+fn test_what_an_update_writes_is_checked_before_it_is_written() {
+    dw_data();
+    var before = dw_state();
+    var alice = ["http://example.org/alice"];
+    var both = ["http://example.org/alice", "http://example.org/victim", "default"];
+    // outside the writable graphs: every form of write
+    var outside = ["INSERT DATA { GRAPH <http://example.org/victim> { <http://example.org/x> <http://example.org/p> 1 } }", "INSERT DATA { <http://example.org/x> <http://example.org/p> 1 }",
+        "DELETE DATA { GRAPH <http://example.org/victim> { <http://example.org/v1> <http://example.org/label> \"hidden\" } }",
+        "DELETE WHERE { GRAPH <http://example.org/victim> { ?s ?p ?o } }", "DELETE { GRAPH ?g { ?s ?p ?o } } WHERE { GRAPH ?g { ?s ?p ?o } }",
+        "INSERT { GRAPH <http://example.org/victim> { ?s <http://example.org/p> 1 } } WHERE { GRAPH <http://example.org/alice> { ?s ?p ?o } }",
+        "INSERT { GRAPH ?g { <http://example.org/x> <http://example.org/p> 1 } } WHERE { VALUES ?g { <http://example.org/alice> <http://example.org/victim> } }",
+        "WITH <http://example.org/victim> INSERT { <http://example.org/x> <http://example.org/p> 1 } WHERE { }",
+        "CLEAR GRAPH <http://example.org/victim>", "DROP GRAPH <http://example.org/victim>", "CLEAR DEFAULT", "DROP ALL", "CLEAR NAMED", "CREATE GRAPH <http://example.org/neuf>", "CREATE GRAPH <http://example.org/victim>",
+        "ADD <http://example.org/alice> TO <http://example.org/victim>", "COPY <http://example.org/alice> TO <http://example.org/victim>", "MOVE <http://example.org/alice> TO <http://example.org/victim>", "MOVE <http://example.org/victim> TO <http://example.org/alice>",
+        "LOAD SILENT <http://example.org/doc> INTO GRAPH <http://example.org/victim>",
+        // a refused operation stops the request: the permitted one after it is not applied
+        "INSERT DATA { GRAPH <http://example.org/victim> { <http://example.org/x> <http://example.org/p> 1 } } ; INSERT DATA { GRAPH <http://example.org/alice> { <http://example.org/x> <http://example.org/p> 1 } }"];
+    for (i, text in outside) {
+        var told = dw_update(text, both, null, null, null, alice, 0, 0, false);
+        if (!dw_denied(told)) {
+            println("write outside the writable graphs, case ${i}: ${told}");
+        }
+        Assert::isTrue(dw_denied(told));
+        Assert::equals(dw_state(), before);
+    }
+    // a graph open for writing but closed for reading is not written either
+    Assert::isTrue(dw_denied(dw_update("INSERT DATA { GRAPH <http://example.org/victim> { <http://example.org/x> <http://example.org/p> 1 } }", null, ["http://example.org/victim"], null, null, ["http://example.org/victim"], 0, 0, false)));
+    Assert::isTrue(dw_denied(dw_update("INSERT DATA { GRAPH <http://example.org/victim> { <http://example.org/x> <http://example.org/p> 1 } }", alice, null, null, null, null, 0, 0, false)));
+    // a hidden predicate, or one outside the list of visible predicates, is neither written nor removed
+    var hidden = ["<http://example.org/pop>"];
+    var only = ["<http://example.org/label>"];
+    for (_, text in ["INSERT DATA { <http://example.org/x> <http://example.org/pop> 1 }", "DELETE DATA { <http://example.org/s> <http://example.org/pop> 7 }",
+        "INSERT { ?s <http://example.org/pop> 1 } WHERE { ?s <http://example.org/label> ?l }", "INSERT { ?s ?p 1 } WHERE { ?s <http://example.org/label> ?l VALUES ?p { <http://example.org/pop> } }",
+        "DELETE { ?s <http://example.org/pop> ?o } WHERE { ?s <http://example.org/label> ?l BIND(7 AS ?o) }",
+        "CLEAR DEFAULT", "DROP GRAPH <http://example.org/alice>", "COPY <http://example.org/alice> TO DEFAULT", "MOVE <http://example.org/alice> TO <http://example.org/victim>"]) {
+        Assert::isTrue(dw_denied(dw_update(text, null, null, null, hidden, null, 0, 0, false)));
+        Assert::isTrue(dw_denied(dw_update(text, null, null, only, null, null, 0, 0, false)));
+        Assert::equals(dw_state(), before);
+    }
+    // what the token permits goes through: writing into its graph, with a visible predicate, reading what it reads
+    Assert::equals(dw_update("INSERT DATA { GRAPH <http://example.org/alice> { <http://example.org/x> <http://example.org/label> \"neuf\" } }", both, null, null, hidden, alice, 0, 0, false), "");
+    Assert::equals(dw_update("INSERT { GRAPH <http://example.org/alice> { ?s <http://example.org/label> \"vu\" } } WHERE { GRAPH <http://example.org/victim> { ?s <http://example.org/label> ?l } }", both, null, only, null, alice, 0, 0, false), "");
+    Assert::equals(dw_update("ADD <http://example.org/victim> TO <http://example.org/alice>", both, null, null, null, alice, 0, 0, false), "");
+    Assert::equals(dw_update("DELETE WHERE { GRAPH <http://example.org/alice> { <http://example.org/a2> ?p ?o } }", both, null, null, null, alice, 0, 0, false), "");
+    Assert::equals(dw_update("CLEAR SILENT GRAPH <http://example.org/absent>", both, null, null, null, alice, 0, 0, false), "");
+    Assert::equals(sorted_rows("<http://example.org/alice>", null, null, null).size(), 6);
+    Assert::equals(sorted_rows("<http://example.org/victim>", null, null, null).size(), 2);
+    // NAMED and ALL name only what the token reads: with a single readable and writable graph, only that one is cleared
+    Assert::equals(dw_update("CLEAR NAMED", alice, null, null, null, alice, 0, 0, false), "");
+    Assert::equals(sorted_rows("<http://example.org/alice>", null, null, null).size(), 0);
+    Assert::equals(sorted_rows("<http://example.org/victim>", null, null, null).size(), 2);
+    // without a token, `update` writes into every graph
+    Assert::isTrue(update("INSERT DATA { GRAPH <http://example.org/victim> { <http://example.org/x> <http://example.org/pop> 1 } }", false, "m", null, null));
+    Assert::equals(sorted_rows("<http://example.org/victim>", null, null, null).size(), 3);
+    dw_data();
+    for (_, name in graphs()) {
+        if (name == "default" || name.startsWith("<http://example.org/")) {
+            drop_graph(name);
+        }
+    }
+}

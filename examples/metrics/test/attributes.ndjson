@@ -1,0 +1,2 @@
+{"c":"attr.cpu","l":{"app_id":"app_attr","owner_id":"orga_attr"},"a":{"zone":"z1","rack":"r7"},"v":[[1793372347000000,1.5],[1793372287000000,2]]}
+{"c":"attr.mem","l":{"app_id":"app_attr"},"a":{"zone":"z2"},"v":[[1793372347000000,true]]}

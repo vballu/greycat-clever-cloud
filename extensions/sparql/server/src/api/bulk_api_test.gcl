@@ -1,0 +1,1489 @@
+/// Tests of the bulk load: it must give the same graph as loading triple by triple.
+
+fn put(name: String, lines: Array<String>): String {
+    File::mkdir("files/automate/t_bulk");
+    var w = TextWriter<String> { path: "files/automate/t_bulk/${name}" };
+    for (_, l in lines) {
+        w.writeln(l);
+    }
+    w.flush();
+    return "automate/t_bulk/${name}";
+}
+
+/// The number of the sorted set a graph is bound to, as its loader gives it with every pass: 0 for a graph
+/// bound to none, whose passes are then refused.
+fn held_stamp(graph: String): int {
+    return bulk_progress(graph).sort;
+}
+
+fn sorted_rows(graph: String, s: String?, p: String?, o: String?): Array<String> {
+    var out = Array<String> {};
+    for (_, r in match(graph, s, p, o, 0, 1000).rows) {
+        out.add("${r.s} ${r.p} ${r.o}");
+    }
+    out.sort(SortOrder::asc);
+    return out;
+}
+
+/// The Nantes example, sorted as bulk_sort.py does: terms in order and numbered by rank.
+/// 0 <e:City> 1 <e:Country> 2 <e:France> 3 <e:Nantes> 4 <e:Paris> 5 <e:capital> 6 <e:country> 7 <e:label> 8 <e:type>
+fn bulk_nantes(graph: String) {
+    bulk_nantes_triples(graph);
+    bulk_predicates(graph, put("${graph}_predicates", ["5\t2", "6\t3", "6\t4", "7\t3", "7\t4", "8\t2", "8\t3", "8\t4"]), 0, held_stamp(graph));
+    bulk_value_keys(graph, put("${graph}_keys", [
+        "${Graph::value_hash("<e:label>", "\"Nantes\"@fr")}\t3", "${Graph::value_hash("<e:label>", "\"Naoned\"@br")}\t3", "${Graph::value_hash("<e:label>", "\"Paris\"@fr")}\t4",
+    ]), 0, held_stamp(graph));
+    bulk_finish(graph, held_stamp(graph));
+}
+
+/// The stamp of the sorted set of the Nantes example: `bulk_nantes_triples` binds its graph to it.
+fn nantes_stamp(): int {
+    return 1234;
+}
+
+fn nantes_terms(): Array<String> {
+    return ["<e:City>", "<e:Country>", "<e:France>", "<e:Nantes>", "<e:Paris>", "<e:capital>", "<e:country>", "<e:label>", "<e:type>"];
+}
+
+fn nantes_values(): Array<String> {
+    return ["3\t7\t\"Nantes\"@fr", "3\t7\t\"Naoned\"@br", "4\t7\t\"Paris\"@fr"];
+}
+
+fn nantes_incoming(): Array<String> {
+    return ["0\t8\t3", "0\t8\t4", "1\t8\t2", "2\t6\t3", "2\t6\t4", "4\t5\t2"];
+}
+
+fn nantes_links(): Array<String> {
+    return ["2\t5\t4", "2\t8\t1", "3\t6\t2", "3\t8\t0", "4\t6\t2", "4\t8\t0"];
+}
+
+/// The whole proof of `bulk_adopt`, as the loader sends it: every term, every value, every link, then the binding.
+fn adopt_full(graph: String, terms: Array<String>, values: Array<String>, links: Array<String>, stamp: int): bool {
+    bulk_adopt_terms(graph, put("${graph}_proof_terms", terms), 0, stamp);
+    if (values.size() > 0) {
+        bulk_adopt_values(graph, put("${graph}_proof_values", values), 0, stamp);
+    }
+    if (links.size() > 0) {
+        bulk_adopt_links(graph, put("${graph}_proof_links", links), 0, stamp);
+    }
+    // a load that is not finished and already wrote incoming links: they are part of the proof
+    var incoming = 0;
+    if (!bulk_progress(graph).loaded && stats(graph)!!.tidied > 0) {
+        incoming = bulk_adopt_incoming(graph, put("${graph}_proof_incoming", nantes_incoming()), 0, stamp).lines;
+    }
+    return bulk_adopt(graph, terms.size(), values.size(), links.size(), incoming, stamp);
+}
+
+/// The same with the links of the Nantes example.
+fn adopt_set(graph: String, terms: Array<String>, values: Array<String>, stamp: int): bool {
+    return adopt_full(graph, terms, values, nantes_links(), stamp);
+}
+
+fn adopt_set_refused(graph: String, terms: Array<String>, values: Array<String>, stamp: int): bool {
+    try {
+        adopt_set(graph, terms, values, stamp);
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+fn adopt_full_refused(graph: String, terms: Array<String>, values: Array<String>, links: Array<String>, stamp: int): bool {
+    try {
+        adopt_full(graph, terms, values, links, stamp);
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+/// Binds a Nantes graph to the sorted set of the example by its proof, as the loader does for a graph bound to
+/// another sorted set (`bound_elsewhere`).
+fn adopt_nantes(graph: String): bool {
+    return adopt_set(graph, nantes_terms(), nantes_values(), nantes_stamp());
+}
+
+/// Binds a Nantes graph to another sorted set of the same data, by its proof: only a proof moves it back to the
+/// sorted set of the example (`adopt_nantes`).
+fn bound_elsewhere(graph: String) {
+    Assert::isTrue(adopt_set(graph, nantes_terms(), nantes_values(), 4321));
+}
+
+/// The first passes only: the triples are there, the two indexes are not.
+fn bulk_nantes_triples(graph: String) {
+    bulk_stamp(graph, nantes_stamp());
+    var terms = ["<e:City>", "<e:Country>", "<e:France>", "<e:Nantes>", "<e:Paris>", "<e:capital>", "<e:country>", "<e:label>", "<e:type>"];
+    var head = Array<String> {};
+    var tail = Array<String> {};
+    for (i, t in terms) {
+        if (i < 4) {
+            head.add(t);
+        } else {
+            tail.add(t);
+        }
+    }
+    var first = bulk_terms(graph, put("${graph}_terms_a", head), 0, held_stamp(graph));
+    Assert::equals(first.next, 4);
+    var second = bulk_terms(graph, put("${graph}_terms_b", tail), first.next, held_stamp(graph));
+    Assert::equals(second.next, 9);
+    // the dictionary: one line per term, its two hashes and its number
+    var entries = Array<String> {};
+    for (i, t in terms) {
+        entries.add("${Graph::term_hash(t)}\t${Graph::term_check(t)}\t${i}");
+    }
+    Assert::equals(bulk_dictionary(graph, put("${graph}_dictionary", entries), 0, held_stamp(graph)).lines, 9);
+    Assert::equals(stats(graph)!!.resources, 9);
+    Assert::equals(bulk_values(graph, put("${graph}_values", ["3\t7\t\"Nantes\"@fr", "3\t7\t\"Naoned\"@br", "4\t7\t\"Paris\"@fr"]), 0, held_stamp(graph)).lines, 3);
+    Assert::equals(bulk_links(graph, put("${graph}_links", ["2\t5\t4", "2\t8\t1", "3\t6\t2", "3\t8\t0", "4\t6\t2", "4\t8\t0"]), 0, held_stamp(graph)).lines, 6);
+    Assert::equals(bulk_incoming(graph, put("${graph}_incoming", ["0\t8\t3", "0\t8\t4", "1\t8\t2", "2\t6\t3", "2\t6\t4", "4\t5\t2"]), 0, held_stamp(graph)).lines, 6);
+}
+
+fn plain_nantes(graph: String) {
+    ingest(graph, [
+        "<e:Nantes> <e:label> \"Nantes\"@fr .", "<e:Nantes> <e:label> \"Naoned\"@br .", "<e:Paris> <e:label> \"Paris\"@fr .",
+        "<e:France> <e:capital> <e:Paris> .", "<e:France> <e:type> <e:Country> .", "<e:Nantes> <e:country> <e:France> .",
+        "<e:Nantes> <e:type> <e:City> .", "<e:Paris> <e:country> <e:France> .", "<e:Paris> <e:type> <e:City> .",
+    ]);
+    var g = Graph::by_name(graph)!!.resolve();
+    g.settle(1000);
+    var n = g.tidy_next();
+    while (n > 0) {
+        n = g.tidy_next();
+    }
+}
+
+@test
+fn test_a_bulk_load_gives_the_same_graph_as_loading_triple_by_triple() {
+    bulk_nantes("b_bulk");
+    plain_nantes("b_plain");
+    var a = stats("b_bulk")!!;
+    var b = stats("b_plain")!!;
+    Assert::equals(a.resources, b.resources);
+    Assert::equals(a.triples, 9);
+    Assert::equals(a.triples, b.triples);
+    Assert::equals(a.values, b.values);
+    Assert::equals(a.links, b.links);
+    Assert::equals(a.tidied, a.links);
+    Assert::equals(a.pending, 0);
+    Assert::equals(a.recent, 0);
+    Assert::equals(sorted_rows("b_bulk", null, null, null), sorted_rows("b_plain", null, null, null));
+    Assert::equals(sorted_rows("b_bulk", "<e:Nantes>", null, null), sorted_rows("b_plain", "<e:Nantes>", null, null));
+    Assert::equals(sorted_rows("b_bulk", null, "<e:country>", "<e:France>"), sorted_rows("b_plain", null, "<e:country>", "<e:France>"));
+    Assert::equals(sorted_rows("b_bulk", null, null, "<e:City>").size(), 2);
+    Assert::equals(sorted_rows("b_bulk", null, null, "\"Naoned\"@br").size(), 1);
+    Assert::equals(has_incoming("b_bulk", "<e:Nantes>", "<e:country>", "<e:France>", 100), true);
+}
+
+@test
+fn test_resources_are_numbered_by_their_rank() {
+    bulk_nantes("b_rank");
+    var g = Graph::by_name("b_rank")!!.resolve();
+    Assert::equals(g.lookup("<e:City>")!!.seq, 0);
+    Assert::equals(g.lookup("<e:type>")!!.seq, 8);
+    Assert::equals(g.by_seq!!.size(), 9);
+    Assert::equals(g.by_seq!!.get(3)!!.resolve().iri, "<e:Nantes>");
+}
+
+@test
+fn test_a_bulk_loaded_graph_accepts_later_triples() {
+    bulk_nantes("b_later");
+    Assert::equals(ingest("b_later", ["<e:Lyon> <e:country> <e:France> .", "<e:Nantes> <e:country> <e:France> ."]).added, 1);
+    var g = Graph::by_name("b_later")!!.resolve();
+    Assert::equals(g.lookup("<e:Lyon>")!!.seq, 9);
+    Assert::equals(g.by_seq!!.size(), 10);
+    g.settle(1000);
+    g.tidy_next();
+    Assert::equals(sorted_rows("b_later", null, "<e:country>", "<e:France>").size(), 3);
+}
+
+fn bulk_refused(graph: String, path: String, first: int): bool {
+    try {
+        bulk_terms(graph, path, first, held_stamp(graph));
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+@test
+fn test_bulk_terms_refuses_a_wrong_start_a_used_graph_and_a_path_outside_files() {
+    bulk_nantes_triples("b_refuse");
+    Assert::isTrue(bulk_refused("b_refuse", put("b_refuse_more", ["<e:z>"]), 3));
+    Assert::isFalse(bulk_refused("b_refuse", put("b_refuse_more", ["<e:z>"]), 9));
+    ingest("b_used", ["<e:a> <e:p> <e:b> ."]);
+    Assert::isTrue(bulk_refused("b_used", put("b_used_terms", ["<e:a>"]), 0));
+    Assert::isTrue(bulk_refused("b_new", "../project.gcl", 0));
+}
+
+fn slice_refused(graph: String, pass: String, lines: Array<String>, before: int): bool {
+    var path = put("${graph}_${pass}_again", lines);
+    try {
+        if (pass == "dictionary") {
+            bulk_dictionary(graph, path, before, held_stamp(graph));
+        } else if (pass == "values") {
+            bulk_values(graph, path, before, held_stamp(graph));
+        } else if (pass == "links") {
+            bulk_links(graph, path, before, held_stamp(graph));
+        } else if (pass == "incoming") {
+            bulk_incoming(graph, path, before, held_stamp(graph));
+        } else if (pass == "predicates") {
+            bulk_predicates(graph, path, before, held_stamp(graph));
+        } else if (pass == "value_keys") {
+            bulk_value_keys(graph, path, before, held_stamp(graph));
+        } else {
+            bulk_words(graph, path, before, held_stamp(graph));
+        }
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+/// A loader started again in the middle of a pass may run beside the first one, and both would write the incoming
+/// links: the graph would hold each of them twice. The graph keeps the count of each pass and takes a slice only if it
+/// is the next one.
+@test
+fn test_a_slice_sent_twice_is_refused_and_writes_nothing() {
+    var graph = "b_twice";
+    bulk_nantes_triples(graph);
+    var incoming = ["0\t8\t3", "0\t8\t4", "1\t8\t2", "2\t6\t3", "2\t6\t4", "4\t5\t2"];
+    var before = stats(graph)!!;
+    Assert::equals(before.tidied, 6);
+    // the same slice again, as a second loader would send it
+    Assert::isTrue(slice_refused(graph, "incoming", incoming, 0));
+    Assert::isTrue(slice_refused(graph, "links", ["2\t5\t4", "2\t8\t1"], 0));
+    Assert::isTrue(slice_refused(graph, "values", ["3\t7\t\"Nantes\"@fr"], 0));
+    Assert::isTrue(slice_refused(graph, "dictionary", ["1\t2\t0"], 0));
+    var after = stats(graph)!!;
+    Assert::equals(after.tidied, 6);
+    Assert::equals(after.links, before.links);
+    Assert::equals(after.values, before.values);
+    Assert::equals(after.triples, before.triples);
+    drop_graph(graph);
+}
+
+@test
+fn test_a_slice_is_taken_only_at_its_place() {
+    var graph = "b_order";
+    bulk_nantes_triples(graph);
+    // a slice that claims to come later than what the graph holds: a slice was lost
+    Assert::isTrue(slice_refused(graph, "predicates", ["5\t2"], 3));
+    // the first slice of a pass, then the second at its place, then the second again
+    Assert::equals(bulk_predicates(graph, put("${graph}_p1", ["5\t2", "6\t3", "6\t4"]), 0, held_stamp(graph)).lines, 3);
+    Assert::isTrue(slice_refused(graph, "predicates", ["7\t3"], 0));
+    Assert::isTrue(slice_refused(graph, "predicates", ["7\t3"], 2));
+    Assert::equals(bulk_predicates(graph, put("${graph}_p2", ["7\t3", "7\t4", "8\t2", "8\t3", "8\t4"]), 3, held_stamp(graph)).lines, 5);
+    Assert::isTrue(slice_refused(graph, "predicates", ["7\t3"], 3));
+    Assert::equals(bulk_progress(graph).predicates, 8);
+    drop_graph(graph);
+}
+
+@test
+fn test_the_progress_of_a_load_is_read_from_the_graph() {
+    // a graph that does not exist has nothing
+    var none = bulk_progress("b_absent");
+    Assert::equals(none.terms, 0);
+    Assert::isFalse(none.finished);
+    var graph = "b_progress";
+    bulk_nantes_triples(graph);
+    var p = bulk_progress(graph);
+    Assert::equals(p.terms, 9);
+    Assert::equals(p.dictionary, 9);
+    Assert::equals(p.values, 3);
+    Assert::equals(p.links, 6);
+    Assert::equals(p.incoming, 6);
+    Assert::equals(p.predicates, 0);
+    Assert::equals(p.value_keys, 0);
+    Assert::isFalse(p.finished);
+    bulk_predicates(graph, put("${graph}_p", ["5\t2"]), 0, held_stamp(graph));
+    bulk_value_keys(graph, put("${graph}_k", ["${Graph::value_hash("<e:label>", "\"Paris\"@fr")}\t4"]), 0, held_stamp(graph));
+    bulk_finish(graph, held_stamp(graph));
+    p = bulk_progress(graph);
+    Assert::equals(p.predicates, 1);
+    Assert::equals(p.value_keys, 1);
+    Assert::isTrue(p.finished);
+    Assert::isFalse(p.words_finished);
+    drop_graph(graph);
+}
+
+@test
+fn test_a_finished_load_takes_no_more_slices() {
+    var graph = "b_finished";
+    bulk_nantes(graph);
+    // a whole load sent again by mistake: every pass is refused, even at the right count
+    Assert::isTrue(slice_refused(graph, "incoming", ["0\t8\t3"], 6));
+    Assert::isTrue(slice_refused(graph, "links", ["2\t5\t4"], 6));
+    Assert::isTrue(slice_refused(graph, "predicates", ["5\t2"], 8));
+    Assert::isTrue(slice_refused(graph, "value_keys", ["1\t4"], 3));
+    Assert::equals(stats(graph)!!.tidied, 6);
+    // the word index is a pass of its own: once, then refused until it is emptied
+    Assert::equals(bulk_words(graph, put("${graph}_w", ["${Words::key("nantes")}\t3"]), 0, held_stamp(graph)).lines, 1);
+    Assert::isTrue(slice_refused(graph, "words", ["${Words::key("nantes")}\t3"], 0));
+    Assert::equals(bulk_words(graph, put("${graph}_w2", ["${Words::key("paris")}\t4"]), 1, held_stamp(graph)).lines, 1);
+    bulk_words_finish(graph, held_stamp(graph));
+    Assert::isTrue(slice_refused(graph, "words", ["${Words::key("lyon")}\t4"], 2));
+    Assert::isTrue(bulk_progress(graph).words_finished);
+    bulk_reset_words(graph, nantes_stamp());
+    Assert::equals(bulk_progress(graph).words, 0);
+    Assert::equals(bulk_words(graph, put("${graph}_w3", ["${Words::key("nantes")}\t3"]), 0, held_stamp(graph)).lines, 1);
+    drop_graph(graph);
+}
+
+@test
+fn test_emptying_the_value_index_lets_its_pass_start_again() {
+    var graph = "b_reset";
+    bulk_nantes_triples(graph);
+    // (a list built from a variable has to be typed: a literal list of one variable is not an Array<String>)
+    var keys = Array<String> {};
+    keys.add("${Graph::value_hash("<e:label>", "\"Paris\"@fr")}\t4");
+    bulk_value_keys(graph, put("${graph}_k", keys), 0, held_stamp(graph));
+    Assert::isTrue(slice_refused(graph, "value_keys", keys, 0));
+    bulk_reset_value_keys(graph, nantes_stamp());
+    Assert::equals(bulk_progress(graph).value_keys, 0);
+    Assert::equals(bulk_value_keys(graph, put("${graph}_k2", keys), 0, held_stamp(graph)).lines, 1);
+    drop_graph(graph);
+}
+
+/// A graph written triple by triple counts no pass. Bound by its proof, its value index is emptied and loaded again
+/// (RELOAD_VALUE_KEYS): the load finishes, checked against the values the graph holds, and the graph answers a search
+/// by value. A slice of values starting at 0 is refused: the graph already holds its values.
+@test
+fn test_a_graph_written_triple_by_triple_then_proved_reloads_its_value_index() {
+    var graph = "b_plain_reload";
+    drop_graph(graph);
+    ingest(graph, ["<e:a> <e:p> \"x\" ."]);
+    ingest(graph, ["<e:b> <e:p> \"y\" ."]);
+    var g = Graph::by_name(graph)!!.resolve();
+    // the proof follows the numbering of the graph, term by term
+    var terms = Array<String> {};
+    for (_, n in g.by_seq!!) {
+        terms.add(n.resolve().term());
+    }
+    var a = terms.index_of("<e:a>");
+    var b = terms.index_of("<e:b>");
+    var p = terms.index_of("<e:p>");
+    // the lines of the values go in the order of their subjects: `<e:a>`, written first, is numbered first
+    Assert::isTrue(a < b);
+    var values = Array<String> {};
+    values.add("${a}\t${p}\t\"x\"");
+    values.add("${b}\t${p}\t\"y\"");
+    var stamp = 5678;
+    Assert::isTrue(adopt_full(graph, terms, values, Array<String> {}, stamp));
+    bulk_reset_value_keys(graph, stamp);
+    var again = Array<String> {};
+    again.add("${a}\t${p}\t\"z\"");
+    var refusal = "";
+    try {
+        bulk_values(graph, put("${graph}_again", again), 0, stamp);
+    } catch (ex) {
+        refusal = "${ex.message ?? ""}";
+    }
+    Assert::isTrue(refusal.contains("holds all its terms, values and links: only an emptied index takes slices"));
+    var keys = Array<String> {};
+    keys.add("${Graph::value_hash("<e:p>", "\"x\"")}\t${a}");
+    keys.add("${Graph::value_hash("<e:p>", "\"y\"")}\t${b}");
+    Assert::equals(bulk_value_keys(graph, put("${graph}_keys", keys), 0, stamp).lines, 2);
+    Assert::isTrue(bulk_finish(graph, stamp));
+    Assert::isTrue(bulk_progress(graph).finished);
+    Assert::equals(stats(graph)!!.values, 2);
+    Assert::equals(match(graph, null, "<e:p>", "\"x\"", 0, 10).rows.size(), 1);
+    Assert::equals(match(graph, null, null, "\"y\"", 0, 10).rows.size(), 1);
+    drop_graph(graph);
+}
+
+/// A graph just created, still empty, is not a finished load: otherwise the loader would send nothing.
+/// Finished means loaded, not merely "not being loaded".
+@test
+fn test_a_new_empty_graph_is_not_a_finished_load() {
+    drop_graph("b_fresh");
+    create_graph("b_fresh", 0, 256, null, null);
+    var p = bulk_progress("b_fresh");
+    Assert::isFalse(p.finished);
+    Assert::equals(p.terms, 0);
+    // and it takes its first slice
+    var terms = ["<e:a>", "<e:b>"];
+    bulk_stamp("b_fresh", 7);
+    Assert::equals(bulk_terms("b_fresh", put("b_fresh_terms", terms), 0, held_stamp("b_fresh")).next, 2);
+    p = bulk_progress("b_fresh");
+    Assert::equals(p.terms, 2);
+    Assert::isFalse(p.finished);
+    drop_graph("b_fresh");
+    // a graph filled triple by triple holds resources and no count of its passes: finished
+    ingest("b_plain", ["<e:a> <e:p> <e:b> ."]);
+    p = bulk_progress("b_plain");
+    Assert::isTrue(p.finished);
+    Assert::equals(p.counted.size(), 0);
+    drop_graph("b_plain");
+}
+
+fn reset_refused(graph: String, words: bool): bool {
+    try {
+        if (words) {
+            bulk_reset_words(graph, nantes_stamp());
+        } else {
+            bulk_reset_value_keys(graph, nantes_stamp());
+        }
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+fn finish_refused(graph: String): bool {
+    try {
+        bulk_finish(graph, held_stamp(graph));
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+/// A load is never declared finished without its resources, and no term is taken after the end.
+@test
+fn test_a_load_is_finished_only_when_it_holds_what_it_counted() {
+    load_api::create_graph("b_empty_finish", 0, 256, null, null);
+    Assert::isTrue(finish_refused("b_empty_finish"));
+    drop_graph("b_empty_finish");
+    // terms without their dictionary: not finished
+    var graph = "b_half";
+    bulk_stamp(graph, 5);
+    bulk_terms(graph, put("${graph}_terms", ["<e:a>", "<e:b>"]), 0, held_stamp(graph));
+    Assert::isTrue(finish_refused(graph));
+    drop_graph(graph);
+    // a finished load takes no more terms
+    bulk_nantes("b_done");
+    Assert::isTrue(bulk_refused("b_done", put("b_done_more", ["<e:z>"]), 9));
+    Assert::equals(stats("b_done")!!.resources, 9);
+    drop_graph("b_done");
+}
+
+/// Once the graph is edited, its index is not emptied and loaded again from the sorted files: that would lose every
+/// triple added since.
+@test
+fn test_an_index_is_not_emptied_once_the_graph_was_edited() {
+    var graph = "b_edited";
+    bulk_nantes(graph);
+    // untouched since its load: its indexes may be loaded again
+    Assert::isFalse(reset_refused(graph, true));
+    // (an index that must hold no line is announced as such: nothing is declared complete on trust)
+    bulk_expect(graph, nantes_stamp(), "words", 0, 0);
+    bulk_words_finish(graph, held_stamp(graph));
+    // a triple that changes nothing does not count
+    Assert::equals(ingest(graph, ["<e:Nantes> <e:country> <e:France> ."]).added, 0);
+    Assert::isFalse(reset_refused(graph, true));
+    bulk_expect(graph, nantes_stamp(), "words", 0, 0);
+    bulk_words_finish(graph, held_stamp(graph));
+    // a triple added one by one is in no sorted file
+    Assert::equals(ingest(graph, ["<e:Lyon> <e:label> \"Lyon\"@fr ."]).added, 1);
+    Assert::isTrue(reset_refused(graph, true));
+    Assert::isTrue(reset_refused(graph, false));
+    Assert::equals(sorted_rows(graph, null, "<e:label>", "\"Lyon\"@fr").size(), 1);
+    drop_graph(graph);
+}
+
+/// A graph is bound to the sorted set it is loaded from.
+@test
+fn test_a_graph_is_bound_to_the_sorted_set_it_is_loaded_from() {
+    var graph = "b_stamp";
+    Assert::isTrue(bulk_stamp(graph, 1234));
+    bulk_nantes_triples(graph);
+    // the same sorted set again: accepted, at any point of the load
+    Assert::isTrue(bulk_stamp(graph, 1234));
+    var refused = false;
+    try {
+        bulk_stamp(graph, 9999);
+    } catch {
+        refused = true;
+    }
+    Assert::isTrue(refused);
+    // the counts of the passes are not disturbed by the stamp
+    Assert::equals(bulk_progress(graph).links, 6);
+    drop_graph(graph);
+}
+
+fn stamp_refused(graph: String, stamp: int): bool {
+    try {
+        bulk_stamp(graph, stamp);
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+fn words_finish_refused(graph: String): bool {
+    try {
+        bulk_words_finish(graph, held_stamp(graph));
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+fn expect_refused(graph: String, stamp: int, pass: String, lines: int): bool {
+    try {
+        bulk_expect(graph, stamp, pass, lines, 0);
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+/// bulk_finish checks every index, not only the dictionary. A graph whose passes 5 and 6 wrote nothing is not
+/// complete: a search by predicate would answer "nothing" although 3 triples <e:type> exist.
+@test
+fn test_a_load_without_its_indexes_is_not_finished() {
+    var graph = "a_noindex";
+    drop_graph(graph);
+    bulk_nantes_triples(graph);
+    Assert::isTrue(finish_refused(graph));
+    // still being loaded: not searched, and it takes the slices it lacks
+    Assert::isFalse(bulk_progress(graph).finished);
+    // one index is not enough either
+    bulk_predicates(graph, put("${graph}_p", ["5\t2", "6\t3", "6\t4", "7\t3", "7\t4", "8\t2", "8\t3", "8\t4"]), 0, held_stamp(graph));
+    Assert::isTrue(finish_refused(graph));
+    bulk_value_keys(graph, put("${graph}_k", [
+        "${Graph::value_hash("<e:label>", "\"Nantes\"@fr")}\t3", "${Graph::value_hash("<e:label>", "\"Naoned\"@br")}\t3", "${Graph::value_hash("<e:label>", "\"Paris\"@fr")}\t4",
+    ]), 0, held_stamp(graph));
+    Assert::isFalse(finish_refused(graph));
+    Assert::equals(match(graph, null, "<e:type>", null, 0, 100).rows.size(), 3);
+    drop_graph(graph);
+}
+
+/// The same family: every pass is held to the count the manifest announces, not only to "something".
+@test
+fn test_a_pass_that_does_not_hold_what_was_announced_is_not_finished() {
+    var graph = "a_announced";
+    drop_graph(graph);
+    bulk_nantes_triples(graph);
+    // half of the predicate index, the whole value index
+    bulk_predicates(graph, put("${graph}_p1", ["5\t2", "6\t3", "6\t4"]), 0, held_stamp(graph));
+    bulk_value_keys(graph, put("${graph}_k", [
+        "${Graph::value_hash("<e:label>", "\"Nantes\"@fr")}\t3", "${Graph::value_hash("<e:label>", "\"Naoned\"@br")}\t3", "${Graph::value_hash("<e:label>", "\"Paris\"@fr")}\t4",
+    ]), 0, held_stamp(graph));
+    bulk_expect(graph, nantes_stamp(), "predicates", 8, 0);
+    bulk_expect(graph, nantes_stamp(), "value_keys", 3, 0);
+    Assert::isTrue(finish_refused(graph));
+    bulk_predicates(graph, put("${graph}_p2", ["7\t3", "7\t4", "8\t2", "8\t3", "8\t4"]), 3, held_stamp(graph));
+    Assert::isFalse(finish_refused(graph));
+    // an announce is taken only from the sorted set the graph is bound to, and only for a pass that exists
+    Assert::isTrue(expect_refused(graph, 9999, "words", 3));
+    Assert::isTrue(expect_refused(graph, nantes_stamp(), "mots", 3));
+    Assert::isTrue(expect_refused(graph, nantes_stamp(), "words", -1));
+    drop_graph(graph);
+    // passes that disagree with each other are refused even when nothing was announced
+    graph = "a_disagree";
+    drop_graph(graph);
+    bulk_nantes_triples(graph);
+    bulk_predicates(graph, put("${graph}_p", ["5\t2"]), 0, held_stamp(graph));
+    // 4 lines in the value index for 3 values
+    bulk_value_keys(graph, put("${graph}_k", ["1\t3", "2\t3", "3\t4", "4\t4"]), 0, held_stamp(graph));
+    Assert::isTrue(finish_refused(graph));
+    drop_graph(graph);
+}
+
+/// bulk_words_finish declares the word index complete only when it holds what was announced.
+@test
+fn test_the_word_index_is_complete_only_when_it_holds_what_was_announced() {
+    var graph = "a_words_finish";
+    drop_graph(graph);
+    bulk_nantes(graph);
+    // nothing written, nothing announced: nothing says the index is complete
+    Assert::isTrue(words_finish_refused(graph));
+    Assert::isFalse(bulk_progress(graph).words_finished);
+    bulk_expect(graph, nantes_stamp(), "words", 3, 0);
+    Assert::equals(bulk_words(graph, put("${graph}_w1", ["${Words::key("nantes")}\t3", "${Words::key("naoned")}\t3"]), 0, held_stamp(graph)).lines, 2);
+    // 2 lines for 3 announced
+    Assert::isTrue(words_finish_refused(graph));
+    Assert::equals(bulk_words(graph, put("${graph}_w2", ["${Words::key("paris")}\t4"]), 2, held_stamp(graph)).lines, 1);
+    Assert::isFalse(words_finish_refused(graph));
+    Assert::isTrue(bulk_progress(graph).words_finished);
+    drop_graph(graph);
+    // a graph that keeps every count reports it
+    bulk_nantes("a_counted");
+    Assert::equals(bulk_progress("a_counted").counted, ["dictionary", "values", "links", "incoming", "predicates", "value_keys"]);
+    drop_graph("a_counted");
+}
+
+/// A graph already loaded does not take another stamp on the word of the loader: a pass of another sort would be
+/// written without any check, and the value index would point at a wrong subject. It moves to another sorted set
+/// only once terms of that set are checked against its own.
+@test
+fn test_a_loaded_graph_takes_no_stamp_on_trust() {
+    var graph = "a_other_stamp";
+    drop_graph(graph);
+    bulk_nantes(graph);
+    // no stamp on trust
+    Assert::isTrue(stamp_refused(graph, 424242));
+    Assert::equals(held_stamp(graph), nantes_stamp());
+    // a sorted set of other data: another number of terms, or the same number and other terms
+    var more = nantes_terms();
+    more.add("<e:zone>");
+    Assert::isTrue(adopt_set_refused(graph, more, nantes_values(), 424242));
+    var other = ["<e:City>", "<e:Country>", "<e:Europe>", "<e:France>", "<e:Paris>", "<e:capital>", "<e:country>", "<e:label>", "<e:type>"];
+    Assert::isTrue(adopt_set_refused(graph, other, nantes_values(), 424242));
+    // fewer terms than the graph holds
+    Assert::isTrue(adopt_set_refused(graph, ["<e:City>", "<e:Country>"], nantes_values(), 424242));
+    Assert::equals(held_stamp(graph), nantes_stamp());
+    // the value index was never emptied meanwhile: the search still answers
+    Assert::equals(match(graph, null, "<e:label>", "\"Paris\"@fr", 0, 10).rows.size(), 1);
+    // a sorted set of its own data is taken, and then no other
+    Assert::isFalse(adopt_set_refused(graph, nantes_terms(), nantes_values(), 5678));
+    var p = bulk_progress(graph);
+    Assert::equals(p.sort, 5678);
+    Assert::isTrue(p.finished);
+    Assert::equals(p.adopting, 0);
+    Assert::isTrue(stamp_refused(graph, 424242));
+    Assert::isFalse(stamp_refused(graph, 5678));
+    // (a proof that fails leaves the graph bound to what it was bound to)
+    Assert::isTrue(adopt_set_refused(graph, other, nantes_values(), 424242));
+    Assert::isTrue(bulk_adopt(graph, 9, 3, 6, 0, 5678));
+    Assert::isFalse(stamp_refused(graph, 5678));
+    drop_graph(graph);
+    // a graph filled triple by triple is numbered as its triples came: no sorted set fits it
+    ingest("a_plain", ["<e:b> <e:p> <e:a> ."]);
+    Assert::isTrue(stamp_refused("a_plain", 1));
+    Assert::isTrue(adopt_set_refused("a_plain", ["<e:a>", "<e:b>", "<e:p>"], Array<String> {}, 1));
+    drop_graph("a_plain");
+}
+
+/// Emptying an index carries the check of the stamp itself: emptying first and checking after would leave,
+/// with the wrong sorted set, an emptied index and a refused load.
+@test
+fn test_an_index_is_emptied_only_for_the_sorted_set_the_graph_is_bound_to() {
+    var graph = "a_reset";
+    drop_graph(graph);
+    bulk_nantes(graph);
+    bulk_words(graph, put("${graph}_w", ["${Words::key("paris")}\t4"]), 0, held_stamp(graph));
+    bulk_words_finish(graph, held_stamp(graph));
+    var refused = 0;
+    try {
+        bulk_reset_value_keys(graph, 424242);
+    } catch {
+        refused = refused + 1;
+    }
+    try {
+        bulk_reset_words(graph, 424242);
+    } catch {
+        refused = refused + 1;
+    }
+    Assert::equals(refused, 2);
+    // nothing was emptied: both indexes still answer
+    var p = bulk_progress(graph);
+    Assert::isTrue(p.finished);
+    Assert::isTrue(p.words_finished);
+    Assert::equals(match(graph, null, "<e:label>", "\"Paris\"@fr", 0, 10).rows.size(), 1);
+    Assert::equals(Graph::by_name(graph)!!.resolve().search("\"paris\"", 10).size(), 1);
+    drop_graph(graph);
+}
+
+/// The same family: RELOAD_VALUE_KEYS or RELOAD_WORDS left set would empty the index at every run. The graph says
+/// how the lines of an index were made, so that the loader leaves alone an index
+/// already made that way. This record is kept only while the index is empty: it always tells about the
+/// lines the index holds.
+@test
+fn test_the_graph_says_how_an_index_was_made() {
+    var graph = "a_made";
+    drop_graph(graph);
+    bulk_nantes(graph);
+    Assert::equals(bulk_progress(graph).value_keys_made, 0);
+    // announced over an index already written: not kept, nothing says these lines were made that way
+    bulk_expect(graph, nantes_stamp(), "value_keys", 3, 7);
+    bulk_expect(graph, nantes_stamp(), "words", 1, 5);
+    var p = bulk_progress(graph);
+    Assert::equals(p.value_keys_made, 0);
+    // the word index is empty: what is announced tells about the lines to come
+    Assert::equals(p.words_made, 5);
+    bulk_reset_value_keys(graph, nantes_stamp());
+    bulk_expect(graph, nantes_stamp(), "value_keys", 3, 7);
+    Assert::equals(bulk_progress(graph).value_keys_made, 7);
+    // emptied again: forgotten with the lines
+    bulk_reset_value_keys(graph, nantes_stamp());
+    Assert::equals(bulk_progress(graph).value_keys_made, 0);
+    drop_graph(graph);
+}
+
+/// A triple added then removed does not leave the mark `edited` for ever: the sorted files say the whole
+/// graph again, and its indexes can be loaded again.
+@test
+fn test_a_triple_added_then_removed_does_not_lock_the_indexes() {
+    var graph = "a_edited";
+    drop_graph(graph);
+    bulk_nantes(graph);
+    ingest(graph, ["<e:Lyon> <e:label> \"Lyon\"@fr ."]);
+    Assert::isTrue(reset_refused(graph, false));
+    remove_triples(graph, ["<e:Lyon> <e:label> \"Lyon\"@fr ."]);
+    Assert::isFalse(reset_refused(graph, false));
+    drop_graph(graph);
+    // the other way round: a triple of the load removed, then added again
+    bulk_nantes(graph);
+    remove_triples(graph, ["<e:Paris> <e:country> <e:France> ."]);
+    Assert::isTrue(reset_refused(graph, true));
+    ingest(graph, ["<e:Paris> <e:country> <e:France> ."]);
+    Assert::isFalse(reset_refused(graph, true));
+    // two changes, one undone: the graph still differs from its sorted files
+    ingest(graph, ["<e:Lyon> <e:label> \"Lyon\"@fr .", "<e:Lyon> <e:country> <e:France> ."]);
+    remove_triples(graph, ["<e:Lyon> <e:label> \"Lyon\"@fr ."]);
+    Assert::isTrue(reset_refused(graph, false));
+    remove_triples(graph, ["<e:Lyon> <e:country> <e:France> ."]);
+    Assert::isFalse(reset_refused(graph, false));
+    // a triple that was never there, removed: nothing changed
+    remove_triples(graph, ["<e:Lyon> <e:label> \"Lyon\"@fr ."]);
+    Assert::isFalse(reset_refused(graph, true));
+    drop_graph(graph);
+    // a graph whose list of changes outgrew `Graph::EDITS_MAX` stays marked: nothing says what changed (set here
+    // as `Graph.note_edit` sets it)
+    bulk_nantes(graph);
+    var marked = Graph::by_name(graph)!!.resolve();
+    marked.edited = true;
+    marked.edits = null;
+    ingest(graph, ["<e:Lyon> <e:label> \"Lyon\"@fr ."]);
+    remove_triples(graph, ["<e:Lyon> <e:label> \"Lyon\"@fr ."]);
+    Assert::isTrue(reset_refused(graph, false));
+    drop_graph(graph);
+}
+
+/// From end to end: a value loaded in bulk, its word listed as the sorter lists it, is
+/// found by its own words. The sorter cuts with the table made from `Words::fold` (tools/word_table.tsv):
+/// for "xͅy" it writes the word "xy", the accent under the letter is left out as GreyCat leaves it out.
+@test
+fn test_a_bulk_loaded_value_is_found_by_its_own_words() {
+    var graph = "a_words";
+    drop_graph(graph);
+    bulk_stamp(graph, 77);
+    // 0 <e:p> 1 <e:s>
+    bulk_terms(graph, put("${graph}_t", ["<e:p>", "<e:s>"]), 0, held_stamp(graph));
+    var d = Array<String> {};
+    d.add("${Graph::term_hash("<e:p>")}\t${Graph::term_check("<e:p>")}\t0");
+    d.add("${Graph::term_hash("<e:s>")}\t${Graph::term_check("<e:s>")}\t1");
+    bulk_dictionary(graph, put("${graph}_d", d), 0, held_stamp(graph));
+    var v = Array<String> {};
+    v.add("1\t0\t\"xͅy\"");
+    bulk_values(graph, put("${graph}_v", v), 0, held_stamp(graph));
+    var p = Array<String> {};
+    p.add("0\t1");
+    bulk_predicates(graph, put("${graph}_p", p), 0, held_stamp(graph));
+    var k = Array<String> {};
+    k.add("${Graph::value_hash("<e:p>", "\"xͅy\"")}\t1");
+    bulk_value_keys(graph, put("${graph}_k", k), 0, held_stamp(graph));
+    bulk_finish(graph, held_stamp(graph));
+    // the line bulk_sort.words_file writes for this value (tools/test_bulk_sort.py checks it writes this word)
+    var w = Array<String> {};
+    w.add("${Words::key("xy")}\t1");
+    bulk_expect(graph, 77, "words", 1, 0);
+    bulk_words(graph, put("${graph}_w", w), 0, held_stamp(graph));
+    bulk_words_finish(graph, held_stamp(graph));
+    var g = Graph::by_name(graph)!!.resolve();
+    Assert::equals(g.search("\"xͅy\"", 10).size(), 1);
+    drop_graph(graph);
+}
+
+/// The sorter reads the cutting into words from a file made here: `bulk_fold` gives it.
+@test
+fn test_bulk_fold_writes_each_line_as_the_word_index_reads_it() {
+    var out = bulk_fold(put("fold_in", ["ÉNERGIE, pétrole", "aͅb", "", "x​y ½"]));
+    Assert::equals(out, "automate/t_bulk/fold_in.folded");
+    var reader = TextReader { path: "files/${out}" };
+    var lines = Array<String> {};
+    while (reader.can_read()) {
+        lines.add(reader.read());
+    }
+    Assert::equals(lines, ["energie  petrole", "ab", "", "xy 1 2"]);
+}
+
+
+// --- ghosts, proof and stamps ---------------------------------------------------------------------------
+
+fn keys_nantes(graph: String): String {
+    return put("${graph}_keys3", [
+        "${Graph::value_hash("<e:label>", "\"Nantes\"@fr")}\t3", "${Graph::value_hash("<e:label>", "\"Naoned\"@br")}\t3", "${Graph::value_hash("<e:label>", "\"Paris\"@fr")}\t4",
+    ]);
+}
+
+/// A value added then removed leaves a ghost in the value index. `Graph.edits` is empty again, so emptying the
+/// index is allowed, and emptying takes the ghost away. Otherwise the value added again would take the ghost back
+/// instead of being listed, and would not be found by its value, without any error.
+@test
+fn test_a_value_added_again_after_the_value_index_was_loaded_again_is_found() {
+    var graph = "ba_ghost";
+    drop_graph(graph);
+    bulk_nantes(graph);
+    ingest(graph, ["<e:Paris> <e:label> \"Paname\"@fr ."]);
+    Assert::equals(match(graph, null, "<e:label>", "\"Paname\"@fr", 0, 10).rows.size(), 1);
+    remove_triples(graph, ["<e:Paris> <e:label> \"Paname\"@fr ."]);
+    Assert::equals(Graph::by_name(graph)!!.resolve().ghosts, 1);
+    // RELOAD_VALUE_KEYS: the loader empties the index, then loads it again from the sorted set
+    bulk_reset_value_keys(graph, nantes_stamp());
+    // the ghost went with the index it spoke of
+    Assert::equals(Graph::by_name(graph)!!.resolve().ghosts, 0);
+    bulk_expect(graph, nantes_stamp(), "value_keys", 3, 1);
+    bulk_value_keys(graph, keys_nantes(graph), 0, held_stamp(graph));
+    bulk_finish(graph, held_stamp(graph));
+    Assert::isTrue(bulk_progress(graph).finished);
+    // later, the same value is added
+    Assert::equals(ingest(graph, ["<e:Paris> <e:label> \"Paname\"@fr ."]).added, 1);
+    Assert::equals(match(graph, "<e:Paris>", "<e:label>", "\"Paname\"@fr", 0, 10).rows.size(), 1);
+    Assert::equals(match(graph, null, "<e:label>", "\"Paname\"@fr", 0, 10).rows.size(), 1);
+    Assert::equals(match(graph, null, null, "\"Paname\"@fr", 0, 10).rows.size(), 1);
+    drop_graph(graph);
+}
+
+/// The same family: the ghosts of the predicate index are not touched (that index is never emptied),
+/// and the count of ghosts stays the count of both kinds.
+@test
+fn test_emptying_the_value_index_leaves_the_ghosts_of_the_other_index() {
+    var graph = "ba_ghost_p";
+    drop_graph(graph);
+    bulk_nantes(graph);
+    // <e:Lyon> uses <e:label> for one value only: removing it leaves a ghost in both indexes
+    ingest(graph, ["<e:Lyon> <e:label> \"Lyon\"@fr ."]);
+    remove_triples(graph, ["<e:Lyon> <e:label> \"Lyon\"@fr ."]);
+    Assert::equals(Graph::by_name(graph)!!.resolve().ghosts, 2);
+    bulk_reset_value_keys(graph, nantes_stamp());
+    Assert::equals(Graph::by_name(graph)!!.resolve().ghosts, 1);
+    bulk_value_keys(graph, keys_nantes(graph), 0, held_stamp(graph));
+    bulk_finish(graph, held_stamp(graph));
+    Assert::equals(ingest(graph, ["<e:Lyon> <e:label> \"Lyon\"@fr ."]).added, 1);
+    // (the load is finished again although the graph holds one term more than its dictionary pass counted:
+    // <e:Lyon>, created by the triple added then removed: the graph is not left blocked.)
+    Assert::isTrue(bulk_progress(graph).finished);
+    // listed once under its predicate (its ghost was taken back), and found by its value
+    Assert::equals(match(graph, null, "<e:label>", null, 0, 10).rows.size(), 4);
+    Assert::equals(match(graph, null, "<e:label>", "\"Lyon\"@fr", 0, 10).rows.size(), 1);
+    Assert::equals(Graph::by_name(graph)!!.resolve().ghosts, 0);
+    drop_graph(graph);
+}
+
+/// The proof of `bulk_adopt` holds every term and every value, not a sample of terms. A sorted set with the same
+/// terms and other values ("Paname" in place of "Paris") would otherwise pass: the value index would be emptied
+/// and loaded again from it, and the value the graph holds would no longer be found.
+@test
+fn test_a_sorted_set_with_the_same_terms_and_other_values_is_not_adopted() {
+    var graph = "ba_adopt";
+    drop_graph(graph);
+    bulk_nantes(graph);
+    var other = ["3\t7\t\"Nantes\"@fr", "3\t7\t\"Naoned\"@br", "4\t7\t\"Paname\"@fr"];
+    Assert::isTrue(adopt_set_refused(graph, nantes_terms(), other, 999));
+    // a value under another predicate, a value of another subject, one value less, one more
+    Assert::isTrue(adopt_set_refused(graph, nantes_terms(), ["3\t7\t\"Nantes\"@fr", "3\t7\t\"Naoned\"@br", "4\t6\t\"Paris\"@fr"], 999));
+    Assert::isTrue(adopt_set_refused(graph, nantes_terms(), ["3\t7\t\"Nantes\"@fr", "3\t7\t\"Naoned\"@br", "2\t7\t\"Paris\"@fr"], 999));
+    Assert::isTrue(adopt_set_refused(graph, nantes_terms(), ["3\t7\t\"Nantes\"@fr", "3\t7\t\"Naoned\"@br"], 999));
+    Assert::isTrue(adopt_set_refused(graph, nantes_terms(), Array<String> {}, 999));
+    Assert::equals(held_stamp(graph), nantes_stamp());
+    // nothing can be emptied for that sorted set meanwhile, and the search still answers
+    Assert::isTrue(reset_refused_for(graph, 999));
+    Assert::equals(match(graph, null, "<e:label>", "\"Paris\"@fr", 0, 10).rows.size(), 1);
+    Assert::isFalse(adopt_set_refused(graph, nantes_terms(), nantes_values(), 999));
+    drop_graph(graph);
+}
+
+/// The proof counts different things, not lines: a line written again does not stand for another one.
+@test
+fn test_the_proof_counts_distinct_terms_and_values() {
+    var graph = "ba_adopt_lines";
+    drop_graph(graph);
+    bulk_nantes(graph);
+    // terms are compared in their order, each at its number: the first one written nine times is refused
+    var twice = ["<e:City>", "<e:City>", "<e:City>", "<e:City>", "<e:City>", "<e:City>", "<e:City>", "<e:City>", "<e:type>"];
+    Assert::isTrue(adopt_set_refused(graph, twice, nantes_values(), 999));
+    // a value written twice in place of another one: three lines, two values
+    Assert::isTrue(adopt_set_refused(graph, nantes_terms(), ["3\t7\t\"Nantes\"@fr", "3\t7\t\"Nantes\"@fr", "4\t7\t\"Paris\"@fr"], 999));
+    // the same across two slices: a slice must start on a new subject, and subjects never go back
+    bulk_adopt_terms(graph, put("${graph}_t", nantes_terms()), 0, 999);
+    Assert::equals(bulk_adopt_values(graph, put("${graph}_v1", ["3\t7\t\"Nantes\"@fr"]), 0, 999).lines, 1);
+    var refused = 0;
+    try {
+        bulk_adopt_values(graph, put("${graph}_v2", ["3\t7\t\"Nantes\"@fr", "4\t7\t\"Paris\"@fr"]), 1, 999);
+    } catch {
+        refused = refused + 1;
+    }
+    try {
+        bulk_adopt_values(graph, put("${graph}_v3", ["4\t7\t\"Paris\"@fr", "3\t7\t\"Naoned\"@br"]), 1, 999);
+    } catch {
+        refused = refused + 1;
+    }
+    // a slice sent twice, or out of its place
+    try {
+        bulk_adopt_values(graph, put("${graph}_v4", ["4\t7\t\"Paris\"@fr"]), 0, 999);
+    } catch {
+        refused = refused + 1;
+    }
+    try {
+        bulk_adopt_terms(graph, put("${graph}_t2", ["<e:type>"]), 8, 999);
+    } catch {
+        refused = refused + 1;
+    }
+    Assert::equals(refused, 4);
+    var p = bulk_progress(graph);
+    Assert::equals(p.adopting, 999);
+    Assert::equals(p.adopt_terms, 9);
+    Assert::equals(p.adopt_values, 1);
+    // not bound on a proof that is not whole
+    try {
+        bulk_adopt(graph, 9, 3, 6, 0, 999);
+    } catch {
+        refused = refused + 1;
+    }
+    Assert::equals(refused, 5);
+    Assert::equals(held_stamp(graph), nantes_stamp());
+    drop_graph(graph);
+}
+
+/// A graph that holds no resources has nothing to prove: its proof is refused, and `bulk_stamp` binds it.
+@test
+fn test_an_empty_graph_takes_no_proof() {
+    var graph = "ba_adopt_empty";
+    drop_graph(graph);
+    create_graph(graph, 0, 256, null, null);
+    var said = "";
+    try {
+        bulk_adopt_terms(graph, put("${graph}_t", ["<e:a>"]), 0, 31);
+        said = "done";
+    } catch (ex) {
+        said = ex.message ?? "error";
+    }
+    Assert::equals(said, "graph ${graph} holds no resources: there is nothing to prove, bulk_stamp binds an empty graph");
+    Assert::isTrue(bulk_stamp(graph, 31));
+    Assert::equals(held_stamp(graph), 31);
+    drop_graph(graph);
+}
+
+/// The same family: the proof is sent in slices, and holds only for the graph as it was compared. A triple
+/// added or removed meanwhile cancels it, and a proof begun for another sorted set starts again.
+@test
+fn test_the_proof_is_sent_in_slices_and_cancelled_by_an_edit() {
+    var graph = "ba_adopt_slices";
+    drop_graph(graph);
+    bulk_nantes(graph);
+    Assert::equals(bulk_adopt_terms(graph, put("${graph}_t1", ["<e:City>", "<e:Country>", "<e:France>", "<e:Nantes>"]), 0, 999).lines, 4);
+    Assert::equals(bulk_adopt_terms(graph, put("${graph}_t2", ["<e:Paris>", "<e:capital>", "<e:country>", "<e:label>", "<e:type>"]), 4, 999).lines, 5);
+    Assert::equals(bulk_adopt_values(graph, put("${graph}_v1", ["3\t7\t\"Nantes\"@fr", "3\t7\t\"Naoned\"@br"]), 0, 999).lines, 2);
+    // a value replaced meanwhile: the counts are the same, the graph is not the one that was compared
+    remove_triples(graph, ["<e:Nantes> <e:label> \"Nantes\"@fr ."]);
+    ingest(graph, ["<e:Nantes> <e:label> \"Nantez\"@fr ."]);
+    Assert::equals(bulk_progress(graph).adopting, 0);
+    var refused = 0;
+    try {
+        bulk_adopt_values(graph, put("${graph}_v2", ["4\t7\t\"Paris\"@fr"]), 2, 999);
+    } catch {
+        refused = refused + 1;
+    }
+    try {
+        bulk_adopt(graph, 9, 3, 6, 0, 999);
+    } catch {
+        refused = refused + 1;
+    }
+    Assert::equals(refused, 2);
+    Assert::equals(held_stamp(graph), nantes_stamp());
+    drop_graph(graph);
+    // a proof begun for one sorted set does not serve another one
+    bulk_nantes(graph);
+    bulk_adopt_terms(graph, put("${graph}_t3", nantes_terms()), 0, 111);
+    try {
+        bulk_adopt_values(graph, put("${graph}_v3", nantes_values()), 0, 222);
+    } catch {
+        refused = refused + 1;
+    }
+    Assert::equals(refused, 3);
+    Assert::isFalse(adopt_set_refused(graph, nantes_terms(), nantes_values(), 222));
+    drop_graph(graph);
+}
+
+/// A graph bound to a sorted set does not move to another number on the word of the loader: only the whole proof
+/// moves it, whatever it is bound to.
+@test
+fn test_a_graph_moves_to_another_sorted_set_only_with_a_proof() {
+    var graph = "ba_counts";
+    drop_graph(graph);
+    bulk_nantes(graph);
+    // bound to 1234: another number is refused, there is no other entry point
+    Assert::isTrue(stamp_refused(graph, 8765));
+    Assert::isTrue(reset_refused_for(graph, 8765));
+    // a sorted set with the same counts and another value does not pass the proof
+    Assert::isTrue(adopt_set_refused(graph, nantes_terms(), ["3\t7\t\"Nantes\"@fr", "3\t7\t\"Naoned\"@br", "4\t7\t\"Paname\"@fr"], 8765));
+    Assert::equals(bulk_progress(graph).sort, nantes_stamp());
+    Assert::isFalse(reset_refused_for(graph, nantes_stamp()));
+    bulk_value_keys(graph, keys_nantes(graph), 0, held_stamp(graph));
+    bulk_finish(graph, held_stamp(graph));
+    // its own sorted set does: the graph moves to the new number
+    Assert::isFalse(adopt_set_refused(graph, nantes_terms(), nantes_values(), 8765));
+    var p = bulk_progress(graph);
+    Assert::equals(p.sort, 8765);
+    Assert::isTrue(stamp_refused(graph, nantes_stamp()));
+    Assert::isFalse(reset_refused_for(graph, 8765));
+    drop_graph(graph);
+}
+
+fn reset_refused_for(graph: String, stamp: int): bool {
+    try {
+        bulk_reset_value_keys(graph, stamp);
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+/// The proof compares the links: a sorted set that differs by one link does not pass, and a load cut during its
+/// links does not go on from it.
+@test
+fn test_a_sorted_set_that_differs_by_a_link_is_not_adopted() {
+    var graph = "ba_links";
+    drop_graph(graph);
+    bulk_nantes(graph);
+    // <e:Nantes> <e:country> <e:City> in place of <e:France>; a link less; a link written twice; no link at all
+    Assert::isTrue(adopt_full_refused(graph, nantes_terms(), nantes_values(), ["2\t5\t4", "2\t8\t1", "3\t6\t0", "3\t8\t0", "4\t6\t2", "4\t8\t0"], 999));
+    Assert::isTrue(adopt_full_refused(graph, nantes_terms(), nantes_values(), ["2\t5\t4", "2\t8\t1", "3\t6\t2", "3\t8\t0", "4\t6\t2"], 999));
+    Assert::isTrue(adopt_full_refused(graph, nantes_terms(), nantes_values(), ["2\t5\t4", "2\t8\t1", "3\t6\t2", "3\t6\t2", "4\t6\t2", "4\t8\t0"], 999));
+    Assert::isTrue(adopt_full_refused(graph, nantes_terms(), nantes_values(), Array<String> {}, 999));
+    Assert::equals(held_stamp(graph), nantes_stamp());
+    Assert::isFalse(adopt_full_refused(graph, nantes_terms(), nantes_values(), nantes_links(), 999));
+    drop_graph(graph);
+    // A load cut during its links, bound to another sorted set: the proof holds the beginning of each file, as far as
+    // the graph went. It goes on from a sorted set whose beginning is the same; not from one that differs in what is
+    // already written.
+    bulk_stamp(graph, 555);
+    bulk_terms(graph, put("${graph}_t", nantes_terms()), 0, held_stamp(graph));
+    var entries = Array<String> {};
+    for (i, t in nantes_terms()) {
+        entries.add("${Graph::term_hash(t)}\t${Graph::term_check(t)}\t${i}");
+    }
+    bulk_dictionary(graph, put("${graph}_d", entries), 0, held_stamp(graph));
+    bulk_values(graph, put("${graph}_v", nantes_values()), 0, held_stamp(graph));
+    bulk_links(graph, put("${graph}_l", ["2\t5\t4", "2\t8\t1", "3\t6\t2"]), 0, held_stamp(graph));
+    Assert::isTrue(adopt_full_refused(graph, nantes_terms(), nantes_values(), ["2\t5\t4", "2\t8\t1", "3\t6\t0"], 999));
+    Assert::isTrue(adopt_full_refused(graph, nantes_terms(), nantes_values(), nantes_links(), 999));
+    Assert::isFalse(adopt_full_refused(graph, nantes_terms(), nantes_values(), ["2\t5\t4", "2\t8\t1", "3\t6\t2"], 999));
+    Assert::equals(bulk_progress(graph).sort, 999);
+    // and the load goes on where it was
+    Assert::equals(bulk_links(graph, put("${graph}_l2", ["3\t8\t0", "4\t6\t2", "4\t8\t0"]), 3, held_stamp(graph)).lines, 3);
+    drop_graph(graph);
+}
+
+/// The family "once edited, locked for ever": a graph marked `edited` for good, or one whose changes created a term
+/// then removed its triples, comes back to a proved state by the proof.
+@test
+fn test_a_proved_graph_is_no_longer_marked_edited() {
+    var graph = "ba_proved";
+    drop_graph(graph);
+    bulk_nantes(graph);
+    bound_elsewhere(graph);
+    // marked for good, as a graph with more changes than `Graph::EDITS_MAX`
+    Graph::by_name(graph)!!.resolve().edited = true;
+    Assert::isTrue(adopt_nantes(graph));
+    Assert::isFalse(Graph::by_name(graph)!!.resolve().is_edited());
+    Assert::isFalse(reset_refused(graph, true));
+    drop_graph(graph);
+    // a term more than the sorted set, left by a triple added then removed: it bears nothing, the proof passes
+    bulk_nantes(graph);
+    bound_elsewhere(graph);
+    ingest(graph, ["<e:Lyon> <e:label> \"Lyon\"@fr .", "<e:Lyon> <e:country> <e:France> ."]);
+    // still there: the graph does not match the sorted set
+    Assert::isTrue(adopt_set_refused(graph, nantes_terms(), nantes_values(), nantes_stamp()));
+    remove_triples(graph, ["<e:Lyon> <e:label> \"Lyon\"@fr ."]);
+    // one of its two triples is left: the term bears a link
+    Assert::isTrue(adopt_set_refused(graph, nantes_terms(), nantes_values(), nantes_stamp()));
+    remove_triples(graph, ["<e:Lyon> <e:country> <e:France> ."]);
+    Assert::equals(stats(graph)!!.resources, 10);
+    Assert::isTrue(adopt_nantes(graph));
+    Assert::isFalse(reset_refused(graph, false));
+    drop_graph(graph);
+    // a graph that starts with a triple added one by one is not a bulk load: marked, its triples not listed
+    ingest("ba_plain", ["<e:a> <e:p> \"x\" ."]);
+    var plain = Graph::by_name("ba_plain")!!.resolve();
+    Assert::isTrue(plain.edited == true);
+    Assert::isTrue(plain.edits == null);
+    drop_graph("ba_plain");
+}
+
+/// The tool the forms of values are compared with (tools/test_integration_value_forms.py).
+@test
+fn test_bulk_forms_writes_the_canonical_form_and_the_words_of_each_line() {
+    var out = bulk_forms(put("forms_in", ["\"Le Chat\"@FR", "\"x\"^^<http://www.w3.org/2001/XMLSchema#string>", "\"no end", "\"a\\ufffeb\""]));
+    Assert::equals(out, "automate/t_bulk/forms_in.forms");
+    var reader = TextReader { path: "files/${out}" };
+    var lines = Array<String> {};
+    while (reader.can_read()) {
+        lines.add(reader.read());
+    }
+    Assert::equals(lines, ["\"Le Chat\"@fr\t chat", "\"x\"\t x", "ERR", "\"a\\uFFFEb\"\t a${Json<String>::parse("\"\\ufffe\"")}b"]);
+}
+
+// --- passes bound to a sorted set, resumed loads ---------------------------------------------------------
+
+/// 0 <e:p> 1 <e:s>, one value "alpha" of <e:s>, loaded in bulk and finished, without its word index.
+fn small_graph(graph: String, stamp: int) {
+    drop_graph(graph);
+    bulk_stamp(graph, stamp);
+    bulk_terms(graph, put("${graph}_t", ["<e:p>", "<e:s>"]), 0, stamp);
+    var d = Array<String> {};
+    d.add("${Graph::term_hash("<e:p>")}\t${Graph::term_check("<e:p>")}\t0");
+    d.add("${Graph::term_hash("<e:s>")}\t${Graph::term_check("<e:s>")}\t1");
+    bulk_dictionary(graph, put("${graph}_d", d), 0, stamp);
+    bulk_values(graph, put("${graph}_v", ["1\t0\t\"alpha\""]), 0, stamp);
+    bulk_predicates(graph, put("${graph}_p", ["0\t1"]), 0, stamp);
+    bulk_value_keys(graph, put("${graph}_k", ["${Graph::value_hash("<e:p>", "\"alpha\"")}\t1"]), 0, stamp);
+    bulk_finish(graph, stamp);
+}
+
+fn pass_refused(graph: String, pass: String, stamp: int): bool {
+    var path = put("${graph}_${pass}_other", ["1\t0\t1"]);
+    try {
+        if (pass == "terms") {
+            bulk_terms(graph, path, bulk_progress(graph).terms, stamp);
+        } else if (pass == "dictionary") {
+            bulk_dictionary(graph, path, bulk_progress(graph).dictionary, stamp);
+        } else if (pass == "values") {
+            bulk_values(graph, path, bulk_progress(graph).values, stamp);
+        } else if (pass == "links") {
+            bulk_links(graph, path, bulk_progress(graph).links, stamp);
+        } else if (pass == "incoming") {
+            bulk_incoming(graph, path, bulk_progress(graph).incoming, stamp);
+        } else if (pass == "predicates") {
+            bulk_predicates(graph, path, bulk_progress(graph).predicates, stamp);
+        } else if (pass == "value_keys") {
+            bulk_value_keys(graph, path, bulk_progress(graph).value_keys, stamp);
+        } else if (pass == "words") {
+            bulk_words(graph, path, bulk_progress(graph).words, stamp);
+        } else if (pass == "finish") {
+            bulk_finish(graph, stamp);
+        } else {
+            bulk_words_finish(graph, stamp);
+        }
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+/// Every pass bears the number of the sorted set: otherwise a loader still running with a former sorted set
+/// would write into a graph bound to another one meanwhile.
+@test
+fn test_every_pass_bears_the_number_of_its_sorted_set() {
+    var graph = "ba_passes";
+    drop_graph(graph);
+    bulk_stamp(graph, 100);
+    bulk_terms(graph, put("${graph}_t", ["<e:p>", "<e:s>"]), 0, 100);
+    for (_, pass in ["terms", "dictionary", "values", "links", "incoming", "predicates", "value_keys", "words", "finish", "words_finish"]) {
+        Assert::isTrue(pass_refused(graph, pass, 101));
+    }
+    var p = bulk_progress(graph);
+    Assert::equals(p.terms, 2);
+    Assert::equals(p.values, 0);
+    Assert::equals(p.dictionary, 0);
+    // bound to nothing, a graph takes no pass either
+    Graph::by_name(graph)!!.resolve().bulk_progress!!.remove("sort");
+    for (_, pass in ["terms", "dictionary", "values", "links", "incoming", "predicates", "value_keys", "words", "finish", "words_finish"]) {
+        Assert::isTrue(pass_refused(graph, pass, 100));
+    }
+    drop_graph(graph);
+    // a graph that does not exist is not created by a pass
+    Assert::isTrue(pass_refused("ba_absent", "terms", 100));
+    Assert::isTrue(Graph::by_name("ba_absent") == null);
+}
+
+/// A load cut halfway may be resumed from a sorted set that shares its beginning: the proof passes, and the
+/// derived passes already written (dictionary, incoming links) are those of the former set, in another order.
+/// They are not kept on trust.
+@test
+fn test_a_load_resumed_from_another_sorted_set_keeps_no_derived_pass_on_trust() {
+    var graph = "ba_resume";
+    drop_graph(graph);
+    bulk_nantes_triples(graph);
+    bulk_predicates(graph, put("${graph}_p1", ["5\t2", "6\t3"]), 0, nantes_stamp());
+    bulk_value_keys(graph, put("${graph}_k1", ["${Graph::value_hash("<e:label>", "\"Paris\"@fr")}\t4"]), 0, nantes_stamp());
+    // incoming links that are not those of the sorted set presented: refused, whatever the rest
+    var wrong = ["0\t8\t3", "0\t8\t4", "1\t8\t2", "2\t6\t3", "2\t6\t4", "4\t5\t3"];
+    bulk_adopt_terms(graph, put("${graph}_pt", nantes_terms()), 0, 2000);
+    bulk_adopt_values(graph, put("${graph}_pv", nantes_values()), 0, 2000);
+    bulk_adopt_links(graph, put("${graph}_pl", nantes_links()), 0, 2000);
+    var refused = 0;
+    try {
+        bulk_adopt_incoming(graph, put("${graph}_pi", wrong), 0, 2000);
+    } catch {
+        refused = refused + 1;
+    }
+    // and without the incoming links, no binding
+    try {
+        bulk_adopt(graph, 9, 3, 6, 0, 2000);
+    } catch {
+        refused = refused + 1;
+    }
+    Assert::equals(refused, 2);
+    Assert::equals(bulk_progress(graph).sort, nantes_stamp());
+    // the whole proof: bound to the new number
+    Assert::isTrue(adopt_set(graph, nantes_terms(), nantes_values(), 2000));
+    var p = bulk_progress(graph);
+    Assert::equals(p.sort, 2000);
+    // what the proof holds is kept
+    Assert::equals(p.terms, 9);
+    Assert::equals(p.values, 3);
+    Assert::equals(p.links, 6);
+    Assert::equals(p.incoming, 6);
+    // what it does not hold starts again: the dictionary from its first line, the two indexes emptied
+    Assert::equals(p.dictionary, 0);
+    Assert::equals(p.predicates, 0);
+    Assert::equals(p.value_keys, 0);
+    var entries = Array<String> {};
+    for (i, t in nantes_terms()) {
+        entries.add("${Graph::term_hash(t)}\t${Graph::term_check(t)}\t${i}");
+    }
+    // the dictionary written a second time changes nothing
+    Assert::equals(bulk_dictionary(graph, put("${graph}_d2", entries), 0, 2000).lines, 9);
+    bulk_predicates(graph, put("${graph}_p2", ["5\t2", "6\t3", "6\t4", "7\t3", "7\t4", "8\t2", "8\t3", "8\t4"]), 0, 2000);
+    bulk_value_keys(graph, keys_nantes(graph), 0, 2000);
+    bulk_finish(graph, 2000);
+    Assert::equals(stats(graph)!!.resources, 9);
+    Assert::equals(match(graph, null, "<e:label>", "\"Paris\"@fr", 0, 10).rows.size(), 1);
+    Assert::equals(match(graph, null, "<e:type>", null, 0, 10).rows.size(), 3);
+    Assert::equals(ingest(graph, ["<e:Paris> <e:label> \"Paris\"@fr ."]).added, 0);
+    drop_graph(graph);
+}
+
+/// The part that one transaction after another shows: a triple written between two slices
+/// of the proof, whenever its transaction began, changes the number the proof wrote last. The proof under way
+/// does not hold any more: its next slice and its end are refused, and the loader is told to start again.
+/// (Two transactions that overlap: tools/test_integration_service_procedure.py, against a running GreyCat.)
+@test
+fn test_a_write_between_two_slices_of_the_proof_cancels_it() {
+    var graph = "ba_guard";
+    drop_graph(graph);
+    bulk_nantes(graph);
+    Graph::by_name(graph)!!.resolve().bulk_progress!!.remove("sort");
+    bulk_adopt_terms(graph, put("${graph}_t", nantes_terms()), 0, 999);
+    bulk_adopt_values(graph, put("${graph}_v", nantes_values()), 0, 999);
+    Assert::equals(bulk_progress(graph).adopting, 999);
+    // a value of the sorted set replaced by another: the counts stay the same
+    remove_triples(graph, ["<e:Paris> <e:label> \"Paris\"@fr ."]);
+    ingest(graph, ["<e:Paris> <e:label> \"Paname\"@fr ."]);
+    Assert::equals(bulk_progress(graph).adopting, 0);
+    var refused = 0;
+    try {
+        bulk_adopt_links(graph, put("${graph}_l", nantes_links()), 0, 999);
+    } catch {
+        refused = refused + 1;
+    }
+    try {
+        bulk_adopt(graph, 9, 3, 6, 0, 999);
+    } catch {
+        refused = refused + 1;
+    }
+    Assert::equals(refused, 2);
+    Assert::isFalse(bulk_progress(graph).stamped);
+    // every write changes the number, a write that changes nothing does not
+    var g = Graph::by_name(graph)!!.resolve();
+    var before = g.guard;
+    Assert::equals(ingest(graph, ["<e:Paris> <e:label> \"Paname\"@fr ."]).added, 0);
+    Assert::isTrue(Graph::by_name(graph)!!.resolve().guard == before);
+    Assert::equals(remove_triples(graph, ["<e:Paris> <e:label> \"Paname\"@fr ."]).removed, 1);
+    Assert::isTrue(Graph::by_name(graph)!!.resolve().guard != before);
+    // the emptying of an index writes it too
+    ingest(graph, ["<e:Paris> <e:label> \"Paris\"@fr ."]);
+    Assert::isTrue(adopt_nantes(graph));
+    before = Graph::by_name(graph)!!.resolve().guard;
+    bulk_reset_words(graph, nantes_stamp());
+    var emptied = Graph::by_name(graph)!!.resolve().guard;
+    Assert::isTrue(emptied != before);
+    bulk_reset_value_keys(graph, nantes_stamp());
+    Assert::isTrue(Graph::by_name(graph)!!.resolve().guard != emptied);
+    drop_graph(graph);
+}
+
+/// The word index is emptied, the loader is cut before its first slice, a value is written, and the loader
+/// starts again. An index already emptied is not emptied again, so the second emptying is not refused
+/// ("edited"), and the value written meanwhile is in the index.
+@test
+fn test_an_index_emptied_then_a_write_then_the_loader_again() {
+    var graph = "ba_emptied";
+    drop_graph(graph);
+    bulk_nantes(graph);
+    bulk_reset_words(graph, nantes_stamp());
+    Assert::equals(ingest(graph, ["<e:Lyon> <e:label> \"Lyon\"@fr ."]).added, 1);
+    // the loader again: RELOAD_WORDS
+    Assert::isFalse(reset_refused(graph, true));
+    var lines = ["${Words::key("nantes")}\t3", "${Words::key("naoned")}\t3", "${Words::key("paris")}\t4"];
+    bulk_expect(graph, nantes_stamp(), "words", 3, 0);
+    Assert::equals(bulk_words(graph, put("${graph}_w", lines), 0, nantes_stamp()).lines, 3);
+    bulk_words_finish(graph, nantes_stamp());
+    var g = Graph::by_name(graph)!!.resolve();
+    Assert::equals(g.search("\"nantes\"", 10).size(), 1);
+    Assert::equals(g.search("\"lyon\"", 10).size(), 1);
+    // complete, and the graph differs from its sorted files: emptying it again would lose "Lyon"
+    Assert::isTrue(reset_refused(graph, true));
+    Assert::equals(g.search("\"lyon\"", 10).size(), 1);
+    drop_graph(graph);
+}
+
+/// The word index loaded for the first time on a graph loaded without its pass of words, which received a value one
+/// by one meanwhile: that value is in no sorted file. The load is refused: the graph is proved first.
+@test
+fn test_the_first_load_of_the_words_of_an_edited_graph_does_not_lose_its_new_values() {
+    var graph = "ba_words_edited";
+    small_graph(graph, 51);
+    var g = Graph::by_name(graph)!!.resolve();
+    Assert::isTrue(g.add("<e:s>", "<e:p>", "\"beta\""));
+    Assert::isTrue(g.is_edited());
+    var refused = false;
+    try {
+        bulk_expect(graph, 51, "words", 1, 0);
+        bulk_words(graph, put("${graph}_w", ["${Words::key("alpha")}\t1"]), 0, 51);
+        bulk_words_finish(graph, 51);
+    } catch {
+        refused = true;
+    }
+    Assert::isTrue(refused);
+    Assert::isFalse(bulk_progress(graph).words_finished);
+    drop_graph(graph);
+    // not edited: the index is loaded, and from its first slice on a value written one by one is listed
+    small_graph(graph, 51);
+    bulk_expect(graph, 51, "words", 1, 0);
+    bulk_words(graph, put("${graph}_w2", ["${Words::key("alpha")}\t1"]), 0, 51);
+    g = Graph::by_name(graph)!!.resolve();
+    Assert::isTrue(g.add("<e:s>", "<e:p>", "\"beta\""));
+    bulk_words_finish(graph, 51);
+    Assert::equals(g.search("\"alpha\"", 10).size(), 1);
+    Assert::equals(g.search("\"beta\"", 10).size(), 1);
+    drop_graph(graph);
+}
+
+/// A graph bulk loaded without its word pass (without `LOAD_WORDS=1`) has no word index written: a word search finds nothing
+/// there (refused by `Graph.search`, empty through SPARQL), the background indexing does not serve it, and a later load
+/// of its index empties the queue. A text written one by one does not go into the queue: otherwise it would stay there
+/// for good, the queue would grow by one entry per text, and the graph would stay in the table of the background work,
+/// read at every turn (the `bulk_load` scenario of `test_integration_structures.py` would find the queue not empty
+/// after 300 s). The test replays the turns step by step: it measures no duration.
+@test
+fn test_a_graph_loaded_without_its_pass_of_words_queues_no_text() {
+    var graph = "fs_no_words";
+    small_graph(graph, 53);
+    var n = Graph::by_name(graph)!!;
+    var g = n.resolve();
+    Assert::isTrue(g.add("<e:s>", "<e:p>", "\"beta gamma\""));
+    var queued = g.words_waiting();
+    var noted = words_work.get(n) != null;
+    var refused = false;
+    try {
+        g.search("\"beta\"", 10);
+    } catch {
+        refused = true;
+    }
+    println("graph without a word pass: queue after one text ${queued}, noted ${noted}, search refused ${refused}");
+    Assert::isFalse(bulk_progress(graph).words_finished);
+    Assert::equals(queued, 0);
+    Assert::isFalse(noted);
+    Assert::isTrue(refused);
+    drop_graph(graph);
+}
+
+/// A graph that holds nothing takes a number on trust. When triples then come one by one, it is no longer bound
+/// to the sorted set: it holds something else.
+@test
+fn test_an_empty_graph_bound_on_trust_is_no_longer_bound_once_it_holds_other_triples() {
+    var graph = "ba_empty_bound";
+    drop_graph(graph);
+    bulk_stamp(graph, 52);
+    Assert::isTrue(bulk_progress(graph).stamped);
+    ingest(graph, ["<e:x> <e:y> \"other\" ."]);
+    var p = bulk_progress(graph);
+    Assert::isFalse(p.stamped);
+    Assert::equals(p.sort, 0);
+    // and no pass of the sorted set goes into it
+    Assert::isTrue(pass_refused(graph, "terms", 52));
+    drop_graph(graph);
+    // once its terms have come, a triple written after its load leaves it bound: the change is listed
+    bulk_nantes(graph);
+    ingest(graph, ["<e:Lyon> <e:label> \"Lyon\"@fr ."]);
+    Assert::equals(bulk_progress(graph).sort, nantes_stamp());
+    Assert::isTrue(Graph::by_name(graph)!!.resolve().is_edited());
+    drop_graph(graph);
+}
+
+/// The proof does not read the list of a subject again for each of its lines. What a resource holds is read
+/// once: a subject whose links overflow into a list is proved line by line all the same, and a line
+/// the graph does not hold is still refused, on the three sides. (The times: tools/test_integration_service_procedure.py.)
+@test
+fn test_a_subject_with_many_values_and_links_is_proved_from_one_reading() {
+    var graph = "ba_hub";
+    drop_graph(graph);
+    bulk_stamp(graph, 60);
+    var terms = Array<String> {};
+    // 0 <e:hub>, then 600 objects, then <e:p> and <e:v>
+    terms.add("<e:hub>");
+    for (var i = 0; i < 600; i++) {
+        terms.add("<e:o${1000 + i}>");
+    }
+    terms.add("<e:p>");
+    terms.add("<e:v>");
+    bulk_terms(graph, put("${graph}_t", terms), 0, 60);
+    var values = Array<String> {};
+    var links = Array<String> {};
+    var incoming = Array<String> {};
+    for (var i = 0; i < 600; i++) {
+        values.add("0\t602\t\"value ${1000 + i}\"");
+        links.add("0\t601\t${i + 1}");
+        incoming.add("${i + 1}\t601\t0");
+    }
+    bulk_values(graph, put("${graph}_v", values), 0, 60);
+    bulk_links(graph, put("${graph}_l", links), 0, 60);
+    bulk_incoming(graph, put("${graph}_i", incoming), 0, 60);
+    Graph::by_name(graph)!!.resolve().bulk_progress!!.remove("sort");
+    bulk_adopt_terms(graph, put("${graph}_pt", terms), 0, 61);
+    Assert::equals(bulk_adopt_values(graph, put("${graph}_pv", values), 0, 61).lines, 600);
+    Assert::equals(bulk_adopt_links(graph, put("${graph}_pl", links), 0, 61).lines, 600);
+    Assert::equals(bulk_adopt_incoming(graph, put("${graph}_pi", incoming), 0, 61).lines, 600);
+    Assert::isTrue(bulk_adopt(graph, 603, 600, 600, 600, 61));
+    // one line the graph does not hold, on each side
+    Graph::by_name(graph)!!.resolve().bulk_progress!!.remove("sort");
+    bulk_adopt_terms(graph, put("${graph}_pt2", terms), 0, 62);
+    var refused = 0;
+    try {
+        bulk_adopt_values(graph, put("${graph}_pv2", ["0\t602\t\"value 1000\"", "0\t602\t\"value missing\""]), 0, 62);
+    } catch {
+        refused = refused + 1;
+    }
+    try {
+        bulk_adopt_links(graph, put("${graph}_pl2", ["0\t601\t1", "0\t602\t2"]), 0, 62);
+    } catch {
+        refused = refused + 1;
+    }
+    try {
+        bulk_adopt_incoming(graph, put("${graph}_pi2", ["1\t601\t0", "2\t601\t1"]), 0, 62);
+    } catch {
+        refused = refused + 1;
+    }
+    Assert::equals(refused, 3);
+    drop_graph(graph);
+}
+
+// --- empty graphs bound on trust -------------------------------------------------------------------------
+
+/// An index of a graph that holds nothing is not emptied. A graph that holds nothing, bound on trust, whose word
+/// index is emptied ("not written"), loses its binding when a triple comes one by one: nothing could then declare
+/// the index complete again.
+@test
+fn test_the_index_of_an_empty_graph_bound_on_trust_is_kept_and_its_binding_goes_at_its_first_triple() {
+    var graph = "ba_parole";
+    drop_graph(graph);
+    bulk_stamp(graph, 61);
+    Assert::isTrue(reset_refused_with(graph, true, 61));
+    Assert::isTrue(reset_refused_with(graph, false, 61));
+    var g = Graph::by_name(graph)!!.resolve();
+    Assert::isTrue(g.add("<e:s>", "<e:p>", "\"alpha beta\""));
+    // the binding went with the first triple, and the graph answers as before the loader touched it
+    Assert::isFalse(bulk_progress(graph).stamped);
+    Assert::isTrue(bulk_progress(graph).finished);
+    Assert::equals(g.search("\"alpha\"", 10).size(), 1);
+    Assert::equals(match(graph, null, "<e:p>", "\"alpha beta\"", 0, 10).rows.size(), 1);
+    drop_graph(graph);
+}
+
+fn reset_refused_with(graph: String, words: bool, stamp: int): bool {
+    try {
+        if (words) {
+            bulk_reset_words(graph, stamp);
+        } else {
+            bulk_reset_value_keys(graph, stamp);
+        }
+    } catch {
+        return true;
+    }
+    return false;
+}

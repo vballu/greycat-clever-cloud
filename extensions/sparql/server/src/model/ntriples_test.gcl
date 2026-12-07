@@ -1,0 +1,94 @@
+/// Tests of the N-Triples parser, on cases taken from the W3C RDF 1.1 test suite.
+
+@test
+fn test_terms_are_returned_in_canonical_form() {
+    var t = NTriples::parse_line("<http://a.example/s> <http://a.example/p> <http://a.example/o> .")!!;
+    Assert::equals(t.subject, "<http://a.example/s>");
+    Assert::equals(t.predicate, "<http://a.example/p>");
+    Assert::equals(t.object, "<http://a.example/o>");
+    t = NTriples::parse_line("_:a  <http://a.example/p> \"chat\"@en-US . # comment")!!;
+    Assert::equals(t.subject, "_:a");
+    Assert::equals(t.object, "\"chat\"@en-us");
+    t = NTriples::parse_line("<http://a.example/s> <http://a.example/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .")!!;
+    Assert::equals(t.object, "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+    t = NTriples::parse_line("<http://a.example/s> <http://a.example/p> \"x\"^^<http://www.w3.org/2001/XMLSchema#string> .")!!;
+    Assert::equals(t.object, "\"x\"");
+}
+
+@test
+fn test_escapes_are_decoded_then_written_canonically() {
+    var t = NTriples::parse_line("<http://a.example/\\u0073> <http://a.example/p> \"\\u00E9 \\\" \\n\" .")!!;
+    Assert::equals(t.subject, "<http://a.example/s>");
+    Assert::equals(t.object, "\"é \\\" \\n\"");
+}
+
+@test
+fn test_blank_and_comment_lines_give_no_triple() {
+    Assert::isNull(NTriples::parse_line(""));
+    Assert::isNull(NTriples::parse_line("   \t"));
+    Assert::isNull(NTriples::parse_line("# only a comment"));
+}
+
+fn rejected(line: String): bool {
+    try {
+        NTriples::parse_line(line);
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+@test
+fn test_invalid_lines_are_rejected() {
+    Assert::isTrue(rejected("<http://a.example/s> <http://a.example/p> <http://a.example/o>"));
+    Assert::isTrue(rejected("<s> <http://a.example/p> <http://a.example/o> ."));
+    Assert::isTrue(rejected("<http://a.example/s> \"p\" <http://a.example/o> ."));
+    Assert::isTrue(rejected("\"s\" <http://a.example/p> <http://a.example/o> ."));
+    Assert::isTrue(rejected("<http://a.example/s> <http://a.example/p> \"bad \\z escape\" ."));
+    Assert::isTrue(rejected("<http://a.example/s> <http://a.example/p> \"x\"@1 ."));
+    Assert::isTrue(rejected("<http://a.example/s> <http://a.example/p> <http://a.example/o> . extra"));
+}
+
+@test
+fn test_a_forbidden_character_written_with_an_escape_is_refused_in_an_iri() {
+    // the check runs after the escapes are read, not on the raw text
+    Assert::isTrue(rejected("<http://a.example/s\\u0022> <http://a.example/p> <http://a.example/o> ."));
+    Assert::isTrue(rejected("<http://a.example/s> <http://a.example/p\\u003E> <http://a.example/o> ."));
+    Assert::isTrue(rejected("<http://a.example/s> <http://a.example/p> <http://a.example/o\\u0020x> ."));
+    Assert::isTrue(rejected("<http://a.example/s> <http://a.example/p> <http://a.example/o\\u005Cx> ."));
+    Assert::isTrue(rejected("<http://a.example/s> <http://a.example/p> <http://a.example/o\\U0000000Ax> ."));
+    Assert::isTrue(rejected("<http://a.example/s> <http://a.example/p> \"x\"^^<http://a.example/t\\u0022> ."));
+    // an escape that hides nothing forbidden is still read
+    Assert::equals(NTriples::term("<http://a.example/\\u00E9\\U0001F600>"), "<http://a.example/é😀>");
+}
+
+/// Oxigraph, which writes the values of a bulk load, escapes the noncharacters U+FFFE and U+FFFF; GreyCat
+/// escapes them the same way. Otherwise the value loaded in bulk would not have the form GreyCat computes: not
+/// found by its value, added a second time, impossible to remove.
+/// tools/test_integration_value_forms.py compares the two forms for every character of Unicode.
+@test
+fn test_noncharacters_are_written_as_oxigraph_writes_them() {
+    Assert::equals(NTriples::term("\"a\\uFFFEb\""), "\"a\\uFFFEb\"");
+    Assert::equals(NTriples::term("\"a\\ufffeb \\uffff\"@fr"), "\"a\\uFFFEb \\uFFFF\"@fr");
+    // written raw in the source: the same canonical form
+    var raw = Json<String>::parse("\"a\\ufffeb\\uffff\"");
+    Assert::equals(NTriples::term("\"${raw}\""), "\"a\\uFFFEb\\uFFFF\"");
+    // the neighbours stay as they are
+    Assert::equals(NTriples::term("\"\\uFFFD\""), "\"${Json<String>::parse("\"\\ufffd\"")}\"");
+    // and the words are read through the escape
+    Assert::equals(Words::of("\"un\\uFFFEdeux\""), Words::of("\"${Json<String>::parse("\"un\\ufffedeux\"")}\""));
+}
+
+/// `"x"^^rdf:langString` is refused by GreyCat as by Oxigraph.
+@test
+fn test_a_lang_string_without_its_tag_is_refused_as_oxigraph_refuses_it() {
+    var refused = false;
+    try {
+        NTriples::term("\"the text\"^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#langString>");
+    } catch {
+        refused = true;
+    }
+    Assert::isTrue(refused);
+    Assert::equals(NTriples::term("\"le texte\"@FR"), "\"le texte\"@fr");
+    Assert::equals(NTriples::term("\"some html\"^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#HTML>"), "\"some html\"^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#HTML>");
+}

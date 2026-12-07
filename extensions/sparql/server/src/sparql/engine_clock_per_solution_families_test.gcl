@@ -1,0 +1,186 @@
+// Families of the rules of `engine_clock_per_solution_test.gcl`, which asserts one case of each; this file asserts the
+// whole class: the search for a text in a text, what a function leaves in a solution, decimals computed on their
+// digits, and midnight written `T24:00:00`.
+
+fn solution_rep(text: String, times: int): String {
+    var b = Buffer {};
+    for (var i = 0; i < times; i++) {
+        b.add(text);
+    }
+    return b.toString();
+}
+
+@test
+fn test_one_search_of_a_text_in_a_text_whatever_the_sizes() {
+    // The search for a text in another has a single entry point (`SpEngine::find`). The search done here (large
+    // texts) and the native call (the others) return the same position, whether the text is ASCII or not.
+    var limits = SpLimits::of(60, 0);
+    var texts = ["", "a", "abc", "aaab", "abababc", "été à Noël, l'été", "ééèé", "aaaaaaaaaaaaaaaaaaaaaaab", "日本語のテキスト日本", "xyzxyzxyzxyw", "\n\t a"];
+    var parts = ["", "a", "b", "ab", "abc", "aab", "ababc", "été", "é", "è", "èé", "l'é", "日本", "本語", "テキスト日本", "xyzxyw", "xyw", "aaab", "zz", " a", "ë"];
+    var compared = 0;
+    for (var t = 0; t < texts.size(); t++) {
+        for (var p = 0; p < parts.size(); p++) {
+            var expected = texts[t].indexOfString(parts[p]);
+            if (parts[p].size() == 0) {
+                expected = 0;
+            }
+            Assert::equals(SpEngine::find_own(texts[t], parts[p], limits), expected);
+            Assert::equals(SpEngine::find(texts[t], parts[p], limits), expected);
+            compared = compared + 1;
+        }
+    }
+    Assert::isTrue(compared > 200);
+    // a large text: the work counted is the sum of the sizes, not their product
+    var hay = "${solution_rep("a", 200000)}b${solution_rep("a", 100000)}";
+    var needle = "${solution_rep("a", 100000)}b";
+    var before = limits.ticks;
+    Assert::equals(SpEngine::find(hay, needle, limits), 100000);
+    var counted = limits.ticks - before;
+    println("text search: 300 KB to search for 100 KB, ${counted} steps counted");
+    Assert::isTrue(counted >= 200000 && counted < 2000000);
+    Assert::equals(SpEngine::find(hay, "${needle}b", limits), -1);
+}
+
+/// Chained `BIND`: `?t0` is `c`, `?tN` is `c` repeated 2^N times.
+fn solution_dbl(c: String, n: int): String {
+    var b = Buffer {};
+    b.add("BIND(\"${c}\" AS ?t0) ");
+    for (var i = 1; i <= n; i++) {
+        b.add("BIND(CONCAT(?t${i - 1}, ?t${i - 1}) AS ?t${i}) ");
+    }
+    return b.toString();
+}
+
+fn solution_seq(n: int): String {
+    var b = Buffer {};
+    for (var i = 0; i < n; i++) {
+        b.add("${i} ");
+    }
+    return b.toString();
+}
+
+@test
+fn test_every_function_counts_what_it_leaves_in_a_solution() {
+    // The class of `test_bnode_of_a_large_text_is_counted_in_every_solution`: what a function leaves in a
+    // solution (its value, and everything it stores there for itself under a hidden name) is counted. Every function
+    // the parser knows (`SpParser::arity`) is called on a 16 KB text in 200 solutions, under a 2 MB budget. The query
+    // is refused, or the counter has seen at least what the returned solutions hold: the value of `?b` and every
+    // hidden name.
+    var t = "CONCAT(?t14, STR(?i))";
+    var calls = ["BNODE(?t14)", "BNODE(${t})", "BNODE()", "STR(${t})", "UCASE(${t})", "LCASE(${t})", "ENCODE_FOR_URI(${t})", "CONCAT(?t14, ?t14)", "STRBEFORE(${t}, \"0\")",
+        "STRAFTER(CONCAT(\"b\", ${t}), \"b\")", "SUBSTR(${t}, 2)", "SUBSTR(${t}, 2, 15000)", "REPLACE(${t}, \"a\", \"b\")", "REPLACE(${t}, \"(a)\", \"$1$1\", \"i\")", "STRDT(${t}, <e:type>)",
+        "STRLANG(${t}, \"fr\")", "IRI(${t})", "URI(${t})", "COALESCE(?unbound, ${t})", "IF(STRLEN(?t14) > 0, ${t}, \"\")", "MD5(${t})", "SHA1(${t})", "SHA256(${t})",
+        "STRLEN(${t})", "LANG(${t})", "DATATYPE(${t})", "<http://www.w3.org/2001/XMLSchema#string>(${t})", "STRUUID()", "UUID()", "NOW()", "RAND()",
+        "LANGMATCHES(${t}, \"fr\")", "SAMETERM(${t}, ?t14)", "CONTAINS(${t}, \"b\")", "STRSTARTS(${t}, \"b\")", "STRENDS(${t}, \"b\")", "REGEX(${t}, \"b$\")", "BOUND(?t14)",
+        "ISIRI(${t})", "ISURI(${t})", "ISBLANK(${t})", "ISLITERAL(${t})", "ISNUMERIC(${t})", "ABS(?i)", "CEIL(?i)", "FLOOR(?i)", "ROUND(?i)", "YEAR(NOW())", "MONTH(NOW())",
+        "DAY(NOW())", "HOURS(NOW())", "MINUTES(NOW())", "SECONDS(NOW())", "TIMEZONE(NOW())", "TZ(NOW())", "${t} = ?t14", "${t} < ?t14", "?i + 1", "${t} IN (?t14, \"a\")",
+        "EXISTS { BIND(${t} AS ?inner) }", "NOT EXISTS { FILTER(${t} = \"a\") }", "?i * 2.5", "!(${t} = \"a\")"];
+    var refused = 0;
+    for (var c = 0; c < calls.size(); c++) {
+        var limits = SpLimits::of(60, 0);
+        limits.made_max = 2 * 1024 * 1024;
+        limits.read_share = 0; // what the query builds, not what it reads (TRIPLESTORE_READ_WEIGHT_PERCENT)
+        var held = 0;
+        var told = "";
+        try {
+            var answer = SpEngine::answer_headed("SELECT ?b { ${solution_dbl("a", 14)} VALUES ?i { ${solution_seq(200)} } BIND(${calls[c]} AS ?b) }", false, null, null, limits, "");
+            var solutions = answer.solutions;
+            for (var i = 0; i < solutions.size(); i++) {
+                for (name, v in solutions[i]) {
+                    if (name == "b") {
+                        held = held + v.size();
+                    } else if (name.startsWith(" ")) {
+                        held = held + name.size() + v.size();
+                    }
+                }
+            }
+        } catch (e) {
+            told = e.message ?? "${e}";
+        }
+        if (told != "") {
+            if (!told.startsWith("execution: limit exceeded")) {
+                println("what a function leaves: ${calls[c]}: ${told}");
+            }
+            Assert::isTrue(told.startsWith("execution: limit exceeded"));
+            refused = refused + 1;
+        } else {
+            if (limits.peak < held) {
+                println("what a function leaves: ${calls[c]} leaves ${held} bytes in the solutions, ${limits.peak} counted");
+            }
+            Assert::isTrue(limits.peak >= held);
+        }
+    }
+    println("what a function leaves: ${calls.size()} calls, ${refused} refused by the budget, the others counted");
+    Assert::isTrue(refused > 10);
+}
+
+fn solution_value(expr: String): String {
+    try {
+        var answer = SpWriter::write_within(SpEngine::answer_headed("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT (${expr} AS ?x) {}", false, null, null, SpLimits::of(20, 0), ""), SpWriter::JSON, SpWriter::NTRIPLES, SpLimits::of(20, 0));
+        var i = answer.indexOfString("\"x\":{\"type\":\"literal\",\"value\":\"");
+        if (i < 0) {
+            return "UNBOUND";
+        }
+        return answer.slice(i + 31, answer.indexOfFrom('"', i + 31));
+    } catch (e) {
+        return "ERR ${e.message}";
+    }
+}
+
+@test
+fn test_a_decimal_is_computed_on_its_digits_or_is_an_error() {
+    // The class of `test_decimals_longer_than_eighteen_digits_are_not_computed_as_floats`: an operation on decimals or
+    // integers never falls back to a float. It is not an error when the computation goes beyond 64 bits. It is exact,
+    // rounded to 18 digits after the point (half to even). The full table, against reference values, is in
+    // `number_table_test.gcl`.
+    Assert::equals(solution_value("0.1 + 0.2"), "0.3");
+    Assert::equals(solution_value("1.5 * 2"), "3.0");
+    Assert::equals(solution_value("10 / 4"), "2.5");
+    Assert::equals(solution_value("1 / 3"), "0.333333333333333333");
+    Assert::equals(solution_value("123456789012345678.5 - 0.5"), "123456789012345678.0");
+    Assert::equals(solution_value("12345678901234567.5 + 0.5"), "12345678901234568.0");
+    Assert::equals(solution_value("12345678901234567890.5 + 0.5"), "12345678901234567891.0");
+    Assert::equals(solution_value("12345678901234567890.5 - 0.5"), "12345678901234567890.0");
+    Assert::equals(solution_value("12345678901234567890.5 * 2"), "24691357802469135781.0");
+    Assert::equals(solution_value("12345678901234567890.5 / 2"), "6172839450617283945.25");
+    Assert::equals(solution_value("0.000000000000000000001 * 1000"), "0.000000000000000001");
+    Assert::equals(solution_value("0.000000001 * 0.000000001"), "0.000000000000000001");
+    Assert::equals(solution_value("0.0000000015 * 0.000000001"), "0.000000000000000002");
+    Assert::equals(solution_value("0.000000001 * 0.0000000001"), "0.0");
+    Assert::equals(solution_value("1234567890.5 * 1234567890.5"), "1524157876253619990.25");
+    Assert::equals(solution_value("9223372036854775807 + 1"), "9223372036854775808");
+    // the aggregates: a sum that does not fit is an error, not a wrong number
+    var sum = "SELECT (SUM(?v) AS ?x) { VALUES ?v { 12345678901234567890.5 0.5 } }";
+    var limits = SpLimits::of(20, 0);
+    var answer = SpWriter::write_within(SpEngine::answer_headed(sum, false, null, null, limits, ""), SpWriter::JSON, SpWriter::NTRIPLES, limits);
+    Assert::isTrue(answer.contains("\"value\":\"12345678901234567891.0\""));
+    var whole = SpWriter::write_within(SpEngine::answer_headed("SELECT (SUM(?v) AS ?x) (AVG(?v) AS ?y) { VALUES ?v { 9223372036854775807 9223372036854775807 } }", false, null, null, limits, ""), SpWriter::JSON, SpWriter::NTRIPLES, limits);
+    // (beyond 64 bits, the sum and the average are computed on their digits)
+    Assert::isTrue(whole.contains("\"value\":\"18446744073709551614\"") && whole.contains("\"value\":\"9223372036854775807.0\""));
+    Assert::isFalse(whole.contains("e+"));
+    var small = SpWriter::write_within(SpEngine::answer_headed("SELECT (SUM(?v) AS ?x) (AVG(?v) AS ?y) { VALUES ?v { 0.1 0.2 0.3 } }", false, null, null, limits, ""), SpWriter::JSON, SpWriter::NTRIPLES, limits);
+    Assert::isTrue(small.contains("\"value\":\"0.6\"") && small.contains("\"value\":\"0.2\""));
+    // doubles do not change
+    Assert::isTrue(solution_value("1.0e0 + 12345678901234567890.5").startsWith("1234567890123456"));
+}
+
+@test
+fn test_midnight_written_24_is_the_next_day_in_every_part() {
+    // The class of `test_midnight_written_24_is_hour_0_of_the_next_day`: every part of an instant written
+    // `T24:00:00` is that of the next day.
+    var end_of_year = "\"2020-12-31T24:00:00Z\"^^xsd:dateTime";
+    Assert::equals(solution_value("YEAR(${end_of_year})"), "2021");
+    Assert::equals(solution_value("MONTH(${end_of_year})"), "1");
+    Assert::equals(solution_value("DAY(${end_of_year})"), "1");
+    Assert::equals(solution_value("HOURS(${end_of_year})"), "0");
+    Assert::equals(solution_value("MINUTES(${end_of_year})"), "0");
+    Assert::equals(solution_value("SECONDS(${end_of_year})"), "0.0");
+    Assert::equals(solution_value("TZ(${end_of_year})"), "Z");
+    Assert::equals(solution_value("DAY(\"2020-02-28T24:00:00\"^^xsd:dateTime)"), "29");
+    Assert::equals(solution_value("DAY(\"2021-02-28T24:00:00\"^^xsd:dateTime)"), "1");
+    Assert::equals(solution_value("MONTH(\"2021-02-28T24:00:00\"^^xsd:dateTime)"), "3");
+    Assert::equals(solution_value("HOURS(\"2020-01-01T23:59:59Z\"^^xsd:dateTime)"), "23");
+    Assert::equals(solution_value("DAY(\"2020-01-01T00:00:00Z\"^^xsd:dateTime)"), "1");
+    // the same instant, written both ways, is equal and gives the same parts
+    Assert::equals(solution_value("\"2020-01-01T24:00:00Z\"^^xsd:dateTime = \"2020-01-02T00:00:00Z\"^^xsd:dateTime"), "true");
+}

@@ -1,0 +1,8 @@
+suite,theme,test,name,type,status,detail
+sparql11,service,manifest#service1,SERVICE test 1,query,passed,
+sparql11,service,manifest#service2,SERVICE test 2,query,passed,
+sparql11,service,manifest#service3,SERVICE test 3,query,failed,"ValueError: HTTP 400: federated query refused: a SERVICE block inside another SERVICE block is not allowed, except SILENT (it is silenced there, like an instance that does not answer). The instance named by the o"
+sparql11,service,manifest#service4a,SERVICE test 4a with VALUES clause,query,passed,
+sparql11,service,manifest#service5,SERVICE test 5,query,failed,"ValueError: HTTP 400: federated query refused: SERVICE ?variable is not allowed, an instance is named by its address."
+sparql11,service,manifest#service6,SERVICE test 6,query,passed,
+sparql11,service,manifest#service7,SERVICE test 7,query,passed,

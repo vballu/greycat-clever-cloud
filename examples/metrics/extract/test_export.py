@@ -1,0 +1,528 @@
+import csv
+import gzip
+import json
+import re
+import urllib.error
+
+import pytest
+
+import export
+import inventory
+from export import HOUR_US, Request, active_find_script, fetch_script, halve, plan, run_requests
+from inventory import any_of
+
+END = 100 * HOUR_US
+
+
+@pytest.fixture(autouse=True)
+def no_pause(monkeypatch):
+    monkeypatch.setattr(inventory, "PAUSE_SECONDS", 0)
+
+
+def covered(requests):
+    """Series covered: (class, app or None for all) by window."""
+    return sorted((c, r.apps, r.start_us, r.end_us) for r in requests for c in r.classes)
+
+
+def test_plan_respects_budget_and_covers_every_class():
+    pairs = [[f"c{i}", "a"] for i in range(50)] + [["big", f"app{i}"] for i in range(40)]
+    reqs = plan("o", pairs, END - HOUR_US, END, budget=600)  # 10 series per request
+    assert all(r.points() <= 600 for r in reqs)
+    classes = sorted(c for r in reqs for c in r.classes)
+    assert classes == sorted([f"c{i}" for i in range(50)] + ["big"] * 4)
+    big = [r for r in reqs if r.classes == ("big",)]
+    assert sorted(a for r in big for a in r.apps) == sorted(f"app{i}" for i in range(40))
+    assert len({r.ident for r in reqs}) == len(reqs)
+
+
+def test_single_huge_app_is_split_in_time():
+    pairs = [["lb", "app"]] * 30
+    reqs = plan("o", pairs, END - 24 * HOUR_US, END, budget=1800)  # 1 h for 30 series
+    assert len(reqs) >= 24
+    assert all(r.points() <= 1800 for r in reqs)
+    spans = sorted((r.start_us, r.end_us) for r in reqs)
+    assert spans[0][0] == END - 24 * HOUR_US and spans[-1][1] == END
+    assert all(a[1] == b[0] for a, b in zip(spans, spans[1:]))  # contiguous, without a gap
+
+
+def test_series_without_app_id_get_their_own_request():
+    pairs = [["lb", f"a{i}"] for i in range(20)] + [["lb", None]] * 3
+    reqs = plan("o", pairs, END - HOUR_US, END, budget=600)
+    assert any(r.apps == ("",) and r.series == 3 for r in reqs)
+
+
+def test_halve_classes_then_apps_then_time():
+    r = Request("o", ("a", "b", "c"), (), END - HOUR_US, END, 9, "000001")
+    parts = halve(r)
+    assert [p.classes for p in parts] == [("a",), ("b", "c")]
+    r = Request("o", ("a",), ("x", "y"), END - HOUR_US, END, 2, "000002")
+    assert [p.apps for p in halve(r)] == [("x",), ("y",)]
+    r = Request("o", ("a",), ("x",), END - HOUR_US, END, 1, "000003")
+    parts = halve(r)
+    assert parts[0].end_us == parts[1].start_us and parts[0].start_us == r.start_us
+    assert halve(Request("o", ("a",), ("x",), END - 60_000_000, END, 1, "4")) == []
+
+
+def test_scripts_read_nothing_outside_the_window():
+    s = fetch_script("T", Request("o", ("cpu.idle",), ("app_1",), END - HOUR_US, END, 1))
+    assert f"'end' {END - 1} 'timespan' {HOUR_US}" in s
+    assert "'app_id' '~(\\Qapp_1\\E)'" in s and "AUTHENTICATE" not in s
+    assert "FETCH" not in active_find_script("T", "~.*", END - HOUR_US)
+
+
+def gts(c, app, n):
+    return {"c": c, "l": {"app_id": app}, "a": {}, "v": [[i, 1.0] for i in range(n)]}
+
+
+def test_run_requests_uploads_journals_and_resumes(tmp_path):
+    reqs = plan("o", [["a", "x"], ["b", "y"]], END - HOUR_US, END, budget=60)
+    stored, calls = {}, []
+
+    def run(script):
+        calls.append(script)
+        return json.dumps([[gts("a", "x", 5)]])
+
+    def store(path, key):
+        stored[key] = gzip.open(path, "rt").read()
+
+    journal = tmp_path / "journal.csv"
+    assert run_requests("T", reqs, run, store, journal, tmp_path) == (2, 0)
+    assert len(stored) == 2 and not list(tmp_path.glob("*.gz"))
+    assert json.loads(next(iter(stored.values())).splitlines()[0])["c"] == "a"
+    rows = list(csv.DictReader(open(journal)))
+    assert [r["points"] for r in rows] == ["5", "5"]
+    assert run_requests("T", reqs, run, store, journal, tmp_path) == (0, 0)  # resumed: nothing to do again
+    assert len(calls) == 2
+
+
+def test_timeout_splits_then_succeeds(tmp_path):
+    reqs = [Request("o", ("a", "b"), (), END - HOUR_US, END, 2, "000000")]
+
+    def run(script):
+        if "\\Qa\\E|\\Qb\\E" in script:
+            raise TimeoutError("The read operation timed out")
+        return json.dumps([[gts("a", "x", 1)]])
+
+    ok, failed = run_requests("SECRETTOKEN", reqs, run, lambda p, k: None, tmp_path / "j.csv", tmp_path)
+    assert (ok, failed) == (2, 0)
+    rows = list(csv.DictReader(open(tmp_path / "j.csv")))
+    assert [r["status"] for r in rows] == ["split", "ok", "ok"]
+
+
+def test_unsplittable_failure_is_logged_and_run_continues(tmp_path):
+    reqs = [Request("o", ("a",), ("x",), END - 60_000_000, END, 1, "000000"),
+            Request("o", ("b",), (), END - HOUR_US, END, 1, "000001")]
+
+    def run(script):
+        if "\\Qa\\E" in script:
+            raise urllib.error.HTTPError("u", 500, "e", {"x-warp10-error-message": "boom SECRETTOKEN"}, None)
+        return json.dumps([[]])
+
+    ok, failed = run_requests("SECRETTOKEN", reqs, run, lambda p, k: None, tmp_path / "j.csv", tmp_path,
+                              log=lambda *_: None)
+    assert (ok, failed) == (1, 1)
+    assert "SECRETTOKEN" not in (tmp_path / "j.csv").read_text()
+
+
+def test_active_pairs_splits_on_limit():
+    from test_inventory import LIMIT_FIND
+
+    def run(script):
+        if "'~.*'" in script:
+            raise urllib.error.HTTPError("u", 500, "e", {"x-warp10-error-message": LIMIT_FIND}, None)
+        if "\\Qc\\E.*" in script:
+            return json.dumps([[["cpu", "a"]]])
+        return json.dumps([[]])
+
+    assert export.active_pairs("T", run, END, log=lambda *_: None) == ([["cpu", "a"]], [])
+
+
+def test_batches_are_capped_in_classes():
+    pairs = [[f"c{i:04d}", "a"] for i in range(250)]
+    reqs = plan("o", pairs, END - HOUR_US, END, budget=10**9)
+    assert [len(r.classes) for r in reqs] == [100, 100, 50]
+
+
+def test_activity_filter_keeps_a_one_day_margin():
+    s = fetch_script("T", Request("o", ("a",), (), END - HOUR_US, END, 1))
+    assert f"'active.after' {END - HOUR_US} 1 d -" in s
+
+
+def test_active_pairs_splits_on_timeout_and_sets_aside_failing_prefix():
+    def run(script):
+        if "'~.*'" in script:
+            raise TimeoutError("The read operation timed out")
+        if "\\Qc\\E.*" in script:
+            return json.dumps([[["cpu", "a"]]])
+        if "\\Qd\\E.*" in script:
+            raise urllib.error.HTTPError("u", 500, "e", {"x-warp10-error-message": "boom TOKEN"}, None)
+        return json.dumps([[]])
+
+    pairs, missed = export.active_pairs("TOKEN", run, END, log=lambda *_: None)
+    assert pairs == [["cpu", "a"]]
+    assert [p for p, _ in missed] == ["d"] and "TOKEN" not in missed[0][1]
+
+
+def test_plan_round_trip(tmp_path):
+    reqs = plan("o", [["a", "x"], ["b", None], ["big", "y"]] + [["big", f"z{i}"] for i in range(20)],
+                END - HOUR_US, END, budget=600)
+    export.save_plan(reqs, tmp_path / "plan.json")
+    assert export.load_plan(tmp_path / "plan.json") == reqs
+    assert [r.ident for r in export.load_plan(tmp_path / "plan.json")] == [r.ident for r in reqs]
+
+
+def test_resume_replays_only_missing_halves():
+    r = Request("o", ("a", "b", "c", "d"), (), END - HOUR_US, END, 4, "000007")
+    done = {("o", "000007a")}  # first half succeeded, second one failed
+    todo = export.pending([r], done)
+    assert [x.ident for x in todo] == ["000007b"] and todo[0].classes == ("c", "d")
+    done = {("o", "000007aa"), ("o", "000007b")}
+    assert [x.ident for x in export.pending([r], done)] == ["000007ab"]
+    assert export.pending([r], {("o", "000007")}) == []
+    assert export.pending([r], {("other", "000007a")}) == [r]
+
+
+def test_network_outage_waits_then_succeeds(tmp_path, monkeypatch):
+    monkeypatch.setattr(export, "NETWORK_WAIT", 0)
+    reqs = [Request("o", ("a",), (), END - HOUR_US, END, 1, "000000")]
+    attempts = []
+
+    def run(script):
+        attempts.append(1)
+        if len(attempts) <= 3:
+            raise urllib.error.URLError("[Errno 8] nodename nor servname provided, or not known")
+        return json.dumps([[gts("a", "x", 2)]])
+
+    ok, failed = run_requests("T", reqs, run, lambda p, k: None, tmp_path / "j.csv", tmp_path,
+                              log=lambda *_: None)
+    assert (ok, failed, len(attempts)) == (1, 0, 4)
+    rows = list(csv.DictReader(open(tmp_path / "j.csv")))
+    assert [r["status"] for r in rows] == ["ok"]
+
+
+def test_network_outage_gives_up_after_max_waits(tmp_path, monkeypatch):
+    monkeypatch.setattr(export, "NETWORK_WAIT", 0)
+    monkeypatch.setattr(export, "NETWORK_MAX_WAITS", 2)
+    reqs = [Request("o", ("a",), (), END - HOUR_US, END, 1, "000000")]
+
+    def run(script):
+        raise urllib.error.URLError("[Errno 8] nodename nor servname provided, or not known")
+
+    assert run_requests("T", reqs, run, lambda p, k: None, tmp_path / "j.csv", tmp_path,
+                        log=lambda *_: None) == (0, 1)
+
+
+def test_listing_is_anchored_to_the_window_not_to_now():
+    s = active_find_script("T", "~.*", END - HOUR_US)
+    assert f"'active.after' {END - HOUR_US} 1 d -" in s and "NOW" not in s
+
+
+def test_covers_handles_all_apps_listed_apps_and_no_app():
+    assert export.covers(Request("o", ("a",), (), 0, 1, 1), "a", "x")
+    assert export.covers(Request("o", ("a",), ("x",), 0, 1, 1), "a", "x")
+    assert not export.covers(Request("o", ("a",), ("x",), 0, 1, 1), "a", "y")
+    assert export.covers(Request("o", ("a",), ("",), 0, 1, 1), "a", None)
+    assert not export.covers(Request("o", ("a",), ("x",), 0, 1, 1), "a", None)
+    assert not export.covers(Request("o", ("a",), (), 0, 1, 1), "b", "x")
+
+
+def test_complement_fetches_only_missing_pairs():
+    existing = [Request("o", ("a", "b"), (), END - HOUR_US, END, 2, "000000"),
+                Request("o", ("big",), ("x",), END - HOUR_US, END, 1, "000001")]
+    pairs = [["a", "new"], ["big", "x"], ["big", "gone"], ["big", None], ["lost", "z"]]
+    reqs = export.complement_plan("o", pairs, existing, END - HOUR_US, END)
+    got = {(c, a) for c, a in [["big", "gone"], ["big", None], ["lost", "z"]]
+           if any(export.covers(r, c, a) for r in reqs)}
+    assert got == {("big", "gone"), ("big", None), ("lost", "z")}
+    assert not any(export.covers(r, "a", "new") for r in reqs)
+    assert all(r.ident.startswith("c") for r in reqs)
+    assert export.complement_plan("o", [["a", "x"]], existing, END - HOUR_US, END) == []
+
+
+MAXOPS = "Operation count (5000007) exceeded maximum of 5000000."
+
+
+def maxops_error():
+    return urllib.error.HTTPError("u", 500, "e", {"x-warp10-error-message": MAXOPS}, None)
+
+
+def test_operation_limit_splits_deeper_than_timeouts():
+    def run(script):
+        if any(f"'~\\Q{x}\\E.*'" in script for x in ("p", "pr", "pro", "proc")):
+            raise maxops_error()  # 4 letters: beyond MAX_PREFIX, still split
+        if "'~\\Qprocs\\E.*'" in script:
+            return json.dumps([[["procs", "a"], ["procs.total", "a"]]])
+        return json.dumps([[]])
+
+    pairs, missed = export.active_pairs("T", run, END, log=lambda *_: None, root="p")
+    assert sorted(pairs) == [["procs", "a"], ["procs.total", "a"]] and missed == []
+
+
+def test_operation_limit_at_five_letters_splits_by_app_id():
+    def run(script):
+        if "'labels' { }" in script:
+            raise maxops_error()  # no list by class alone passes
+        if "'app_id' '~\\Qa\\E.*'" in script:
+            raise maxops_error()  # "a" too large: split in turn
+        if "'app_id' '~\\Qap\\E.*'" in script:
+            return json.dumps([[["prome.x", "app_1"]]])
+        if "'app_id' '~^$'" in script:
+            return json.dumps([[["prome.x", None]]])
+        if "'app_id' '~\\Qp\\E.*'" in script:
+            return json.dumps([[["prome.y", "postgresql_1"]]])
+        return json.dumps([[]])
+
+    pairs, missed = export.active_pairs("T", run, END, log=lambda *_: None, root="prome")
+    assert sorted(pairs, key=str) == sorted([["prome.x", "app_1"], ["prome.x", None],
+                                             ["prome.y", "postgresql_1"]], key=str)
+    assert missed == []
+
+
+def test_app_id_split_stops_at_max_depth(monkeypatch):
+    monkeypatch.setattr(export, "MAX_APP_PREFIX", 1)
+
+    def run(script):
+        if "'~^$'" in script or "[^" in script or "\\E'" in script:
+            return json.dumps([[]])  # without app_id, rest, exact value: small
+        raise maxops_error()
+
+    _, missed = export.active_pairs("T", run, END, log=lambda *_: None, root="prome")
+    assert len(missed) == 65 and all(m.startswith("prome app_id ") and len(m) == 14 for m, _ in missed)
+
+
+def test_app_selector_is_in_the_labels():
+    s = active_find_script("T", "~\\Qprome\\E.*", END, "~\\Qa\\E.*")
+    assert "'labels' { 'app_id' '~\\Qa\\E.*' }" in s
+    assert "'labels' { }" in active_find_script("T", "~.*", END)
+
+
+def test_split_also_lists_the_class_equal_to_the_prefix():
+    def run(script):
+        if "'~.*'" in script or "'~\\Qc\\E.*'" in script:
+            raise maxops_error()  # "c" is split: the class "c" alone must stay listed
+        if "'~\\Qc\\E'" in script:
+            return json.dumps([[["c", "a"]]])
+        return json.dumps([[]])
+
+    assert export.active_pairs("T", run, END, log=lambda *_: None)[0] == [["c", "a"]]
+
+
+def test_listing_can_start_from_a_prefix():
+    seen = []
+
+    def run(script):
+        seen.append(script)
+        return json.dumps([[]])
+
+    export.active_pairs("T", run, END, root="pro")
+    assert "'class' '~\\Qpro\\E.*'" in seen[0] and len(seen) == 1
+
+
+def test_the_cellar_credentials_are_read_from_the_command_line_tool_only():
+    class Done:
+        stdout = 'CELLAR_ADDON_HOST="cellar.example"\nCELLAR_ADDON_KEY_ID="ABC"\nline without value\n'
+
+    asked = []
+    env = export.cellar_env("addon_00000000-0000-0000-0000-000000000000",
+                            run=lambda command, **kw: asked.append((command, kw)) or Done())
+    assert env == {"CELLAR_ADDON_HOST": "cellar.example", "CELLAR_ADDON_KEY_ID": "ABC"}
+    assert asked[0][0] == ["clever", "addon", "env", "addon_00000000-0000-0000-0000-000000000000"]
+    # captured, never shown, and bounded
+    assert asked[0][1]["capture_output"] is True and asked[0][1]["timeout"]
+
+
+def test_export_folder_is_a_setting_with_a_default_outside_the_example(tmp_path):
+    from pathlib import Path
+    default = export.export_dir({})
+    assert default == Path(export.__file__).resolve().parents[3] / "work" / "metrics-export"
+    assert export.export_dir({"EXPORT_DIR": str(tmp_path)}) == tmp_path
+    assert export.export_dir({"EXPORT_DIR": "  "}) == default
+
+
+def test_export_reads_nothing_from_another_repository():
+    from pathlib import Path
+    text = Path(export.__file__).read_text()
+    assert "sys.path.insert" not in text and "import cellar_upload" not in text
+
+
+class Cellar:
+    def __init__(self, buckets=()):
+        self.buckets, self.created, self.uploaded = list(buckets), [], []
+
+    def list_buckets(self):
+        return {"Buckets": [{"Name": b} for b in self.buckets]}
+
+    def create_bucket(self, Bucket):
+        self.created.append(Bucket)
+
+    def upload_file(self, path, bucket, key):
+        self.uploaded.append((bucket, key))
+
+
+def test_the_bucket_is_created_when_missing():
+    s3 = Cellar(["other"])
+    export.ensure_bucket(s3, "metrics")
+    assert s3.created == ["metrics"]
+    s3 = Cellar(["metrics"])
+    export.ensure_bucket(s3, "metrics")
+    assert s3.created == []
+
+
+def test_failed_requests_make_the_export_end_in_failure(tmp_path, monkeypatch):
+    """A failed request, or a prefix set aside, is noted without stopping the extraction, and the exit code says that
+    points are missing in the Cellar."""
+    monkeypatch.setenv("EXPORT_DIR", str(tmp_path))
+    monkeypatch.setattr(export, "cellar_env", lambda addon: {})
+    cellar = Cellar(["b"])
+    monkeypatch.setattr(export, "cellar_client", lambda env: cellar)
+    monkeypatch.setattr(inventory, "read_token", lambda org: "FAKETOKEN")
+    outcome = {"missed": [], "failed": 0}
+    monkeypatch.setattr(export, "active_pairs",
+                        lambda token, run, start_us, root="", apps=None: ([["cpu", "a"]], outcome["missed"]))
+
+    def requests(token, requests, run, store, journal, tmp):
+        journal.write_text("request\n")
+        return len(requests), outcome["failed"]
+
+    monkeypatch.setattr(export, "run_requests", requests)
+    assert export.main("addon", "b", 1, 1_700_000_000, ["orga_a"], {"orga_a": "A"}) == 0
+    assert cellar.uploaded == [("b", "raw-metrics/1h-1700000000/journal.csv")]
+    outcome["failed"] = 1
+    assert export.main("addon", "b", 1, 1_700_000_000, ["orga_a"], {"orga_a": "A"}) == 1
+    # a prefix set aside when the plan was made: the plan resumed later does not hold it, it is missing
+    (tmp_path / "export_1h_1700000000" / "plan_orga_a.json").unlink()
+    outcome["failed"], outcome["missed"] = 0, [("p", "timed out")]
+    assert export.main("addon", "b", 1, 1_700_000_000, ["orga_a"], {"orga_a": "A"}) == 1
+    # resumed, the plan does not read the list of the series again: the prefix set aside is still missing, and said
+    outcome["missed"] = []
+    assert export.main("addon", "b", 1, 1_700_000_000, ["orga_a"], {"orga_a": "A"}) == 1
+
+
+def test_a_list_of_applications_keys_its_own_plan_and_folder(tmp_path, monkeypatch):
+    """Two extractions of the same organisation, whole then for a list, never share a plan, a journal entry or a
+    folder of the Cellar."""
+    monkeypatch.setenv("EXPORT_DIR", str(tmp_path))
+    monkeypatch.setattr(export, "cellar_env", lambda addon: {})
+    cellar = Cellar(["b"])
+    monkeypatch.setattr(export, "cellar_client", lambda env: cellar)
+    monkeypatch.setattr(inventory, "read_token", lambda org: "FAKETOKEN")
+    asked = []
+    monkeypatch.setattr(export, "active_pairs",
+                        lambda token, run, start_us, root="", apps=None: asked.append(apps) or ([["cpu", "app_1"]], []))
+    stored = []
+
+    def requests(token, requests, run, store, journal, tmp):
+        journal.write_text("request\n")
+        for r in requests:
+            store(journal, f"{r.org}/{r.ident}.ndjson.gz")
+            stored.append(r)
+        return len(requests), 0
+
+    monkeypatch.setattr(export, "run_requests", requests)
+    assert export.main("addon", "b", 1, 1_700_000_000, ["orga_a"], {"orga_a": "A"}) == 0
+    assert export.main("addon", "b", 1, 1_700_000_000, ["orga_a"], {"orga_a": "A"},
+                       apps={"orga_a": ["app_1"]}) == 0
+    scope = inventory.scope_key("orga_a", ["app_1"])
+    assert asked == [[], ["app_1"]]
+    assert (tmp_path / "export_1h_1700000000" / "plan_orga_a.json").exists()
+    assert (tmp_path / "export_1h_1700000000" / f"plan_{scope}.json").exists()
+    keys = [k for _, k in cellar.uploaded if k.endswith(".ndjson.gz")]
+    assert keys == ["raw-metrics/1h-1700000000/orga_a/000000.ndjson.gz",
+                    f"raw-metrics/1h-1700000000/{scope}/000000.ndjson.gz"]
+    assert stored[0].apps == () and stored[1].apps == ("app_1",)
+
+
+def test_the_cellar_client_retries_by_itself(monkeypatch):
+    """The Cellar sometimes answers 503 for a short while: the client retries, 10 attempts at most, in adaptive mode.
+    The step of this folder does not install boto3: the client is built by a test boto3, which keeps its settings."""
+    import sys
+    import types
+    made = {}
+    fake_boto3 = types.ModuleType("boto3")
+    fake_boto3.client = lambda *args, **kwargs: made.update(kwargs) or "client"
+    fake_config = types.ModuleType("botocore.config")
+    fake_config.Config = lambda **kwargs: kwargs
+    monkeypatch.setitem(sys.modules, "boto3", fake_boto3)
+    monkeypatch.setitem(sys.modules, "botocore", types.ModuleType("botocore"))
+    monkeypatch.setitem(sys.modules, "botocore.config", fake_config)
+    env = {"CELLAR_ADDON_HOST": "x", "CELLAR_ADDON_KEY_ID": "x", "CELLAR_ADDON_KEY_SECRET": "x"}
+    assert export.cellar_client(env) == "client"
+    assert made["config"]["retries"] == {"max_attempts": 10, "mode": "adaptive"}
+
+
+def test_a_request_for_whole_classes_keeps_to_the_list_of_applications():
+    reqs = plan("o", [["cpu", "app_1"], ["mem", "app_2"]], END - HOUR_US, END, apps=("app_1", "app_2"))
+    assert [(r.classes, r.apps) for r in reqs] == [(("cpu", "mem"), ("app_1", "app_2"))]
+    assert "'app_id' '~(\\Qapp_1\\E|\\Qapp_2\\E)'" in fetch_script("T", reqs[0])
+
+
+def test_the_listing_keeps_to_the_list_of_applications():
+    seen = []
+
+    def run(script):
+        seen.append(script)
+        return json.dumps([[]])
+
+    export.active_pairs("T", run, END, apps=["app_1", "app_2"])
+    assert "'labels' { 'app_id' '~(\\Qapp_1\\E|\\Qapp_2\\E)' }" in seen[0]
+
+
+def test_with_a_list_the_split_halves_the_list_never_an_app_id_prefix(monkeypatch):
+    """An app_id prefix would reach applications outside the list: the list is halved, one pause before each
+    request."""
+    pauses = []
+    monkeypatch.setattr(export.time, "sleep", lambda s: pauses.append(s))
+    apps = ["app_1", "app_2", "app_3"]
+    too_large = {"~.*"} | {f"~\\Q{'prome'[:n]}\\E.*" for n in range(1, 5)}
+    calls = []
+
+    def run(script):
+        calls.append(script)
+        cls = re.search(r"'class' '([^']*)'", script).group(1)
+        app = re.search(r"'app_id' '([^']*)'", script).group(1)
+        assert app.startswith("~(")  # always the list, or a part of it
+        if cls in too_large:
+            raise maxops_error()
+        if cls == "~\\Qprome\\E.*":
+            if app == any_of(["app_1"]):
+                return json.dumps([[["prome.x", "app_1"]]])
+            if app == any_of(["app_2"]):
+                return json.dumps([[["prome.y", "app_2"]]])
+            raise maxops_error()  # the whole list, and app_3 alone, are still too large
+        return json.dumps([[]])
+
+    pairs, missed = export.active_pairs("T", run, END, log=lambda *_: None, root="prome", apps=apps)
+    assert sorted(pairs) == [["prome.x", "app_1"], ["prome.y", "app_2"]]
+    assert [m for m, _ in missed] == ["prome app_id app_3"]
+    assert len(pauses) == len(calls) - 1  # one pause between two requests, never two requests for one pause
+
+
+def test_the_rest_of_a_prefix_is_never_split_by_prefix():
+    def run(script):
+        if "[^" in script:
+            raise TimeoutError("The read operation timed out")
+        if "'~.*'" in script:
+            raise maxops_error()
+        return json.dumps([[]])
+
+    pairs, missed = export.active_pairs("T", run, END, log=lambda *_: None)
+    assert pairs == [] and [m for m, _ in missed] == ["(rest)"]
+
+
+def test_a_class_equal_to_its_prefix_and_too_large_goes_to_the_application_split():
+    """A class exactly equal to a prefix goes to the split by app_id, never to a split by prefix that would list the
+    same class again without end: the listing ends."""
+    calls = []
+
+    def run(script):
+        calls.append(script)
+        assert len(calls) < 500, "the listing does not end"
+        if "'labels' { 'app_id'" in script:
+            # the app_id prefix "a" holds the one application of "c"
+            return json.dumps([[["c", "app_1"]]]) if "'app_id' '~\\Qa\\E.*'" in script else json.dumps([[]])
+        if "'~.*'" in script or "'~\\Qc\\E.*'" in script or "'~\\Qc\\E'" in script:
+            raise maxops_error()  # "c" and the class "c" alone are too large without an app_id selector
+        return json.dumps([[]])
+
+    pairs, missed = export.active_pairs("T", run, END, log=lambda *_: None)
+    assert pairs == [["c", "app_1"]] and missed == []

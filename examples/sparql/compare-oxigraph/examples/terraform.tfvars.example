@@ -1,0 +1,42 @@
+# Settings of one installation. Copy to terraform.tfvars (ignored by git) and fill in.
+# Secrets never go in this file: they are passed as environment variables (README.md, Deploy).
+
+organisation = "orga_00000000-0000-0000-0000-000000000000"
+
+# This repository: a local clone (file://) or its https:// address, and the full hash of the commit to deploy, one
+# whose scripts you have read (git -C <clone> rev-parse HEAD). The head of a branch is never deployed: a new commit is
+# deployed only when commit changes. A signed tag of the repository is checked with version and signers. An https://
+# repository that needs credentials takes them in authentication, never in its address: then give the whole of code as
+# the environment variable TF_VAR_code instead of here.
+code = {
+  repository = "file:///path/to/greycat-clever-cloud"
+  commit     = "<40 hexadecimal characters: the reviewed commit of this repository>"
+  # version  = "v1.0.0"
+}
+# signers = "<email> namespaces=\"git\" ssh-ed25519 AAAA..."
+
+# Every module setting can be set here (variables.tf).
+# public_access       = true   # a public domain, open to the whole Internet behind the password gate
+# oxigraph_domain     = "sparql.example.com"
+# oxigraph_flavor     = "M"
+# union_default_graph = true
+# network_group       = { id = "ng_00000000-0000-0000-0000-000000000000" }   # an existing group, in place of a new one
+
+# Loading, and the backup without backup.repository, need a Cellar add-on and bucket: an existing one, or one for
+# this installation alone.
+# cellar           = { id = "cellar_00000000-0000-0000-0000-000000000000", bucket = "my-datasets" }
+# dedicated_cellar = true
+# load = {
+#   sources = [
+#     { graph = "https://example.org/graph/one", source = "one/data.nt.gz" },
+#     { graph = "https://example.org/graph/two", source = "two/" },   # every .nt and .nt.gz under two/
+#   ]
+# }
+# backup = {
+#   interval_hours       = 24
+#   keep_daily           = 7
+#   keep_weekly          = 4
+#   keep_monthly         = 6
+#   check_interval_hours = 168
+#   max_age_hours        = 30   # an ALERT line in the log after 30 hours without a snapshot
+# }

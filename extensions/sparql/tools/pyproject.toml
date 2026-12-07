@@ -1,0 +1,13 @@
+# The packages of the triple store automation, at pinned versions. uv.lock carries their SHA-256 hashes, checked on every
+# installation, provided each task is started with `uv run --locked`. The automation runs with the production secrets.
+# pyoxigraph is pinned to the Oxigraph version whose form the bulk sort stores values in: GreyCat must write the same
+# form (test_integration_value_forms.py compares them). Changing it means running that test again.
+# To change a version: edit it here, run `uv lock` in this folder, then the tests.
+[project]
+name = "triplestore-tools"
+version = "0"
+requires-python = ">=3.13"
+dependencies = ["boto3==1.44.9", "pyoxigraph==0.5.13"]
+
+[tool.uv]
+package = false

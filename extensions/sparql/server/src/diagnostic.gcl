@@ -1,0 +1,62 @@
+/// Diagnostic functions for the hosting.
+
+/// Waits `seconds`, then returns them. Used to measure whether a long request gets through, and after how long it
+/// fails, depending on the network path.
+/// `seconds` ranges from 0 to 60. The project's tests wait 6 s (tools/test_integration_lost_hold.py); one minute
+/// also covers the default timeout of a common proxy (60 s).
+/// Permission `maintenance` (automate, full_admin, root account). Open to `api`, it would let the bridge's write
+/// account hold every GreyCat worker. Under `debug`, the admin account (role viewer, which keeps `debug` for the
+/// Explorer) could start long background `wait` tasks: no worker left, neither for the bridge nor for account
+/// logins, and stopping GreyCat would wait for them to end. `seconds` is bounded for the same reason.
+@expose
+@permission("maintenance")
+fn wait(seconds: int): int {
+    if (seconds < 0 || seconds > 60) {
+        throw "seconds must be between 0 and 60";
+    }
+    Runtime::sleep(duration::new(seconds, DurationUnit::seconds));
+    return seconds;
+}
+
+/// The size of the storage on disk, in bytes: the zone files, including the copies of blocks that GreyCat does not
+/// give back (`Runtime::info().disk_data_bytes`, equal to the `file_bytes` of `Runtime::store_stats` on GreyCat
+/// 8.4.666). This is not `GC_STORE_SIZE`, which does not count those copies: this size is what
+/// fills the disk. Read without walking the storage, unlike `Runtime::store_stats`.
+/// Permission `read`: the bridge reads it with its read account and exposes it on `/metrics`
+/// (`bridge_greycat_store_bytes`). It says nothing about the data.
+@expose
+@permission("read")
+fn storage_bytes(): int {
+    BridgeTasks::refuse();
+    return Runtime::info().disk_data_bytes;
+}
+
+/// Starts a compaction of the storage (the room of dead blocks is given back), which goes on in the background.
+/// Permission `maintenance`: the automate account, to compact during a load; the administrator; the root account and
+/// its token, whose `admin` role is declared again with `maintenance` in project.gcl.
+/// On the instance, with the root token: `bin/greycat call diagnostic::compact`.
+/// The automate account does not hold `api`: the gate into GreyCat is `maintenance`, and GreyCat checks it itself.
+@expose
+@permission("maintenance")
+fn compact() {
+    Runtime::defrag();
+}
+
+/// Runs a SPARQL query, `union_default` as for `sparql_api::query`, and says what its reads loaded from storage as the
+/// memory budget of a query counts it: see `SpEngine::reads_of`. Used to measure the weight of a read on a running
+/// deployment, against the memory of the worker in the task metrics of GreyCat (docs/measurements.md, "What a query
+/// reads from storage").
+/// The query runs under the limits of the server, its memory ceiling (`TRIPLESTORE_QUERY_MEMORY_MAX_MIB`) included, or
+/// 256 MiB when the server sets none, since the reads are counted only under a ceiling; its reads count 1 per cent of
+/// their weight: it can fill the cache of its worker, which then fails it.
+/// Permission `maintenance`, and the caller must also hold `read`, as for any query: the `automate` and `full_admin`
+/// accounts, not the root token, which reads no graph through the functions of the project. It applies no token rights:
+/// it reads every graph, as `sparql_api::query` does for its caller.
+@expose
+@permission("maintenance")
+fn reads(text: String, union_default: bool): String {
+    if (!Identity::has_permission("read")) {
+        throw "permission denied: diagnostic::reads runs a query, and needs the permission read as well";
+    }
+    return SpEngine::reads_of(text, union_default);
+}

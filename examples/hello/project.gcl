@@ -1,0 +1,22 @@
+@library("std", "8.4.666-stable");
+@library("explorer", "8.4.133-stable");
+
+/// A small example program: sensors send readings, readers ask for a summary of them.
+/// It shows what a program needs to run with this repository: its GreyCat versions above, at least one GCL test,
+/// and the roles that main.tf gives its accounts (accounts = { sensor = "sensor", reader = "reader" }). Its one
+/// setting, SENSORS_VALUE_MAX, is declared to the launcher under the prefix SENSORS_ (launcher in main.tf).
+
+/// Permission to record readings (sensors::record).
+@permission("record", "record sensor readings");
+/// Permission to read the readings (sensors::summary).
+@permission("read", "read sensor readings");
+
+/// Role of the accounts that devices use to send their readings: record, nothing else.
+@role("sensor", "public", "record");
+/// Role of the accounts that dashboards use: read, nothing else.
+@role("reader", "public", "read");
+
+@include("src");
+
+fn main() {
+}

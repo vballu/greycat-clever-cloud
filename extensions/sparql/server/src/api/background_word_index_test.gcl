@@ -1,0 +1,246 @@
+// The word index outside the write. A write notes each text literal in the index queue of its graph (one entry per
+// literal, whatever its number of words); the background indexing lists its words later, turn by turn; a removal does
+// not touch the index; the search reads the index and the queue, reads the values of the subjects found again, and
+// fails when its clock cuts the reading short, never returning part of the subjects.
+// A write of many literals that listed their words in its own transaction would write one index entry per word, and
+// GreyCat would overflow onto the disk (hundreds of megabytes in a few seconds). The tests measure no duration. Each
+// test prints what it observes first.
+
+/// Word number `i`: five letters, from "aaaaa" to "zzzzz", each one distinct.
+fn imf_word(i: int): String {
+    var letters = "abcdefghijklmnopqrstuvwxyz";
+    var b = Buffer {};
+    var rest = i;
+    for (var k = 0; k < 5; k++) {
+        var pos = rest % 26;
+        b.add(letters.slice(pos, pos + 1));
+        rest = rest / 26;
+    }
+    return b.toString();
+}
+
+/// A text literal made of `n` distinct words starting from number `from`.
+fn imf_literal(from: int, n: int): String {
+    var b = Buffer {};
+    b.add("\"");
+    for (var i = from; i < from + n; i++) {
+        if (i > from) {
+            b.add(" ");
+        }
+        b.add(imf_word(i));
+    }
+    b.add("\"");
+    return b.toString();
+}
+
+/// A new graph whose word index is complete, with a subject `<e:S>` that carries a short text.
+fn imf_graph(name: String): Graph {
+    drop_graph(name);
+    Assert::equals(ingest(name, Array<String> {"<e:S> <e:p> \"a short text\" ."}).added, 1);
+    var g = Graph::by_name(name)!!.resolve();
+    Assert::isTrue(g.words_done == true);
+    return g;
+}
+
+/// The values queued in every graph that the background indexing may list.
+fn imf_waiting_everywhere(): int {
+    var n = 0;
+    for (_, g in Graph::every()) {
+        if (g.resolve().indexes_in_background()) {
+            n = n + g.resolve().words_waiting();
+        }
+    }
+    return n;
+}
+
+/// The subjects of a search, by their name, sorted.
+fn imf_found(g: Graph, question: String): Array<String> {
+    var out = Array<String> {};
+    for (_, n in g.search(question, 1000)) {
+        // the name without its brackets, as a query gives it
+        var iri = n.resolve().iri;
+        out.add(iri.slice(1, iri.size() - 1));
+    }
+    out.sort(SortOrder::asc);
+    return out;
+}
+
+/// A write of 40 literals of 2,000 distinct words each, just under any reasonable bound, through `apply_within`, through
+/// the line-by-line loader (`ingest`) and through a single addition: the word index receives no entry, the queue
+/// receives one per literal. Listing the words in the write would put 80,000 words in its transaction.
+@test
+fn test_a_write_lists_no_word_and_queues_one_entry_per_literal() {
+    var name = "imf_write";
+    var g = imf_graph(name);
+    var keys = g.words!!.size();
+    var queued = g.words_waiting();
+    var lines = Array<String> {};
+    for (var k = 0; k < 40; k++) {
+        lines.add("<e:T> <e:p> ${imf_literal(k * 2000, 2000)} .");
+    }
+    var b = Buffer {};
+    for (i, line in lines) {
+        if (i > 0) {
+            b.add("\n");
+        }
+        b.add(line);
+    }
+    var applied = apply_within(Array<String> {"add"}, Array<String> {name}, Array<String> {b.toString()}, 600000, 1000000000000);
+    var loaded = ingest(name, Array<String> {"<e:U> <e:p> ${imf_literal(80000, 2000)} ."});
+    Assert::isTrue(g.add_within("<e:V>", "<e:p>", imf_literal(82000, 2000), null, null));
+    g = Graph::by_name(name)!!.resolve();
+    println("write of 42 literals of 2,000 words: ${applied.added} + ${loaded.added} + 1 added; index keys ${keys} then ${g.words!!.size()}; queue ${queued} then ${g.words_waiting()}");
+    Assert::equals(applied.added, 40);
+    Assert::equals(loaded.added, 1);
+    Assert::equals(g.words!!.size(), keys);
+    Assert::equals(g.words_waiting(), queued + 42);
+    Assert::equals(stats(name)!!.words_waiting, queued + 42);
+    // a value that is no text, and a value already held, queue nothing
+    Assert::isTrue(g.add("<e:T>", "<e:n>", "\"12\"^^<http://www.w3.org/2001/XMLSchema#integer>"));
+    Assert::isFalse(g.add("<e:T>", "<e:p>", imf_literal(0, 2000)));
+    Assert::equals(g.words_waiting(), queued + 42);
+    drop_graph(name);
+}
+
+/// The search finds a word written just before, while its literal still waits in the queue, then after the background
+/// indexing has passed, through the graph and through a SPARQL query. The known subject too (`ASK`).
+@test
+fn test_a_word_written_just_before_is_found_before_and_after_the_background() {
+    var name = "imf_found";
+    var g = imf_graph(name);
+    Assert::isTrue(g.add("<e:a>", "<e:label>", "\"Zéphyr lumineux\"@fr"));
+    Assert::isTrue(g.add("<e:b>", "<e:label>", "\"zephyr sombre\""));
+    var query = "SELECT ?s { GRAPH <urn:graph:${name}> { ?s <urn:greycat:words> \"zephyr\" } } ORDER BY ?s";
+    var before = imf_found(g, "\"zephyr\"");
+    var by_query = column(query, "s", false);
+    var waiting = g.words_waiting();
+    Assert::isNull(g.words!!.get(Words::key("zephyr")));
+    var listed = 0;
+    while (g.words_waiting() > 0) {
+        listed = listed + g.index_queued(time::now() + 600s, true);
+    }
+    var after = imf_found(g, "\"zephyr\"");
+    println("search for a word written just before: ${before} while queued (${waiting} values), ${after} after ${listed} values listed");
+    Assert::equals(before, ["e:a", "e:b"]);
+    Assert::equals(by_query, ["e:a", "e:b"]);
+    Assert::isTrue(waiting >= 2);
+    Assert::equals(after, ["e:a", "e:b"]);
+    Assert::equals(column(query, "s", false), ["e:a", "e:b"]);
+    Assert::equals(g.words!!.get(Words::key("zephyr"))!!.size(), 2);
+    Assert::equals(imf_found(g, "\"lumineux zephyr\"@fr"), ["e:a"]);
+    Assert::isTrue(SpEngine::json("ASK { GRAPH <urn:graph:${name}> { <e:b> <urn:greycat:words> \"sombre\" } }", false, null, null).contains("true"));
+    drop_graph(name);
+}
+
+/// A removed literal is no longer found: removed while it waits in the queue, or after it was listed (the index still
+/// lists it, the search reads the subject again). Added again, it is found; another text of the subject too.
+@test
+fn test_a_removed_literal_is_no_longer_found() {
+    var name = "imf_removal";
+    var g = imf_graph(name);
+    var text = "\"aquilon glacial\"";
+    Assert::isTrue(g.add("<e:a>", "<e:p>", text));
+    Assert::isTrue(g.add("<e:a>", "<e:q>", "\"brise tiede\""));
+    Assert::isTrue(g.remove("<e:a>", "<e:p>", text));
+    var queued_removed = imf_found(g, "\"aquilon\"");
+    var other = imf_found(g, "\"brise\"");
+    Assert::isTrue(g.add("<e:a>", "<e:p>", text));
+    while (g.words_waiting() > 0) {
+        g.index_queued(time::now() + 600s, true);
+    }
+    Assert::equals(imf_found(g, "\"aquilon\""), ["e:a"]);
+    // the removal leaves the index as it is, and writes nothing in it
+    var keys = g.words!!.size();
+    var listed = g.words!!.get(Words::key("aquilon"))!!.size();
+    Assert::equals(apply_within(Array<String> {"remove"}, Array<String> {name}, Array<String> {"<e:a> <e:p> ${text} ."}, 600000, 1000000000000).removed, 1);
+    g = Graph::by_name(name)!!.resolve();
+    var listed_removed = imf_found(g, "\"aquilon\"");
+    var asked = SpEngine::json("ASK { GRAPH <urn:graph:${name}> { <e:a> <urn:greycat:words> \"aquilon\" } }", false, null, null);
+    println("removed literal: while queued ${queued_removed}, once listed ${listed_removed}; the other text ${other}; index keys ${keys} then ${g.words!!.size()}");
+    Assert::equals(queued_removed, Array<String> {});
+    Assert::equals(other, ["e:a"]);
+    Assert::equals(listed_removed, Array<String> {});
+    Assert::isTrue(asked.contains("false"));
+    Assert::equals(g.words!!.size(), keys);
+    Assert::equals(g.words!!.get(Words::key("aquilon"))!!.size(), listed);
+    Assert::equals(imf_found(g, "\"brise\""), ["e:a"]);
+    // added again, it is found again
+    Assert::isTrue(g.add("<e:a>", "<e:p>", text));
+    Assert::equals(imf_found(g, "\"aquilon\""), ["e:a"]);
+    // the same text under two predicates, both queued: removed under one, it is still found by the other; in another
+    // language than the one asked for, it is not
+    Assert::isTrue(g.add("<e:b>", "<e:p>", "\"mistral froid\"@fr"));
+    Assert::isTrue(g.add("<e:b>", "<e:q>", "\"mistral froid\"@fr"));
+    Assert::isTrue(g.add("<e:c>", "<e:p>", "\"mistral froid\"@en"));
+    Assert::isTrue(g.remove("<e:b>", "<e:p>", "\"mistral froid\"@fr"));
+    Assert::equals(imf_found(g, "\"mistral\"@fr"), ["e:b"]);
+    Assert::equals(imf_found(g, "\"mistral\""), ["e:b", "e:c"]);
+    Assert::isTrue(g.remove("<e:b>", "<e:q>", "\"mistral froid\"@fr"));
+    Assert::equals(imf_found(g, "\"mistral\"@fr"), Array<String> {});
+    drop_graph(name);
+}
+
+/// The search fails when its clock cuts short its read through the queue: 300 queued values, none of their words in the
+/// index, deadline passed: the search stops with the deadline refusal, it does not return an empty or partial list.
+/// Without a deadline, it finds them all.
+@test
+fn test_the_search_fails_when_the_clock_cuts_the_reading_of_the_queue() {
+    var name = "imf_clock";
+    var g = imf_graph(name);
+    for (var i = 0; i < 300; i++) {
+        Assert::isTrue(g.add("<e:s${i}>", "<e:p>", "\"boreal numero ${i}\""));
+    }
+    Assert::isNull(g.words!!.get(Words::key("boreal")));
+    var told = "passed";
+    var found = -1;
+    try {
+        found = g.search_until("\"boreal\"", 1000, Clock::until(time::now() - 1s)).size();
+    } catch (ex) {
+        told = ex.message ?? "";
+    }
+    println("search in 300 queued values, deadline passed: ${told}; subjects returned ${found}");
+    Assert::isTrue(told.contains("deadline exceeded"));
+    Assert::equals(found, -1);
+    Assert::equals(g.search("\"boreal\"", 1000).size(), 300);
+    drop_graph(name);
+}
+
+/// A turn of the background indexing lists at least one value, even without time, then, with time, the queued values
+/// of every graph in turn; a graph a loader holds waits.
+@test
+fn test_a_turn_of_the_background_indexing_lists_every_graph_in_turn() {
+    var names = Array<String> {};
+    for (var k = 0; k < 5; k++) {
+        var g = imf_graph("imf_turn${k}");
+        for (var i = 0; i < 3; i++) {
+            Assert::isTrue(g.add("<e:t${i}>", "<e:p>", "\"austral ${k} ${i}\""));
+        }
+        names.add("imf_turn${k}");
+    }
+    var held = imf_graph("imf_held");
+    Assert::isTrue(held.add("<e:t>", "<e:p>", "\"austral held\""));
+    held.closed = 1;
+    var before = imf_waiting_everywhere();
+    var none = index_words_turn(0);
+    var after_one = imf_waiting_everywhere();
+    index_words_turn(600000);
+    var left = imf_waiting_everywhere();
+    println("background indexing: ${before} queued values; a turn without time lists ${none}, ${after_one} left; a turn of 600 s at most, ${left} left; held graph: ${held.words_waiting()} queued");
+    Assert::isTrue(before >= 15);
+    Assert::equals(none, 1);
+    Assert::equals(after_one, before - 1);
+    Assert::equals(left, 0);
+    // its own short text and the value added
+    Assert::equals(held.words_waiting(), 2);
+    for (_, name in names) {
+        Assert::equals(Graph::by_name(name)!!.resolve().words_waiting(), 0);
+        Assert::equals(Graph::by_name(name)!!.resolve().words!!.get(Words::key("austral"))!!.size(), 3);
+    }
+    // the search of the held graph still finds the queued value
+    Assert::equals(imf_found(held, "\"austral\""), ["e:t"]);
+    held.closed = null;
+    for (_, name in names) {
+        drop_graph(name);
+    }
+    drop_graph("imf_held");
+}

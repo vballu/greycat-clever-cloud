@@ -1,0 +1,80 @@
+/// Tests of the list of revoked tokens.
+
+/// An identifier of a block: 128 hexadecimal digits, the 32 given repeated four times.
+fn block_id(quarter: String): String {
+    return "${quarter}${quarter}${quarter}${quarter}";
+}
+
+fn revocation_refused(id: String): bool {
+    try {
+        Revocation::revoke(id);
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+@test
+fn test_a_token_block_is_revoked_then_reinstated() {
+    var first = block_id("00112233445566778899aabbccddeeff");
+    var second = block_id("ffeeddccbbaa99887766554433221100");
+    var before = taken_back().size();
+    Assert::equals(Revocation::revoke(first), before + 1);
+    // twice changes nothing
+    Assert::equals(Revocation::revoke(first), before + 1);
+    Assert::equals(Revocation::revoke(second), before + 2);
+    Assert::isTrue(taken_back().index_of(first) >= 0);
+    Assert::isTrue(taken_back().index_of(second) >= 0);
+    Assert::isTrue(Revocation::reinstate(first));
+    Assert::isFalse(Revocation::reinstate(first));
+    Assert::isTrue(taken_back().index_of(first) < 0);
+    Assert::isTrue(Revocation::reinstate(second));
+    Assert::equals(taken_back().size(), before);
+}
+
+@test
+fn test_an_identifier_is_kept_in_one_form_and_a_wrong_one_is_refused() {
+    var kept = block_id("00112233445566778899aabbccddeeff");
+    var written = "  ${kept.uppercase()}  ";
+    Revocation::revoke(written);
+    Assert::isTrue(taken_back().index_of(kept) >= 0);
+    // reinstated under another writing of the same identifier
+    Assert::isTrue(Revocation::reinstate(kept.uppercase()));
+    Assert::isTrue(revocation_refused(""));
+    Assert::isTrue(revocation_refused("abcd"));
+    Assert::isTrue(revocation_refused("${kept.slice(0, 126)}XX"));
+    Assert::isTrue(revocation_refused("a whole token, not an identifier"));
+}
+
+/// Only the 128 digits of the identifier of a block are revoked. A cut identifier (16 or 64 digits) or one too
+/// long is refused: kept, it would revoke nothing, and nothing would show it.
+@test
+fn test_an_identifier_of_another_length_is_refused() {
+    var whole = block_id("0123456789abcdef0123456789abcdef");
+    var before = taken_back().size();
+    Assert::isTrue(revocation_refused(whole.slice(0, 16)));
+    Assert::isTrue(revocation_refused(whole.slice(0, 64)));
+    Assert::isTrue(revocation_refused(whole.slice(0, 127)));
+    Assert::isTrue(revocation_refused("${whole}0"));
+    Assert::isTrue(revocation_refused("${whole}${whole}"));
+    // a tab or quotes inside are not a separator: refused too
+    Assert::isTrue(revocation_refused("\"${whole}\""));
+    Assert::isTrue(revocation_refused("${whole.slice(0, 64)}\t${whole.slice(64, 128)}"));
+    Assert::equals(taken_back().size(), before);
+    // the whole identifier is revoked, and reinstated
+    Assert::equals(Revocation::revoke(whole), before + 1);
+    Assert::isTrue(Revocation::reinstate(whole));
+    Assert::equals(taken_back().size(), before);
+}
+
+/// `take_back` and `give_back` are under the permission `revoke` itself, not under `api` with a check inside. The tests run with every permission: the functions
+/// pass here, and the refusal is tested through a running GreyCat, account by account (`tools/test_integration_roles.py`).
+@test
+fn test_take_back_and_give_back_work_under_their_own_permission() {
+    // with the permission, the exposed functions revoke and reinstate
+    var id = block_id("0f1e2d3c4b5a69788796a5b4c3d2e1f0");
+    var before = taken_back().size();
+    Assert::equals(take_back(id), before + 1);
+    Assert::isTrue(give_back(id));
+    Assert::equals(taken_back().size(), before);
+}

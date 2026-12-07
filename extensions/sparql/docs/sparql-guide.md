@@ -1,0 +1,161 @@
+# SPARQL guide
+
+This guide is for anyone who sends SPARQL queries or updates to the triple store: it shows how to connect, query and write, and what the limits and errors mean.
+Installing it is covered in [deployment.md](deployment.md); terms such as "named graph" are in the [glossary](glossary.md).
+
+## Two routes, one dataset
+
+Every request goes to the bridge, and its path chooses the engine. Both read the same triples.
+
+| | `/sparql` | `/greycat/sparql` |
+|---|---|---|
+| Engine | Oxigraph, inside the bridge | The GCL engine, inside GreyCat, next to the data |
+| Whole graphs | `/store` | `/greycat/store` |
+| `LOAD <address>` | Yes, public addresses only | No (501) |
+| Tokens | Yes | Only if the operator allows them, otherwise 403 |
+| Longest query, by default | 300 s | 120 s |
+
+Use `/greycat/sparql` for most reads: it is faster on joins and word search ([measurements.md](measurements.md)). Use `/sparql` for `LOAD`, for tokens where the native route refuses them, or for a feature only Oxigraph covers. The native engine lacks `SHA384` and `SHA512`; other departures from the standard are in [w3c-conformance/README.md](../w3c-conformance/README.md).
+
+## Connecting
+
+The operator gives you the bridge's address and either a password account (`Authorization: Basic`) or a Biscuit token (`Authorization: Bearer`). A token can be narrowed further by its holder, without any key ([security.md](security.md)).
+
+Keep the password off the command line, where other users and the shell history can see it. This function reads it once and hands it to `curl` on standard input, escaped so any password arrives intact:
+
+```bash
+endpoint=https://sparql.example.org     # the bridge's address, without a path
+sparql_account=client
+printf 'Password: '; read -rs sparql_password; echo
+
+sparql() {
+  local password=${sparql_password//\\/\\\\}
+  password=${password//\"/\\\"}
+  printf 'user = "%s:%s"\n' "$sparql_account" "$password" |
+    curl -q -s -S --fail-with-body --max-time 60 -K - "$@"
+}
+```
+
+With a token, send `header = "Authorization: Bearer <token>"` the same way. Raise `--max-time` for long queries. If your environment sets a proxy, add `--noproxy '*'` for calls to your own machine.
+
+## Querying
+
+With the data of the local walkthrough in [deployment.md](deployment.md#2-locally-step-by-step):
+
+```bash
+sparql -H 'Accept: text/csv' \
+  --data-urlencode 'query=PREFIX ex: <http://example.org/> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+SELECT ?name WHERE { ?city ex:river ex:loire ; rdfs:label ?name } ORDER BY ?name' \
+  "$endpoint/sparql"
+```
+
+```text
+name
+Nantes
+Orléans
+```
+
+A query can also go by `GET` (`?query=…`) or as a body with `Content-Type: application/sparql-query`. `GET /sparql` alone returns the service description.
+
+| Query | `Accept` formats |
+|---|---|
+| `SELECT`, `ASK` | `application/sparql-results+json`, `application/sparql-results+xml`, `text/csv`, `text/tab-separated-values` |
+| `CONSTRUCT`, `DESCRIBE`, a graph on `/store` | `application/n-triples`, `text/turtle`, `application/rdf+xml` |
+| The whole dataset, `GET /store` | `application/n-quads`, `application/trig` |
+
+Without `Accept`, results come in JSON and graphs in N-Triples. Add `--compressed` to receive gzip.
+
+### Graphs
+
+Name a graph with `GRAPH <iri> { … }` or `FROM <iri>`, read all named graphs with `GRAPH ?g`, or pass `default-graph-uri` and `named-graph-uri`.
+A query that names no graph reads the default graph: the union of all graphs if the operator set `BRIDGE_UNION_DEFAULT_GRAPH=1` (the service description then lists `sd:UnionDefaultGraph`), otherwise a graph of its own. A query that finds nothing although data was loaded usually reads an empty default graph: name the graph.
+
+### Word search
+
+Not standard SPARQL: GreyCat's word index finds values containing given words.
+
+```sparql
+SELECT ?s WHERE { ?s <urn:greycat:words> "secteur agricole"@fr }
+```
+
+`<urn:greycat:contains>(?value, "words")` checks one value in a `FILTER`. A bulk-loaded graph has a word index only if it was loaded with one. A token that hides predicates cannot use word search.
+
+### Federated queries
+
+A `SERVICE <address> { … }` block reads another triple store, if the operator turned federation on and listed that address. The bridge never forwards your identity: give each remote instance its own in a header line, ideally a token narrowed to that instance and a short lifetime ([security.md](security.md#federated-queries)).
+
+```text
+SPARQL-Service-Authorization: https://other.example.org/sparql Bearer <token for that instance>
+```
+
+## Writing
+
+Writing needs a write account or a token that allows it. A request is applied in full or not at all.
+
+`POST` an update to `/sparql` or `/greycat/sparql` as `application/sparql-update` (or the form field `update`). Every SPARQL 1.1 update works on both routes, except `LOAD`, which works on `/sparql` only.
+
+```bash
+sparql -H 'Content-Type: application/sparql-update' \
+  --data-binary 'INSERT DATA { GRAPH <http://example.org/graph/notes> { <http://example.org/nantes> <http://example.org/note> "port city" } }' \
+  "$endpoint/sparql"
+```
+
+Whole graphs, on `/store` or `/greycat/store`, with the document's format in `Content-Type`:
+
+| Request | Effect | Answer |
+|---|---|---|
+| `GET /store?graph=<IRI>` | Reads the graph (`?default` for the default graph) | 200, or 404 |
+| `PUT /store?graph=<IRI>` | Replaces the graph | 201 if new, 204 otherwise |
+| `POST /store?graph=<IRI>` | Adds to the graph | 201 or 204 |
+| `DELETE /store?graph=<IRI>` | Deletes the graph | 204, or 404 |
+| `POST /store` with N-Quads or TriG | Writes into the graphs the document names | 204 |
+
+```bash
+sparql -o /dev/null -w '%{http_code}\n' -X PUT -H 'Content-Type: text/turtle' \
+  --data-binary @extensions/sparql/docs/examples/example.ttl \
+  "$endpoint/store?graph=http://example.org/graph/cities"
+```
+
+On `/sparql`, writes pass one at a time; on `/greycat/sparql`, a write that conflicts with another in the same graph is retried, then answered 409. A graph being bulk-loaded answers 503 to every write. Large datasets go through the loading tools ([tools/README.md](../tools/README.md)).
+
+## Limits
+
+Defaults; the operator may have changed them ([settings.md](settings.md)). A client is its account, or else its address.
+
+| Limit | Default | Beyond it |
+|---|---|---|
+| Duration: `/sparql`, `/greycat/sparql` | 300 s, 120 s | 504 |
+| Memory of a query | 256 MiB | 500 |
+| Query or update text | 64 KiB | 413 |
+| Document sent to `/store` | 48 MiB | 413 |
+| Response | 64 MiB | 500 |
+| Data written by one client per minute | 64 MiB | 429 (413 if one write is larger) |
+| One write on `/sparql` | 10 s of work, about 160,000 triples | 413 |
+| Requests of one client at once | 4 | 429 |
+| Wrong passwords or tokens per address per minute | 30 | 429 |
+| IRI length in a write | 4,096 bytes | 400 |
+
+Clever Cloud's shared load balancer cuts a request after about 180 s, with a bare 504: long queries are for clients on the private network.
+
+## Errors
+
+Every response carries `X-Request-Id`: give it to the operator when you report a problem. The error body says what was refused and why. When a response has `Retry-After`, wait that long before trying again.
+
+| Status | Meaning |
+|---|---|
+| 400 | Malformed or impossible request: read the message |
+| 401 | No account, or a wrong password or token |
+| 403 | Your account or token does not allow this |
+| 404 | No such graph or path |
+| 405, 415 | Wrong method (updates need `POST`) or unknown `Content-Type` |
+| 406 | No format in `Accept` fits this query |
+| 409 | Conflict with another write; nothing written: send it again |
+| 413 | Too large: split it, or use the loading tools |
+| 429 | Too many requests, or too much written: wait |
+| 500 | A budget ran out (memory, response size): narrow the query |
+| 501 | `LOAD` on `/greycat/sparql`: use `/sparql` |
+| 502 | GreyCat or a federated source did not answer properly |
+| 503 | Busy, starting, or the graph is being loaded; nothing written |
+| 504 | Maximum duration reached: narrow the query, or try the other route |
+
+A write that ends in 500, 502 or 504 may still have been applied: the message says so. Read the graph back before sending it again.

@@ -1,0 +1,223 @@
+/// Word search in the text values of a graph.
+///
+/// SPARQL only finds a whole value, or filters values already found. Here each word of a text value
+/// leads to the subjects that hold it: `Graph.words`, keyed by the hash of the word.
+///
+/// - A text is cut into words after `nfkd_casefold`, the GreyCat library function that removes
+///   case and accents. Anything that is neither a letter nor a digit separates two words.
+/// - The stop words of the value's language are left out: `"le"`, `"the"`.
+/// - Only texts are indexed: plain strings and language-tagged strings, not numbers or dates.
+/// - A write does not write the index: a text value waits in a queue (`Graph.word_queue`) that a background task
+///   indexes. A removal leaves the index as it is. The index may therefore list a subject that has lost the value, or
+///   the same subject twice: a search reads the values of the subjects it found, and the values still queued, and
+///   keeps the subjects that hold every word. Its response is exact.
+///
+/// In a query, the predicate `<urn:greycat:words>` queries the index: `?s <urn:greycat:words> "mots"@fr`.
+/// The function `<urn:greycat:contains>(?value, "words")` tells whether one value holds the words.
+abstract type Words {
+    static PREDICATE: String = "<urn:greycat:words>";
+    static CONTAINS: String = "<urn:greycat:contains>";
+
+    /// The stop words of a language, each between two spaces. Empty for a language without a list.
+    static fn stop_words(lang: String): String {
+        if (lang == "fr") {
+            return " a au aux avec ce ces d dans de des du elle en et eux il ils j je l la le les leur lui m ma mais me meme mes moi mon n ne nos notre nous on ou par pas pour qu que qui s sa se ses son sur t ta te tes toi ton tu un une vos votre vous y c est sont ete etre ";
+        }
+        if (lang == "en") {
+            return " a an and are as at be but by for if in into is it no not of on or s such t that the their then there these they this to was will with ";
+        }
+        return "";
+    }
+
+    /// The text of a literal as it was written, or null when the literal is not a text.
+    static fn text(literal: String): String? {
+        var end = literal.lastIndexOf('"');
+        if (!literal.startsWith("\"") || end < 1) {
+            return null;
+        }
+        if (end + 1 < literal.size() && literal.get(end + 1) == '^' && !literal.endsWith("XMLSchema#string>")) {
+            return null;
+        }
+        return NTriples::unescape(literal.slice(1, end), true);
+    }
+
+    /// The language of a literal, without its region: `fr` for `"x"@fr-BE`. Empty when it has none.
+    static fn lang(literal: String): String {
+        var end = literal.lastIndexOf('"');
+        if (end + 1 >= literal.size() || literal.get(end + 1) != '@') {
+            return "";
+        }
+        var tag = literal.slice(end + 2, literal.size()).lowercase();
+        var dash = tag.indexOf('-');
+        if (dash > 0) {
+            return tag.slice(0, dash);
+        }
+        return tag;
+    }
+
+    /// True for a character that belongs to a word, once case and accents are gone.
+    static fn in_word(n: int): bool {
+        if (n < 128) {
+            return (n >= 48 && n <= 57) || (n >= 97 && n <= 122) || (n >= 65 && n <= 90);
+        }
+        // Latin-1 symbols, general punctuation, CJK punctuation
+        return !((n >= 160 && n <= 191) || n == 215 || n == 247 || (n >= 8192 && n <= 8303) || (n >= 12288 && n <= 12351));
+    }
+
+    /// A text as the word index reads it: case and accents gone, the characters that belong to no
+    /// word left out, and one space in place of each character that separates two words.
+    /// This is the whole cutting: `split` only cuts this text at its spaces. The sorter (tools/bulk_sort.py)
+    /// does not compute it again with the Unicode tables of its Python: it reads what this function returns
+    /// for every character, kept in tools/word_table.tsv (see `test_the_table_of_the_sorter_...`).
+    static fn fold(text: String): String {
+        return Words::fold_until(text, null);
+    }
+
+    /// Code points read by `fold_until` between two readings of the clock, and words read by `split_until`.
+    static CLOCK_CHARS: int = 4096;
+    static CLOCK_WORDS: int = 1024;
+
+    /// `fold`, reading the clock `clock` every `CLOCK_CHARS` code points. A character such as U+FDFA (3 bytes)
+    /// decomposes into 18 code points: folded in one go, without the clock, a literal of tens of megabytes holds the
+    /// worker for seconds, and removing thousands of literals of a few kilobytes holds the write lock as long. Only
+    /// the decomposition itself (`nfkd_casefold_chars`, a library function) still runs in one go, faster per byte
+    /// than what the bridge counts.
+    static fn fold_until(text: String, clock: Clock?): String {
+        var out = Array<char> {};
+        // a countdown rather than a modulo: the hottest loop of the folding
+        var left = Words::CLOCK_CHARS;
+        // counted: the code points of a value or a question; the clock is read every `CLOCK_CHARS`
+        for (_, c in text.nfkd_casefold_chars().codepoints) {
+            left--;
+            if (left == 0) {
+                left = Words::CLOCK_CHARS;
+                clock?.read();
+            }
+            var n = c as int;
+            if (!Words::in_word(n)) {
+                out.add(' ');
+            } else if (!(n >= 768 && n <= 879)) {
+                // not a combining accent left behind by the decomposition
+                out.add(c);
+            }
+        }
+        return Chars { codepoints: out }.to_string();
+    }
+
+    /// The words of a text, each once, without the stop words of `lang`. An empty `lang` leaves out
+    /// the stop words of every language that has a list: this is what a question without a language asks.
+    static fn split(text: String, lang: String, question: bool): Array<String> {
+        return Words::split_until(text, lang, question, null);
+    }
+
+    /// `split`, reading the clock `clock` during the folding (`fold_until`) and every `CLOCK_WORDS` words.
+    static fn split_until(text: String, lang: String, question: bool, clock: Clock?): Array<String> {
+        return Words::split_at_most(text, lang, question, clock, 0);
+    }
+
+    /// `split_until`, stopping as soon as it has found more than `most` distinct words (no bound for 0): it then
+    /// returns the first `most` + 1, and the caller knows that the text exceeds the bound.
+    static fn split_at_most(text: String, lang: String, question: bool, clock: Clock?, most: int): Array<String> {
+        var stop = Words::stop_words(lang);
+        if (question && lang == "") {
+            stop = "${Words::stop_words("fr")}${Words::stop_words("en")}";
+        }
+        var out = Array<String> {};
+        var seen = Map<String, bool> {};
+        var read = 0;
+        // counted: the words of a value or a question; the clock is read every `CLOCK_WORDS`
+        for (_, w in Words::fold_until(text, clock).split(' ')) {
+            read = Graph::passed(clock, read, 1, Words::CLOCK_WORDS);
+            if (w.size() > 0 && seen.get(w) == null && !stop.contains(" ${w} ")) {
+                seen.set(w, true);
+                out.add(w);
+                if (most > 0 && out.size() > most) {
+                    return out;
+                }
+            }
+        }
+        return out;
+    }
+
+    /// The words under which a literal is indexed. None for a literal that is not a text.
+    static fn of(literal: String): Array<String> {
+        return Words::of_until(literal, null);
+    }
+
+    /// `of`, reading the clock `clock` during the folding: a write or a read that passes its deadline stops in the
+    /// middle of a long text.
+    static fn of_until(literal: String, clock: Clock?): Array<String> {
+        var text = Words::text(literal);
+        if (text == null) {
+            return Array<String> {};
+        }
+        return Words::split_until(text, Words::lang(literal), false, clock);
+    }
+
+    /// The bound on the number of distinct words a literal may carry into the word index: the GreyCat setting
+    /// `TRIPLESTORE_WORDS_PER_LITERAL_MAX` (no ceiling for 0), `MAX_PER_LITERAL` by default.
+    /// Each word of a literal is a write into the index (a new list for each new word), made by the background
+    /// indexing (`Graph.index_queued`), at least one literal per turn: the ceiling caps the size of a turn. A literal
+    /// beyond the ceiling is refused whole when it is written (`TOO_MANY`), and nothing is written.
+    static MAX_PER_LITERAL: int = 65536;
+    static fn max_per_literal(): int {
+        return SpLimits::setting("TRIPLESTORE_WORDS_PER_LITERAL_MAX", Words::MAX_PER_LITERAL);
+    }
+
+    /// The start of the refusal of a literal beyond the ceiling: the bridge recognises it (`protocol::write_held_off`).
+    static TOO_MANY: String = "literal with too many words: more than ";
+
+    /// The words under which an added literal is indexed, cut while reading the clock, and refused (`TOO_MANY`) when
+    /// it carries more than `most` (no ceiling for 0). The cutting stops at the first word too many.
+    static fn of_indexed(literal: String, clock: Clock?, most: int): Array<String> {
+        var text = Words::text(literal);
+        if (text == null) {
+            return Array<String> {};
+        }
+        var words = Words::split_at_most(text, Words::lang(literal), false, clock, most);
+        if (most > 0 && words.size() > most) {
+            throw "${Words::TOO_MANY}${most} distinct words, the ceiling of the word index (TRIPLESTORE_WORDS_PER_LITERAL_MAX): nothing was written. Split the text into several literals";
+        }
+        return words;
+    }
+
+    /// The words a question asks for: the question is a literal, and its language chooses the stop words.
+    static fn asked(question: String): Array<String> {
+        var text = Words::text(question);
+        if (text == null) {
+            return Array<String> {};
+        }
+        return Words::split(text, Words::lang(question), true);
+    }
+
+    /// Whether a literal holds every word of the question, in the language of the question if it has one.
+    static fn holds(literal: String, words: Array<String>, lang: String): bool {
+        return Words::holds_until(literal, words, lang, null);
+    }
+
+    /// `holds`, reading the search's clock `clock` while the value is cut: a value of tens of megabytes cut in one go
+    /// would hold each search for seconds, which the search deadline would not interrupt.
+    static fn holds_until(literal: String, words: Array<String>, lang: String, clock: Clock?): bool {
+        if (words.size() == 0 || (lang != "" && Words::lang(literal) != lang)) {
+            return false;
+        }
+        // The words of the value go into a map: each requested word is looked up in one step. Looked up by walking
+        // the list, each word would cost the whole list: 90,000 distinct words would take seconds.
+        var held = Map<String, bool> {};
+        // counted: the words of a value or a question; the searcher counts each value by its size and reads the clock when its count passes a threshold (`Graph::passed`)
+        for (_, w in Words::of_until(literal, clock)) {
+            held.set(w, true);
+        }
+        // counted: the words of a value or a question; the searcher counts each value by its size and reads the clock when its count passes a threshold (`Graph::passed`)
+        for (_, w in words) {
+            if (held.get(w) == null) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static fn key(word: String): int {
+        return Graph::hash(word, 0);
+    }
+}

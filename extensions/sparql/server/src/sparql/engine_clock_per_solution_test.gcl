@@ -1,0 +1,277 @@
+// Clock and count of the SPARQL engine in GCL for each solution: CONTAINS, STRBEFORE and STRAFTER, GRAPH over every
+// graph, word search, the names of a SELECT and of a DESCRIBE, an empty template, HAVING and CLEAR NAMED read the
+// clock; BNODE of a large text is counted. Then decimals of more than eighteen digits, an ordinary pattern on a text
+// of a few thousand characters, and midnight written `T24:00:00`.
+// Each test asserts what the engine must do.
+// It prints what it observes first. The sizes are reduced so that a failing test lasts a few seconds.
+// The whole class of each rule is in `engine_clock_per_solution_families_test.gcl`.
+
+fn clock_ms(): int {
+    return time::now().to(DurationUnit::milliseconds);
+}
+
+fn clock_seq(n: int): String {
+    var b = Buffer {};
+    for (var i = 0; i < n; i++) {
+        b.add("${i} ");
+    }
+    return b.toString();
+}
+
+fn clock_rep(text: String, times: int): String {
+    var b = Buffer {};
+    for (var i = 0; i < times; i++) {
+        b.add(text);
+    }
+    return b.toString();
+}
+
+/// Chained `BIND`: `?t0` is `c`, `?tN` is `c` repeated 2^N times.
+fn clock_dbl(c: String, n: int): String {
+    var b = Buffer {};
+    b.add("BIND(\"${c}\" AS ?t0) ");
+    for (var i = 1; i <= n; i++) {
+        b.add("BIND(CONCAT(?t${i - 1}, ?t${i - 1}) AS ?t${i}) ");
+    }
+    return b.toString();
+}
+
+fn clock_names(prefix: String, n: int): String {
+    var b = Buffer {};
+    for (var i = 0; i < n; i++) {
+        b.add("?${prefix}${i} ");
+    }
+    return b.toString();
+}
+
+fn clock_short(text: String): String {
+    var t = text.replace("\n", " | ");
+    if (t.size() > 140) {
+        return t.slice(0, 140);
+    }
+    return t;
+}
+
+fn clock_clean() {
+    for (_, name in graphs()) {
+        if (name == "default" || name.startsWith("<hs:")) {
+            drop_graph(name);
+        }
+    }
+}
+
+/// A query within given limits, written in JSON or in N-Triples. Returns the answer, or "ERR" and the refusal.
+fn clock_within(query: String, limits: SpLimits): String {
+    try {
+        return SpWriter::write_within(SpEngine::answer_headed(query, false, null, null, limits, ""), SpWriter::JSON, SpWriter::NTRIPLES, limits);
+    } catch (e) {
+        return "ERR ${e.message}";
+    }
+}
+
+/// The same under a deadline of one second. Prints the duration and returns its milliseconds.
+fn clock_timed(label: String, query: String): int {
+    var limits = SpLimits::of(1, 0);
+    var t0 = clock_ms();
+    var answer = clock_within(query, limits);
+    var spent = clock_ms() - t0;
+    println("${label}: ${spent} ms under a deadline of 1 s, ${limits.ticks} steps counted: ${clock_short(answer)}");
+    return spent;
+}
+
+fn clock_value(expr: String): String {
+    var answer = clock_within("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT (${expr} AS ?x) {}", SpLimits::of(20, 0));
+    var i = answer.indexOfString("\"x\":{");
+    if (i < 0) {
+        return "UNBOUND ${clock_short(answer)}";
+    }
+    return answer.slice(i + 4, answer.indexOfFrom('}', i) + 1);
+}
+
+// ------------------------------------------------------------------ duration
+
+@test
+fn test_contains_strbefore_and_strafter_stop_at_the_deadline() {
+    // A search for a text in a text starts again at each position: 768 KB of "a" in which to look for 384 KB of "a"
+    // followed by a "b". The search reads the clock as it goes.
+    var hay = "CONCAT(?t19, ?t18)";
+    var needle = "CONCAT(?t18, ?t17, \"b\")";
+    var contains = clock_timed("text search, CONTAINS", "SELECT (CONTAINS(${hay}, ${needle}) AS ?x) { ${clock_dbl("a", 19)} }");
+    var before = clock_timed("text search, STRBEFORE", "SELECT (STRLEN(STRBEFORE(${hay}, ${needle})) AS ?x) { ${clock_dbl("a", 19)} }");
+    // (STRAFTER goes through the same search as STRBEFORE and is not replayed here)
+    Assert::isTrue(contains < 2000);
+    Assert::isTrue(before < 2000);
+}
+
+@test
+fn test_graph_over_many_stored_graphs_stops_at_the_deadline() {
+    // GRAPH over 600 stored graphs for 60,000 solutions, none of them the graph asked for: nothing is read, and the
+    // walk over the graphs is counted under the clock.
+    clock_clean();
+    for (var i = 0; i < 600; i++) {
+        ingest("<hs:m${i}>", ["<hs:s> <hs:p> \"${i}\" ."]);
+    }
+    var sols = "VALUES ?x { ${clock_seq(600)} } VALUES ?y { ${clock_seq(100)} }";
+    var absent = clock_timed("graphs: GRAPH of a missing graph, 60,000 solutions, 600 graphs", "SELECT (COUNT(*) AS ?c) { ${sols} GRAPH <hs:none> { ?s ?p ?o } }");
+    var bound = clock_timed("graphs: GRAPH ?g already bound, 60,000 solutions, 600 graphs", "SELECT (COUNT(*) AS ?c) { ${sols} BIND(<hs:none> AS ?g) GRAPH ?g { ?s ?p ?o } }");
+    clock_clean();
+    Assert::isTrue(absent < 2000);
+    Assert::isTrue(bound < 2000);
+}
+
+@test
+fn test_a_word_search_stops_at_the_deadline() {
+    // 20,000 subjects carry "alpha" in one value and "beta" in another, none carries both in the same one. Each
+    // question reads the 20,000 subjects again under the clock; forty questions in a row, twenty of which read them
+    // again.
+    clock_clean();
+    for (var k = 0; k < 4; k++) {
+        var lines = Array<String> {};
+        for (var i = k * 5000; i < (k + 1) * 5000; i++) {
+            lines.add("<hs:w${i}> <hs:l> \"alpha x${i}\" .");
+            lines.add("<hs:w${i}> <hs:m> \"beta y${i}\" .");
+        }
+        ingest("default", lines);
+    }
+    var one = clock_timed("word search: one question, 20,000 candidates", "SELECT (COUNT(*) AS ?c) { ?s <urn:greycat:words> \"alpha beta\" }");
+    var questions = Buffer {};
+    for (var i = 0; i < 20; i++) {
+        questions.add("\"alpha beta q${i}\" \"alpha beta\" ");
+    }
+    var many = clock_timed("word search: 40 questions in a row, 20 of which read the 20,000 subjects again", "SELECT (COUNT(*) AS ?c) { VALUES ?q { ${questions.toString()} } ?s <urn:greycat:words> ?q }");
+    clock_clean();
+    println("word search: one question ${one} ms, 40 questions ${many} ms");
+    Assert::isTrue(many < 2000);
+}
+
+@test
+fn test_the_names_of_a_select_are_read_under_the_clock() {
+    // 9,000 names returned, none of them an expression: the loop over the names runs for each solution and counts
+    // its steps. 8,000 solutions; `LIMIT 1` changes nothing, the loop comes first.
+    var sols = "VALUES ?x { ${clock_seq(80)} } VALUES ?y { ${clock_seq(100)} }";
+    var spent = clock_timed("names of a SELECT: SELECT of 9,000 names, 8,000 solutions, LIMIT 1", "SELECT ${clock_names("u", 9000)} { ${sols} } LIMIT 1");
+    Assert::isTrue(spent < 2000);
+}
+
+@test
+fn test_the_names_of_a_describe_are_read_under_the_clock() {
+    var sols = "VALUES ?x { ${clock_seq(80)} } VALUES ?y { ${clock_seq(100)} }";
+    var spent = clock_timed("names of a DESCRIBE: DESCRIBE of 9,000 names, 8,000 solutions", "DESCRIBE ${clock_names("u", 9000)} { ${sols} }");
+    Assert::isTrue(spent < 2000);
+}
+
+@test
+fn test_a_template_that_writes_nothing_is_read_under_the_clock() {
+    // The template of an INSERT or a DELETE is read again for each solution: 1,500 triples whose subject is never
+    // bound, 3,000 solutions. Nothing is written, and the reading of the template is counted.
+    clock_clean();
+    var template = Buffer {};
+    for (var i = 0; i < 1500; i++) {
+        template.add("?u${i} <hs:p> ${i} . ");
+    }
+    var sols = "VALUES ?x { ${clock_seq(30)} } VALUES ?y { ${clock_seq(100)} }";
+    var spent = Array<int> {};
+    for (_, verb in ["INSERT", "DELETE"]) {
+        var limits = SpLimits::of(1, 0);
+        var t0 = clock_ms();
+        var told = "applied";
+        try {
+            SpUpdater::run_within("${verb} { ${template.toString()} } WHERE { ${sols} }", false, "hs", null, null, limits);
+        } catch (e) {
+            told = "ERR ${e.message}";
+        }
+        spent.add(clock_ms() - t0);
+        println("empty template: ${verb} of a template of 1,500 never bound triples, 3,000 solutions: ${clock_ms() - t0} ms under a deadline of 1 s, ${limits.ticks} steps counted: ${clock_short(told)}");
+    }
+    clock_clean();
+    Assert::isTrue(spent[0] < 2000);
+    Assert::isTrue(spent[1] < 2000);
+}
+
+@test
+fn test_the_conditions_of_having_are_read_under_the_clock() {
+    // After a false condition, the following conditions of HAVING are walked without being computed, and counted.
+    var sols = "VALUES ?x { ${clock_seq(600)} } VALUES ?y { ${clock_seq(100)} }";
+    var spent = clock_timed("conditions of HAVING: HAVING of 9,000 conditions, 60,000 groups", "SELECT ?x ?y { ${sols} } GROUP BY ?x ?y HAVING (false) ${clock_rep("(true) ", 9000)}");
+    Assert::isTrue(spent < 2000);
+}
+
+@test
+fn test_clear_named_over_many_operations_reads_the_clock() {
+    // `CLEAR NAMED` empties every named graph: 3,000 operations in one request, 150 graphs, under the clock.
+    clock_clean();
+    for (var i = 0; i < 150; i++) {
+        ingest("<hs:m${i}>", ["<hs:s> <hs:p> \"${i}\" ."]);
+    }
+    var limits = SpLimits::of(1, 0);
+    var t0 = clock_ms();
+    var told = "applied";
+    try {
+        SpUpdater::run_within(clock_rep("CLEAR NAMED ; ", 3000), false, "hs", null, null, limits);
+    } catch (e) {
+        told = "ERR ${e.message}";
+    }
+    var spent = clock_ms() - t0;
+    println("CLEAR NAMED: 3,000 CLEAR NAMED on 150 graphs: ${spent} ms under a deadline of 1 s, ${limits.ticks} steps counted: ${clock_short(told)}");
+    clock_clean();
+    Assert::isTrue(spent < 2000);
+}
+
+// ------------------------------------------------------------------ memory
+
+@test
+fn test_bnode_of_a_large_text_is_counted_in_every_solution() {
+    // `BNODE(text)` keeps its node in the solution under a hidden name. A name made of a text of 512 KiB would hold
+    // 200 MiB over 400 solutions. Under a budget of 64 MiB, the query must be refused, or have counted what it holds.
+    var limits = SpLimits::of(60, 0);
+    limits.made_max = 64 * 1024 * 1024;
+    limits.read_share = 0; // what the query builds, not what it reads (TRIPLESTORE_READ_WEIGHT_PERCENT)
+    var answer = clock_within("SELECT (COUNT(?b) AS ?c) { ${clock_dbl("a", 19)} VALUES ?i { ${clock_seq(400)} } BIND(BNODE(?t19) AS ?b) }", limits);
+    println("hidden name of BNODE: BNODE of a 512 KiB text in 400 solutions (200 MiB held), budget of 64 MiB: ${limits.peak} bytes counted at most: ${clock_short(answer)}");
+    // The hidden name is made of a hash of the text, like a key. The 400 solutions therefore do not hold the text: the
+    // query answers, and what it stores is counted (64 bytes of name and 34 of node per solution). A refusal, or
+    // 200 MiB counted, remain accepted: they hold for a text that is kept.
+    // The class is asserted by `engine_clock_per_solution_families_test::test_every_function_counts_what_it_leaves_in_a_solution`.
+    Assert::isTrue(answer.startsWith("ERR execution: limit exceeded") || limits.peak >= 400 * 524288 || (answer.contains("\"value\":\"400\"") && limits.peak >= 400 * (64 + 34)));
+}
+
+// ------------------------------------------------------------------ correctness
+
+@test
+fn test_decimals_longer_than_eighteen_digits_are_not_computed_as_floats() {
+    // A decimal of more than 18 digits is computed on its digits or is an error: never a float typed xsd:decimal.
+    var sum = clock_value("12345678901234567890.5 + 0.5");
+    var product = clock_value("0.000000000000000000001 * 1000");
+    println("long decimals: 12345678901234567890.5 + 0.5 = ${sum}");
+    println("long decimals: 0.000000000000000000001 * 1000 = ${product}");
+    Assert::isTrue(sum.contains("\"12345678901234567891") || sum.startsWith("UNBOUND"));
+    Assert::isTrue(product.contains("\"0.000000000000000001\"") || product.startsWith("UNBOUND"));
+}
+
+// ------------------------------------------------------------------ ordinary patterns
+
+@test
+fn test_an_ordinary_pattern_on_a_text_of_a_few_thousand_characters_is_answered() {
+    // A text of 4 KB (an ordinary abstract) that does not carry the word looked for: `.*word`, a group repeated
+    // 800 times and a REPLACE of pairs of words answer on it.
+    var text = "BIND(\"${clock_rep("lorem ipsum dolor sit amet ", 160)}\" AS ?t)";
+    var greedy = clock_within("SELECT (REGEX(?t, \".*berlin\") AS ?x) { ${text} }", SpLimits::of(20, 0));
+    var words = clock_within("SELECT (REGEX(?t, \"^([a-z]+ )+$\") AS ?x) { ${text} }", SpLimits::of(20, 0));
+    var trimmed = clock_within("SELECT (STRLEN(REPLACE(?t, \"(\\\\w+) (\\\\w+) \", \"$2 $1 \")) AS ?x) { ${text} }", SpLimits::of(20, 0));
+    println("ordinary pattern: REGEX(text of 4,320 characters, \".*berlin\"): ${clock_short(greedy)}");
+    println("ordinary pattern: REGEX(text of 800 words, \"^([a-z]+ )+$\"): ${clock_short(words)}");
+    println("ordinary pattern: REPLACE of pairs of words: ${clock_short(trimmed)}");
+    Assert::isTrue(greedy.contains("\"value\":\"false\""));
+    Assert::isTrue(words.contains("\"value\":\"true\""));
+    Assert::isFalse(trimmed.startsWith("ERR"));
+}
+
+@test
+fn test_midnight_written_24_is_hour_0_of_the_next_day() {
+    // XPath: `T24:00:00` is the first instant of the next day. Its hours are 0 and its day is the next day.
+    var hours = clock_value("HOURS(\"2020-01-01T24:00:00Z\"^^xsd:dateTime)");
+    var day = clock_value("DAY(\"2020-01-01T24:00:00Z\"^^xsd:dateTime)");
+    println("midnight written 24: HOURS(2020-01-01T24:00:00Z) = ${hours}, DAY = ${day}");
+    Assert::isTrue(hours.contains("\"value\":\"0\""));
+    Assert::isTrue(day.contains("\"value\":\"2\""));
+}

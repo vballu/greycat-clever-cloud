@@ -1,0 +1,236 @@
+/// Tests of the word search.
+
+/// Lists every value that waits in the word index queue of `g`, as the background indexing would: for the
+/// tests that read the index itself (`Graph.candidates`, `Graph.words`), not only what a search returns.
+fn words_list_queue(g: Graph) {
+    while (g.words_waiting() > 0) {
+        g.index_queued(time::now() + 600s, true);
+    }
+}
+
+fn words_data() {
+    drop_graph("<w:g>");
+    ingest("<w:g>", [
+        "<w:1> <w:label> \"Le secteur agricole\"@fr .", "<w:1> <w:label> \"farming sector\"@en .",
+        "<w:2> <w:label> \"Secteur de l'énergie\"@fr .", "<w:2> <w:note> \"ÉNERGIE, pétrole ; gaz.\"@fr .",
+        "<w:3> <w:label> \"agricole\" .", "<w:3> <w:size> \"12\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+        "<w:4> <w:label> \"politique agricole commune\"@fr .", "<w:4> <w:label> \"secteur\"@fr .",
+    ]);
+}
+
+fn found(question: String): Array<String> {
+    var out = Array<String> {};
+    for (_, n in Graph::by_name("<w:g>")!!.resolve().search(question, 100)) {
+        out.add(n.resolve().iri);
+    }
+    out.sort(SortOrder::asc);
+    return out;
+}
+
+@test
+fn test_a_text_is_cut_into_words_without_case_accents_or_punctuation() {
+    Assert::equals(Words::split("ÉNERGIE, pétrole ; gaz.", "", false), ["energie", "petrole", "gaz"]);
+    Assert::equals(Words::split("L'État-providence (1945)", "", false), ["l", "etat", "providence", "1945"]);
+    Assert::equals(Words::split("Straße  Ångström\tx", "", false), ["strasse", "angstrom", "x"]);
+    // a word is listed once
+    Assert::equals(Words::split("gaz Gaz GAZ", "", false), ["gaz"]);
+    Assert::equals(Words::split("", "", false).size(), 0);
+}
+
+@test
+fn test_stop_words_follow_the_language_of_the_value() {
+    Assert::equals(Words::of("\"Le secteur de l'énergie\"@fr"), ["secteur", "energie"]);
+    Assert::equals(Words::of("\"the farming sector\"@en"), ["farming", "sector"]);
+    // "the" is a French word like another, and the region of the language does not matter
+    Assert::equals(Words::of("\"the vert\"@fr-BE"), ["the", "vert"]);
+    // without a language, nothing is left out of a value
+    Assert::equals(Words::of("\"le the\""), ["le", "the"]);
+    // a question without a language leaves out the stop words of every language
+    Assert::equals(Words::asked("\"le the secteur\""), ["secteur"]);
+    // a number is not a text; an escaped line break separates two words
+    Assert::equals(Words::of("\"12\"^^<http://www.w3.org/2001/XMLSchema#integer>").size(), 0);
+    Assert::equals(Words::of("\"un\\ndeux\""), ["un", "deux"]);
+}
+
+@test
+fn test_a_word_gives_the_subjects_that_hold_it() {
+    words_data();
+    Assert::equals(found("\"agricole\""), ["<w:1>", "<w:3>", "<w:4>"]);
+    Assert::equals(found("\"ENERGIE\""), ["<w:2>"]);
+    Assert::equals(found("\"inconnu\"").size(), 0);
+    // a subject is given once, even when two of its values hold the word
+    Assert::equals(found("\"énergie\""), ["<w:2>"]);
+    drop_graph("<w:g>");
+}
+
+@test
+fn test_several_words_must_all_be_in_one_value_of_the_language_asked() {
+    // every word of the question in one value, in the language asked when it carries one
+    words_data();
+    Assert::equals(found("\"secteur agricole\""), ["<w:1>"]);
+    // <w:4> holds both words, in two values: not found
+    Assert::equals(found("\"agricole secteur\"@fr"), ["<w:1>"]);
+    Assert::equals(found("\"agricole\"@fr"), ["<w:1>", "<w:4>"]);
+    Assert::equals(found("\"sector\"@fr").size(), 0);
+    Assert::equals(found("\"sector\"@en"), ["<w:1>"]);
+    // only stop words: nothing is asked
+    Assert::equals(found("\"le de\"@fr").size(), 0);
+    drop_graph("<w:g>");
+}
+
+@test
+fn test_the_index_follows_what_is_added_and_removed() {
+    words_data();
+    ingest("<w:g>", ["<w:5> <w:label> \"gaz naturel\"@fr ."]);
+    Assert::equals(found("\"gaz\""), ["<w:2>", "<w:5>"]);
+    remove_triples("<w:g>", ["<w:2> <w:note> \"ÉNERGIE, pétrole ; gaz.\"@fr ."]);
+    Assert::equals(found("\"gaz\""), ["<w:5>"]);
+    // the other value of <w:2> still holds the word
+    Assert::equals(found("\"energie\""), ["<w:2>"]);
+    // removed then added again: found once
+    ingest("<w:g>", ["<w:2> <w:note> \"ÉNERGIE, pétrole ; gaz.\"@fr ."]);
+    Assert::equals(found("\"gaz\""), ["<w:2>", "<w:5>"]);
+    drop_graph("<w:g>");
+}
+
+@test
+fn test_the_word_search_is_read_like_a_pattern() {
+    // for an engine outside GreyCat: the predicate of the search, asked through scan
+    words_data();
+    var page = scan("<w:g>", null, Words::PREDICATE, "\"agricole\"@fr", null, 100);
+    Assert::equals(page.rows.size(), 2);
+    Assert::equals(page.rows[0].p, Words::PREDICATE);
+    Assert::equals(page.rows[0].g, "<w:g>");
+    Assert::isTrue(page.next == null);
+    Assert::equals(scan("<w:g>", "<w:4>", Words::PREDICATE, "\"agricole\"@fr", null, 100).rows.size(), 1);
+    Assert::equals(scan(null, null, Words::PREDICATE, "\"petrole\"", null, 100).rows.size(), 1);
+    Assert::isTrue(words_hold("\"Le secteur agricole\"@fr", "\"AGRICOLE secteur\""));
+    Assert::isFalse(words_hold("\"Le secteur agricole\"@fr", "\"agricole\"@en"));
+    drop_graph("<w:g>");
+}
+
+/// A question of three words narrows the subjects of its rarest word down with the lists of the other words before
+/// any value is read. Reading the values of every subject of its rarest word would take seconds on a thesaurus.
+@test
+fn test_the_lists_of_the_other_words_narrow_the_subjects_before_any_value_is_read() {
+    words_data();
+    var g = Graph::by_name("<w:g>")!!.resolve();
+    // the index is read directly: what waits in its queue is listed first
+    words_list_queue(g);
+    // "agricole" lists 1, 3 and 4; "secteur" lists 1, 2 and 4: only 1 and 4 are worth reading
+    var both = Array<String> {};
+    both.add("secteur");
+    both.add("agricole");
+    var worth = Array<String> {};
+    for (_, n in g.candidates(both, null)) {
+        worth.add(n.resolve().iri);
+    }
+    worth.sort(SortOrder::asc);
+    Assert::equals(worth, ["<w:1>", "<w:4>"]);
+    // one word: its whole list, each subject once even when two of its values hold the word
+    var one = Array<String> {};
+    one.add("energie");
+    Assert::equals(g.candidates(one, null).size(), 1);
+    // a word nobody holds: nothing to read, whatever the other words are
+    var none = Array<String> {};
+    none.add("secteur");
+    none.add("inconnu");
+    Assert::equals(g.candidates(none, null).size(), 0);
+    Assert::equals(g.candidates(Array<String> {}, null).size(), 0);
+    // the response is still the subjects that hold both words in one value
+    Assert::equals(found("\"secteur agricole\""), ["<w:1>"]);
+    drop_graph("<w:g>");
+}
+
+/// The words of a text must be the same here and in the sorter (tools/bulk_sort.py), or a value
+/// indexed by a bulk load is not found. The same texts and words are in tools/words_reference.json,
+/// read by the tests of the sorter: a change on one side fails a test on the other.
+@test
+fn test_words_are_cut_as_the_sorter_cuts_them() {
+    Assert::equals(Words::split("مُحَمَّد كِتَاب", "", false), ["محمد", "كتاب"]);
+    Assert::equals(Words::split("שָׁלוֹם עולם", "", false), ["שלום", "עולם"]);
+    Assert::equals(Words::split("がぎぐ ガギグ とうきょう", "", false), ["かきく", "カキク", "とうきょう"]);
+    Assert::equals(Words::split("ภาษาไทย กรุงเทพ", "", false), ["ภาษาไทย", "กรงเทพ"]);
+    Assert::equals(Words::split("हिन्दी किताब", "", false), ["हनद", "कतब"]);
+    Assert::equals(Words::split("❤️ ☀️ café", "", false), ["❤", "☀", "cafe"]);
+    Assert::equals(Words::split("한국어 서울", "", false), ["한국어", "서울"]);
+    Assert::equals(Words::split("Việt Nam phở", "", false), ["viet", "nam", "pho"]);
+    Assert::equals(Words::split("ελληνικά άλφα", "", false), ["ελληνικα", "αλφα"]);
+    Assert::equals(Words::split("Čeština žluťoučký", "", false), ["cestina", "zlutoucky"]);
+    Assert::equals(Words::split("áb ë", "", false), ["ab", "e"]);
+    Assert::equals(Words::split("ǅ ǆ ß ẞ ı İ", "", false), ["dz", "ss", "ı", "i"]);
+    Assert::equals(Words::split("㍿ ㎏ ™ ℃", "", false), ["株式会社", "kg", "tm", "c"]);
+    Assert::equals(Words::split("x​y z­w", "", false), ["xy", "zw"]);
+    Assert::equals(Words::split("naïve façade Ǻ", "", false), ["naive", "facade", "a"]);
+}
+
+/// The sorter and GreyCat cut the same words on characters where Python and GreyCat differ (the Greek accent
+/// written under a letter, Arabic and Syriac signs, Hangul fillers, characters newer than the Unicode of the
+/// sorter's Python). The sorter does not compute the cutting: it reads it from a table made from `Words::fold`. These texts are also in tools/words_reference.json, read by the tests of the sorter.
+@test
+fn test_words_of_other_scripts_are_cut_as_the_sorter_cuts_them() {
+    Assert::equals(Words::split("aͅb xͅy", "", false), ["ab", "xy"]);
+    Assert::equals(Words::split("a؀b a۝b", "", false), ["a؀b", "a۝b"]);
+    Assert::equals(Words::split("aㅤb aᅟb", "", false), ["ab"]);
+    Assert::equals(Words::split("aͺb", "", false), ["a", "b"]);
+    Assert::equals(Words::split("a￹b", "", false), ["a￹b"]);
+    Assert::equals(Words::split("a׈b a₝b", "", false), ["ab", "awb"]);
+    Assert::equals(Words::split("ᾳ ᾼ ᾀ", "", false), ["αι"]);
+    Assert::equals(Words::split("ΟΔΟΣ οδος", "", false), ["οδοσ"]);
+    Assert::equals(Words::split("ﬀ ﬆ ﬃ", "", false), ["ff", "st", "ffi"]);
+    Assert::equals(Words::split("Ⅻ ① x² ½ ¼", "", false), ["xii", "1", "x2", "2", "4"]);
+    Assert::equals(Words::split("ＡＢＣ 𝐀𝐁", "", false), ["abc", "ab"]);
+    Assert::equals(Words::split("👨‍👩‍👧 famille", "", false), ["👨👩👧", "famille"]);
+    Assert::equals(Words::split("Kelvin K Å Å ſ µ º ª", "", false), ["kelvin", "k", "a", "s", "μ", "o"]);
+    Assert::equals(Words::split("a·b c‧d", "", false), ["a", "b", "c", "d"]);
+    Assert::equals(Words::split("ǰ ẖ ŉ և", "", false), ["j", "h", "ʼn", "եւ"]);
+    Assert::equals(Words::split("தமிழ் বাংলা မြန်မာ", "", false), ["தமழ", "বল", "မနမ"]);
+}
+
+/// The text the words are cut from. A space stands for each character that separates two words.
+@test
+fn test_fold_gives_the_text_the_words_are_cut_from() {
+    Assert::equals(Words::fold("ÉNERGIE, pétrole"), "energie  petrole");
+    Assert::equals(Words::fold("½ ℃"), "1 2  c");
+    Assert::equals(Words::fold("aͅb"), "ab");
+    Assert::equals(Words::fold(""), "");
+    Assert::equals(Words::fold("a\tb\nc"), "a b c");
+}
+
+/// tools/word_table.tsv says, for every character that does not stay itself, what `Words::fold`
+/// makes of it: the sorter cuts its words from this table alone. Every line of the file is checked here
+/// (both ends of a line that stands for a run of characters). After a change of version of GreyCat that
+/// changes the cutting, this test fails: the table is made again (tools/word_table.py) and the indexes by
+/// words loaded in bulk are sorted and loaded again.
+/// The characters that stay themselves are not in the file: tools/test_integration_words.py checks every
+/// character of Unicode against a running GreyCat.
+/// The test reads the copy that hooks/generate_tests.sh puts in generated/ of the server folder: a deployment builds
+/// a copy of this folder, with no tools/ beside it.
+@test
+fn test_the_table_of_the_sorter_is_what_greycat_gives() {
+    var reader = TextReader { path: "generated/word_table.tsv" };
+    var lines = 0;
+    var wrong = Array<String> {};
+    while (reader.can_read()) {
+        var line = reader.read();
+        if (line.size() > 0 && !line.startsWith("#")) {
+            var tab = line.indexOf('\t');
+            Assert::isTrue(tab > 0);
+            var keys = line.slice(0, tab).chars().codepoints;
+            var form = line.slice(tab + 1, line.size());
+            Assert::isTrue(keys.size() == 1 || keys.size() == 2);
+            for (_, c in keys) {
+                var one = Array<char> {};
+                one.add(c);
+                var text = Chars { codepoints: one }.to_string();
+                if (Words::fold(text).replace(" ", "_") != form && wrong.size() < 10) {
+                    wrong.add(text);
+                }
+            }
+            lines = lines + 1;
+        }
+    }
+    Assert::equals(wrong, Array<String> {});
+    // the whole table was read: it holds 18339 lines
+    Assert::isTrue(lines > 18000);
+}

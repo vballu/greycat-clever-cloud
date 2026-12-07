@@ -1,0 +1,625 @@
+/// A held graph, and the writes on a subject with very many values. Every way to write is refused on a graph held
+/// by its loader, a loader releases only its own hold, and a held graph is not renamed. Adds and grouped removals on
+/// a large subject leave what adds and removals one by one leave. Each test says what must be true.
+/// `bulk_hold` takes the mark of the launch, so the holds here carry one.
+
+/// A graph of three triples, held for the loader of the sorted set 77.
+fn held_large_hold(graph: String) {
+    drop_graph(graph);
+    ingest(graph, ["<e:a> <e:p> \"alpha\" .", "<e:a> <e:q> <e:b> .", "<e:b> <e:p> \"beta\" ."]);
+    Assert::isTrue(bulk_hold(graph, 77, 7, 60, false));
+    Assert::equals(stats(graph)!!.closed, 77);
+}
+
+/// What a SPARQL update did to a held graph: "" when it was refused whole, else what it left.
+fn held_large_sparql(graph: String, text: String): String {
+    var said = "";
+    try {
+        update(text, false, "fs", null, null);
+    } catch (ex) {
+        said = ex.message ?? "error";
+    }
+    var s = stats(graph);
+    if (said.contains("closed to writes")) {
+        return "";
+    }
+    if (s == null) {
+        return "accepted: the graph is gone (${said})";
+    }
+    return "accepted: held=${s.closed} triples=${s.triples} (${said})";
+}
+
+/// Every one-by-one write is refused whole on a held graph, and so are the SPARQL updates. `load_api::apply`
+/// refuses `clear` and `drop` on a held graph. The SPARQL engine does not go through it: CLEAR, DROP, COPY … TO and
+/// MOVE … TO call `Graph::clear` and `Graph::drop` themselves (update.gcl), and the graph that `Graph::clear` puts in
+/// place is a new one, open. Without a check of its own, a SPARQL update would write into a held graph.
+@test
+fn test_a_sparql_copy_into_a_held_graph_is_refused() {
+    var graph = "fs_held_copy";
+    held_large_hold(graph);
+    drop_graph("fs_source");
+    ingest("fs_source", ["<e:x> <e:p> \"gamma\" ."]);
+    var left = held_large_sparql(graph, "COPY <urn:graph:fs_source> TO <urn:graph:${graph}>");
+    println("COPY into a held graph: ${left}");
+    drop_graph(graph);
+    drop_graph("fs_source");
+    Assert::equals(left, "");
+}
+
+@test
+fn test_a_sparql_move_into_a_held_graph_is_refused() {
+    var graph = "fs_held_move";
+    held_large_hold(graph);
+    drop_graph("fs_source");
+    ingest("fs_source", ["<e:x> <e:p> \"gamma\" ."]);
+    var left = held_large_sparql(graph, "MOVE <urn:graph:fs_source> TO <urn:graph:${graph}>");
+    println("MOVE into a held graph: ${left}");
+    drop_graph(graph);
+    drop_graph("fs_source");
+    Assert::equals(left, "");
+}
+
+@test
+fn test_a_sparql_clear_then_insert_in_a_held_graph_is_refused() {
+    var graph = "fs_held_clear";
+    held_large_hold(graph);
+    var left = held_large_sparql(graph, "CLEAR GRAPH <urn:graph:${graph}> ; INSERT DATA { GRAPH <urn:graph:${graph}> { <e:n> <e:p> \"new\" } }");
+    println("CLEAR then INSERT DATA in a held graph: ${left}");
+    drop_graph(graph);
+    Assert::equals(left, "");
+}
+
+@test
+fn test_a_sparql_drop_of_a_held_graph_is_refused() {
+    var graph = "fs_held_drop";
+    held_large_hold(graph);
+    var left = held_large_sparql(graph, "DROP GRAPH <urn:graph:${graph}>");
+    println("DROP of a held graph: ${left}");
+    drop_graph(graph);
+    Assert::equals(left, "");
+}
+
+/// The other SPARQL writes into a held graph are refused as well (INSERT DATA, DELETE DATA, ADD, WITH … DELETE,
+/// DELETE WHERE): the graph keeps its triples, and stays held.
+@test
+fn test_the_other_sparql_writes_into_a_held_graph_are_refused() {
+    var graph = "fs_held_others";
+    held_large_hold(graph);
+    drop_graph("fs_source");
+    ingest("fs_source", ["<e:x> <e:p> \"gamma\" ."]);
+    Assert::equals(held_large_sparql(graph, "INSERT DATA { GRAPH <urn:graph:${graph}> { <e:n> <e:p> \"new\" } }"), "");
+    Assert::equals(held_large_sparql(graph, "DELETE DATA { GRAPH <urn:graph:${graph}> { <e:a> <e:p> \"alpha\" } }"), "");
+    Assert::equals(held_large_sparql(graph, "ADD <urn:graph:fs_source> TO <urn:graph:${graph}>"), "");
+    Assert::equals(held_large_sparql(graph, "WITH <urn:graph:${graph}> DELETE { ?s ?p ?o } WHERE { ?s ?p ?o }"), "");
+    Assert::equals(held_large_sparql(graph, "DELETE WHERE { GRAPH <urn:graph:${graph}> { ?s ?p ?o } }"), "");
+    Assert::equals(stats(graph)!!.triples, 3);
+    Assert::equals(stats(graph)!!.closed, 77);
+    drop_graph(graph);
+    drop_graph("fs_source");
+}
+
+/// Two loaders on one graph: the first that ends does not release the graph while the other runs. A release that
+/// opens whoever holds the graph would let the graph of a loader that is still proving or loading take writes again,
+/// and nothing would tell that loader.
+@test
+fn test_a_loader_that_ends_does_not_release_the_graph_another_loader_holds() {
+    var graph = "fs_two";
+    drop_graph(graph);
+    ingest(graph, ["<e:a> <e:p> \"alpha\" ."]);
+    // (A hold belongs to the launch that set it. Loader 2 is refused when it asks for the hold, and what it does in
+    // its `finally` releases nothing.)
+    Assert::isTrue(bulk_hold(graph, 1, 11, 60, false));
+    var second = "";
+    try {
+        bulk_hold(graph, 2, 22, 60, false);
+    } catch (ex) {
+        second = ex.message ?? "error";
+    }
+    Assert::isTrue(second.contains("held by another loader") && second.contains("sorted set 1"));
+    // the same sorted set under another launch is another loader too
+    var same = "";
+    try {
+        bulk_hold(graph, 1, 12, 60, false);
+    } catch (ex) {
+        same = ex.message ?? "error";
+    }
+    Assert::isTrue(same.contains("held by another loader"));
+    // loader 2 ends, and releases in its `finally`: nothing is opened
+    Assert::isFalse(bulk_release(graph, 2, 22));
+    Assert::isFalse(bulk_release(graph, 1, 12));
+    var held = stats(graph)!!.closed;
+    var written = true;
+    try {
+        ingest(graph, ["<e:b> <e:p> \"beta\" ."]);
+    } catch {
+        written = false;
+    }
+    println("after the second loader ended: held=${held}, a write passed: ${written}");
+    Assert::isFalse(written);
+    Assert::equals(held, 1);
+    // loader 1 ends: it releases its own hold, once
+    Assert::isTrue(bulk_release(graph, 1, 11));
+    Assert::isFalse(bulk_release(graph, 1, 11));
+    Assert::equals(stats(graph)!!.closed, 0);
+    drop_graph(graph);
+}
+
+/// A held graph is not renamed under its loader. If `rename_graph` did not ask whether the graph is held, the
+/// graph would go on under another name, still held, and the loader that holds it could not release it: `bulk_open`
+/// of the old name would return false.
+@test
+fn test_a_held_graph_is_not_renamed_under_its_loader() {
+    var graph = "fs_renamed";
+    held_large_hold(graph);
+    drop_graph("fs_renamed_elsewhere");
+    var renamed = false;
+    try {
+        renamed = rename_graph(graph, "fs_renamed_elsewhere");
+    } catch {
+        renamed = false;
+    }
+    var opened = bulk_open(graph);
+    var left = stats("fs_renamed_elsewhere")?.closed ?? 0;
+    println("renamed: ${renamed}, opened by its loader: ${opened}, still held under the new name: ${left}");
+    drop_graph(graph);
+    drop_graph("fs_renamed_elsewhere");
+    Assert::isFalse(renamed);
+}
+
+/// What a graph should say of itself after any sequence of writes.
+fn held_large_consistent(g: Graph, where: String) {
+    var queued = 0;
+    for (_, queue in g.pending) {
+        queued = queued + queue.size();
+    }
+    var values = 0;
+    var out = 0;
+    var filed = 0;
+    for (_, n in g.by_seq!!) {
+        var r = n.resolve();
+        values = values + r.value_count();
+        out = out + r.out_count();
+        filed = filed + r.in_count();
+    }
+    if (g.values != values || g.links != out || g.triples != values + out || g.waiting() != queued || g.tidied != filed || filed + queued != out) {
+        throw "${where}: counters values=${g.values} links=${g.links} triples=${g.triples} waiting=${g.waiting()} tidied=${g.tidied}; held values=${values} out=${out} in=${filed} queued=${queued}";
+    }
+}
+
+/// Counters after interleaved sequences of adds, removals and tidyings, small districts and small thresholds.
+@test
+fn test_the_counters_stay_right_after_random_adds_removals_and_tidyings() {
+    var rng = Random { seed: 20261116 };
+    for (var round = 0; round < 12; round++) {
+        var graph = "fs_counters_${round}";
+        drop_graph(graph);
+        var g = Graph::get_or_create(graph, rng.uniform(0, 4), 256, null, rng.uniform(1, 6)).resolve();
+        g.loading = rng.uniform(0, 2) == 0;
+        var held = Map<String, bool> {};
+        for (var step = 0; step < 600; step++) {
+            var s = "<e:s${rng.uniform(0, 9)}>";
+            var p = "<e:p${rng.uniform(0, 3)}>";
+            var o = "<e:s${rng.uniform(0, 9)}>";
+            if (rng.uniform(0, 4) == 0) {
+                o = "\"v${rng.uniform(0, 4)}\"";
+            }
+            var key = "${s} ${p} ${o}";
+            var what = rng.uniform(0, 10);
+            if (what < 5) {
+                Assert::equals(g.add(s, p, o), held.get(key) == null);
+                held.set(key, true);
+            } else if (what < 8) {
+                Assert::equals(g.remove(s, p, o), held.get(key) != null);
+                if (held.get(key) != null) {
+                    held.remove(key);
+                }
+            } else if (what < 9) {
+                g.tidy_next();
+            } else {
+                g.settle(3);
+            }
+            held_large_consistent(g, "round ${round}, step ${step}");
+            Assert::equals(g.triples, held.size());
+        }
+        // every triple is read from its subject and from its object, queued or filed
+        for (key, _ in held) {
+            var parts = key.split(' ');
+            Assert::equals(match(graph, parts[0], parts[1], parts[2], 0, 10).rows.size(), 1);
+            Assert::equals(match(graph, null, parts[1], parts[2], 0, 1000).rows.size() > 0, true);
+        }
+        Assert::equals(match(graph, null, null, null, 0, 100000).rows.size(), held.size());
+        while (g.tidy_next() > 0) {
+        }
+        held_large_consistent(g, "round ${round}, tidied");
+        Assert::equals(g.waiting(), 0);
+        drop_graph(graph);
+    }
+}
+
+fn held_large_array(one: String): Array<String> {
+    var all = Array<String> {};
+    all.add(one);
+    return all;
+}
+
+/// What one way of writing says on the held graph `graph`: the refusal, or "" when it went through.
+fn held_large_tried(graph: String, way: String): String {
+    var line = "<e:n> <e:p> \"new\" .";
+    var held = "<e:a> <e:p> \"alpha\" .";
+    var iri = "<urn:graph:${graph}>";
+    try {
+        if (way == "ingest") {
+            ingest(graph, held_large_array(line));
+        } else if (way == "import_file") {
+            import_file(graph, "automate/t_bulk/fs_lines");
+        } else if (way == "import_document") {
+            import_document(graph, "automate/t_bulk/fs_lines", "d1");
+        } else if (way == "remove_triples") {
+            remove_triples(graph, held_large_array(held));
+        } else if (way == "apply add" || way == "apply remove" || way == "apply clear" || way == "apply drop") {
+            apply(held_large_array(way.slice(6, way.size())), held_large_array(graph), held_large_array(held));
+        } else if (way == "clear_graph") {
+            clear_graph(graph);
+        } else if (way == "rename_graph") {
+            rename_graph(graph, "${graph}_elsewhere");
+        } else if (way == "begin_load") {
+            begin_load(graph);
+        } else if (way == "end_load") {
+            end_load(graph);
+        } else if (way == "set_recent_max") {
+            set_recent_max(graph, 10);
+        } else if (way == "Graph.add") {
+            Graph::by_name(graph)!!.resolve().add("<e:n>", "<e:p>", "\"new\"");
+        } else if (way == "Graph.remove") {
+            Graph::by_name(graph)!!.resolve().remove("<e:a>", "<e:p>", "\"alpha\"");
+        } else if (way == "Graph::clear") {
+            Graph::clear(graph);
+        } else if (way == "Graph::drop") {
+            Graph::drop(graph);
+        } else if (way == "Graph::rename") {
+            Graph::rename(graph, "${graph}_elsewhere");
+        } else if (way == "INSERT DATA") {
+            update("INSERT DATA { GRAPH ${iri} { <e:n> <e:p> \"new\" } }", false, "fs", null, null);
+        } else if (way == "DELETE DATA") {
+            update("DELETE DATA { GRAPH ${iri} { <e:a> <e:p> \"alpha\" } }", false, "fs", null, null);
+        } else if (way == "DELETE WHERE") {
+            update("DELETE WHERE { GRAPH ${iri} { ?s ?p ?o } }", false, "fs", null, null);
+        } else if (way == "DELETE INSERT WHERE") {
+            update("WITH ${iri} DELETE { ?s <e:p> ?o } INSERT { ?s <e:r> ?o } WHERE { ?s <e:p> ?o }", false, "fs", null, null);
+        } else if (way == "INSERT WHERE") {
+            update("INSERT { GRAPH ${iri} { ?s <e:r> ?o } } WHERE { GRAPH <urn:graph:fs_source> { ?s ?p ?o } }", false, "fs", null, null);
+        } else if (way == "LOAD-less CLEAR") {
+            update("CLEAR GRAPH ${iri}", false, "fs", null, null);
+        } else if (way == "CLEAR SILENT") {
+            update("CLEAR SILENT GRAPH ${iri}", false, "fs", null, null);
+        } else if (way == "DROP") {
+            update("DROP GRAPH ${iri}", false, "fs", null, null);
+        } else if (way == "DROP SILENT") {
+            update("DROP SILENT GRAPH ${iri}", false, "fs", null, null);
+        } else if (way == "CLEAR ALL") {
+            update("CLEAR ALL", false, "fs", null, null);
+        } else if (way == "DROP ALL") {
+            update("DROP ALL", false, "fs", null, null);
+        } else if (way == "CLEAR NAMED") {
+            update("CLEAR NAMED", false, "fs", null, null);
+        } else if (way == "DROP NAMED") {
+            update("DROP NAMED", false, "fs", null, null);
+        } else if (way == "ADD TO") {
+            update("ADD <urn:graph:fs_source> TO ${iri}", false, "fs", null, null);
+        } else if (way == "COPY TO") {
+            update("COPY <urn:graph:fs_source> TO ${iri}", false, "fs", null, null);
+        } else if (way == "MOVE TO") {
+            update("MOVE <urn:graph:fs_source> TO ${iri}", false, "fs", null, null);
+        } else if (way == "MOVE FROM") {
+            update("MOVE ${iri} TO <urn:graph:fs_target>", false, "fs", null, null);
+        } else {
+            throw "unknown way: ${way}";
+        }
+    } catch (ex) {
+        return ex.message ?? "error";
+    }
+    return "";
+}
+
+/// Every way to write, on a held graph. The inventory: the functions exposed
+/// by `src/api` that change a graph, the methods of the model, and the operations of the SPARQL engine. Each is
+/// refused with the reason, and the graph is after each as it was: same triples, same name, still held.
+/// What stays allowed on a held graph is tried too: reads, the tidying, and the operator's entry point.
+@test
+fn test_every_way_to_write_is_refused_on_a_held_graph() {
+    var graph = "fs_inventory";
+    put("fs_lines", ["<e:n> <e:p> \"new\" ."]);
+    var ways = ["ingest", "import_file", "import_document", "remove_triples", "apply add", "apply remove", "apply clear", "apply drop",
+        "clear_graph", "rename_graph", "begin_load", "end_load", "set_recent_max",
+        "Graph.add", "Graph.remove", "Graph::clear", "Graph::drop", "Graph::rename",
+        "INSERT DATA", "DELETE DATA", "DELETE WHERE", "DELETE INSERT WHERE", "INSERT WHERE", "LOAD-less CLEAR", "CLEAR SILENT", "DROP", "DROP SILENT",
+        "CLEAR ALL", "DROP ALL", "CLEAR NAMED", "DROP NAMED", "ADD TO", "COPY TO", "MOVE TO", "MOVE FROM"];
+    for (_, way in ways) {
+        held_large_hold(graph);
+        drop_graph("fs_source");
+        drop_graph("fs_target");
+        drop_graph("${graph}_elsewhere");
+        ingest("fs_source", ["<e:x> <e:p> \"gamma\" ."]);
+        var said = held_large_tried(graph, way);
+        if (!said.contains("closed to writes") || !said.contains("sorted set 77")) {
+            throw "${way} on a held graph: ${said}";
+        }
+        var left = stats(graph);
+        if (left == null || left.closed != 77 || left.triples != 3 || stats("${graph}_elsewhere") != null) {
+            throw "${way} was refused but changed the held graph";
+        }
+        Assert::equals(match(graph, "<e:a>", null, null, 0, 10).rows.size(), 2);
+    }
+    // allowed: reads, the background tidying, the settings read back, and the removal by hand
+    Assert::equals(match(graph, null, null, "<e:b>", 0, 10).rows.size(), 1);
+    Assert::equals(tidy(graph), 1);
+    settle(graph);
+    Assert::equals(create_graph(graph, 0, 256, null, null).closed, 77);
+    Assert::equals(stats(graph)!!.triples, 3);
+    Assert::isTrue(drop_graph(graph));
+    Assert::isTrue(stats(graph) == null);
+    drop_graph("fs_source");
+    drop_graph("fs_target");
+}
+
+/// Adding to a subject with very many literals or links does not read its lists for each triple: the value
+/// index, and the incoming side of the object, are asked first. This test checks that the responses stay right on
+/// every path: a new literal, a duplicate, a literal removed (its ghost stays in the index) then added again, a
+/// link new and duplicate, with the queue empty and not empty. (The time is printed, never asserted.)
+@test
+fn test_writes_on_a_subject_with_many_values_and_links_stay_right() {
+    var graph = "fs_hub";
+    drop_graph(graph);
+    var g = Graph::get_or_create(graph, 0, 256, null, 2000000).resolve();
+    for (var i = 0; i < 3000; i++) {
+        Assert::isTrue(g.add("<e:hub>", "<e:v>", "\"v${i}\""));
+        Assert::isTrue(g.add("<e:hub>", "<e:l>", "<e:o${i}>"));
+    }
+    while (g.tidy_next() > 0) {
+    }
+    var t0 = time::now();
+    for (var i = 0; i < 400; i++) {
+        Assert::isTrue(g.add("<e:hub>", "<e:v>", "\"n${i}\""));
+        Assert::isFalse(g.add("<e:hub>", "<e:v>", "\"n${i}\""));
+        Assert::isFalse(g.add("<e:hub>", "<e:v>", "\"v${i}\""));
+    }
+    println("large subject, 400 literals added to a subject of 3 000, each tried three times: ${time::now() - t0}");
+    Assert::equals(g.values, 3400);
+    // a literal removed leaves a ghost in the index: added again, it is stored once
+    Assert::isTrue(g.remove("<e:hub>", "<e:v>", "\"v7\""));
+    Assert::isFalse(g.remove("<e:hub>", "<e:v>", "\"v7\""));
+    Assert::isFalse(g.remove("<e:hub>", "<e:v>", "\"never\""));
+    Assert::isTrue(g.add("<e:hub>", "<e:v>", "\"v7\""));
+    Assert::isFalse(g.add("<e:hub>", "<e:v>", "\"v7\""));
+    Assert::equals(match(graph, null, "<e:v>", "\"v7\"", 0, 10).rows.size(), 1);
+    Assert::equals(g.values, 3400);
+    // the same literal under another predicate, and on another subject, is another triple
+    Assert::isTrue(g.add("<e:hub>", "<e:w>", "\"v8\""));
+    Assert::isTrue(g.add("<e:other>", "<e:v>", "\"v8\""));
+    Assert::isFalse(g.add("<e:hub>", "<e:v>", "\"v8\""));
+    // links, nothing waiting: the incoming side of the object answers
+    Assert::equals(g.waiting(), 0);
+    Assert::isFalse(g.add("<e:hub>", "<e:l>", "<e:o5>"));
+    Assert::isTrue(g.add("<e:hub>", "<e:m>", "<e:o5>"));
+    // links, something waiting: the list of the subject answers
+    Assert::equals(g.waiting(), 1);
+    Assert::isFalse(g.add("<e:hub>", "<e:m>", "<e:o5>"));
+    Assert::isFalse(g.add("<e:hub>", "<e:l>", "<e:o6>"));
+    Assert::isTrue(g.add("<e:hub>", "<e:l>", "<e:new>"));
+    Assert::isFalse(g.add("<e:hub>", "<e:l>", "<e:new>"));
+    while (g.tidy_next() > 0) {
+    }
+    Assert::isFalse(g.add("<e:hub>", "<e:l>", "<e:new>"));
+    Assert::isTrue(g.remove("<e:hub>", "<e:l>", "<e:new>"));
+    Assert::isTrue(g.add("<e:hub>", "<e:l>", "<e:new>"));
+    Assert::equals(g.links, 3002);
+    held_large_consistent(g, "hub");
+    Assert::equals(match(graph, "<e:hub>", null, null, 0, 100000).rows.size(), g.triples - 1);
+    drop_graph(graph);
+}
+
+/// A subject with `n` literals and `n` links, and a few small neighbours.
+fn held_large_hub(graph: String, n: int, threshold: int): Graph {
+    drop_graph(graph);
+    var g = Graph::get_or_create(graph, threshold, 256, null, 2000000).resolve();
+    for (var i = 0; i < n; i++) {
+        g.add("<e:hub>", "<e:v${i % 3}>", "\"v${i}\"");
+        g.add("<e:hub>", "<e:l${i % 3}>", "<e:o${i}>");
+        g.add("<e:o${i}>", "<e:back>", "<e:hub>");
+    }
+    g.add("<e:hub>", "<e:once>", "\"alone\"");
+    g.add("<e:hub>", "<e:single>", "<e:o1>");
+    return g;
+}
+
+fn held_large_same(a: String, b: String, where: String) {
+    var sa = stats(a)!!;
+    var sb = stats(b)!!;
+    if (sa.triples != sb.triples || sa.values != sb.values || sa.links != sb.links || sa.ghosts != sb.ghosts || sa.pending != sb.pending || sa.tidied != sb.tidied || sa.edited != sb.edited) {
+        throw "${where}: one by one triples=${sa.triples} values=${sa.values} links=${sa.links} ghosts=${sa.ghosts} pending=${sa.pending} tidied=${sa.tidied}; grouped triples=${sb.triples} values=${sb.values} links=${sb.links} ghosts=${sb.ghosts} pending=${sb.pending} tidied=${sb.tidied}";
+    }
+    var ra = match(a, null, null, null, 0, 100000).rows;
+    var rb = match(b, null, null, null, 0, 100000).rows;
+    Assert::equals(ra.size(), rb.size());
+    for (i, row in ra) {
+        // the order of what stays is kept
+        if (row.s != rb[i].s || row.p != rb[i].p || row.o != rb[i].o) {
+            throw "${where}: row ${i} differs: ${row.s} ${row.p} ${row.o} / ${rb[i].s} ${rb[i].p} ${rb[i].o}";
+        }
+    }
+    Assert::equals((Graph::by_name(a)!!.resolve().edits?.size() ?? 0), (Graph::by_name(b)!!.resolve().edits?.size() ?? 0));
+}
+
+/// Many values, the grouped removal. The same triples are removed one by one from one graph, and through
+/// `remove_grouped` from its twin: counters, ghosts of the indexes, incoming sides, list of edits and what is left,
+/// in its order, are the same. Tried with links kept in the resource and in a list of their own, tidied or queued,
+/// with triples asked twice, absent, of an unknown predicate, and with a small subject in the middle.
+@test
+fn test_a_grouped_removal_leaves_what_removals_one_by_one_leave() {
+    for (_, threshold in [0, 100000]) {
+        for (_, tidied in [true, false]) {
+            var a = held_large_hub("fs_one_by_one", 300, threshold);
+            var b = held_large_hub("fs_grouped", 300, threshold);
+            if (tidied) {
+                while (a.tidy_next() > 0) {
+                }
+                while (b.tidy_next() > 0) {
+                }
+            }
+            var gone = Array<TripleRow> {};
+            for (var i = 0; i < 300; i = i + 7) {
+                gone.add(TripleRow { g: "", s: "<e:hub>", p: "<e:v${i % 3}>", o: "\"v${i}\"" });
+                gone.add(TripleRow { g: "", s: "<e:hub>", p: "<e:l${i % 3}>", o: "<e:o${i}>" });
+            }
+            // every literal of one predicate, so that the predicate is no longer used; a triple asked twice;
+            // absent ones; a small subject between two triples of the large one
+            for (var i = 1; i < 300; i = i + 3) {
+                gone.add(TripleRow { g: "", s: "<e:hub>", p: "<e:v1>", o: "\"v${i}\"" });
+            }
+            gone.add(TripleRow { g: "", s: "<e:hub>", p: "<e:once>", o: "\"alone\"" });
+            gone.add(TripleRow { g: "", s: "<e:hub>", p: "<e:single>", o: "<e:o1>" });
+            gone.add(TripleRow { g: "", s: "<e:hub>", p: "<e:v0>", o: "\"v0\"" });
+            gone.add(TripleRow { g: "", s: "<e:hub>", p: "<e:v0>", o: "\"never\"" });
+            gone.add(TripleRow { g: "", s: "<e:hub>", p: "<e:unknown>", o: "\"v3\"" });
+            gone.add(TripleRow { g: "", s: "<e:hub>", p: "<e:l0>", o: "<e:nowhere>" });
+            gone.add(TripleRow { g: "", s: "<e:hub>", p: "<e:v2>", o: "\"v3\"" });
+            gone.add(TripleRow { g: "", s: "<e:o5>", p: "<e:back>", o: "<e:hub>" });
+            gone.add(TripleRow { g: "", s: "<e:hub>", p: "<e:l2>", o: "<e:o5>" });
+            gone.add(TripleRow { g: "", s: "<e:nobody>", p: "<e:v0>", o: "\"v0\"" });
+            var batch = Removals::new();
+            for (_, row in gone) {
+                a.remove(row.s, row.p, row.o);
+                b.remove_grouped(row.s, row.p, row.o, batch, null);
+            }
+            batch.flush(null);
+            Assert::equals(batch.flush(null), 0);
+            held_large_same("fs_one_by_one", "fs_grouped", "threshold ${threshold}, tidied ${tidied}");
+            held_large_consistent(b, "grouped, threshold ${threshold}, tidied ${tidied}");
+            // the indexes answer the same after the removals, and after the triples come back
+            Assert::equals(match("fs_grouped", null, "<e:v1>", null, 0, 1000).rows.size(), 0);
+            Assert::equals(match("fs_grouped", null, "<e:once>", null, 0, 10).rows.size(), 0);
+            Assert::equals(match("fs_grouped", null, "<e:v0>", "\"v0\"", 0, 10).rows.size(), 0);
+            Assert::equals(match("fs_grouped", null, null, "<e:o7>", 0, 10).rows.size(), 0);
+            var cache = SubjectCache::new();
+            for (_, row in gone) {
+                Assert::equals(a.add(row.s, row.p, row.o), b.add_within(row.s, row.p, row.o, cache, null));
+            }
+            held_large_same("fs_one_by_one", "fs_grouped", "added again, threshold ${threshold}, tidied ${tidied}");
+            held_large_consistent(b, "added again");
+            Assert::equals(match("fs_grouped", null, "<e:v1>", null, 0, 1000).rows.size(), 100);
+            // (two subjects: the large one, and <e:nobody>, whose absent triple was added too)
+            Assert::equals(match("fs_grouped", null, "<e:v0>", "\"v0\"", 0, 10).rows.size(), 2);
+            Assert::equals(match("fs_one_by_one", null, "<e:v0>", "\"v0\"", 0, 10).rows.size(), 2);
+        }
+    }
+    drop_graph("fs_one_by_one");
+    drop_graph("fs_grouped");
+}
+
+/// Many values, the cache of the subject read in two steps. With a cache, a triple is told new or duplicate as without:
+/// new literals and links, duplicates of what was stored before and of what the same update just added, a
+/// predicate the subject did not use, another subject in the middle.
+@test
+fn test_an_add_with_the_cache_answers_as_an_add_without() {
+    var a = held_large_hub("fs_without_cache", 200, 0);
+    var b = held_large_hub("fs_with_cache", 200, 0);
+    var cache = SubjectCache::new();
+    var rng = Random { seed: 74 };
+    for (var step = 0; step < 1500; step++) {
+        var s = "<e:hub>";
+        if (rng.uniform(0, 10) == 0) {
+            s = "<e:o${rng.uniform(0, 5)}>";
+        }
+        var p = "<e:v${rng.uniform(0, 5)}>";
+        var o = "\"v${rng.uniform(0, 400)}\"";
+        if (rng.uniform(0, 2) == 0) {
+            p = "<e:l${rng.uniform(0, 5)}>";
+            o = "<e:o${rng.uniform(0, 400)}>";
+        }
+        Assert::equals(a.add(s, p, o), b.add_within(s, p, o, cache, null));
+    }
+    held_large_same("fs_without_cache", "fs_with_cache", "random adds");
+    held_large_consistent(b, "with the cache");
+    drop_graph("fs_without_cache");
+    drop_graph("fs_with_cache");
+}
+
+/// Many values, the clock. A request past its deadline is stopped while the lists of a large subject are read, by an add
+/// as by a grouped removal: the model reads the clock it is given.
+@test
+fn test_the_clock_of_the_request_is_read_while_a_long_list_is_read() {
+    var g = held_large_hub("fs_clock", 40000, 0);
+    var late = Clock::until(time::now() - 1s);
+    var stopped = 0;
+    try {
+        g.add_within("<e:hub>", "<e:v0>", "\"v3\"", SubjectCache::new(), late);
+    } catch (ex) {
+        if ((ex.message ?? "").contains("deadline exceeded")) {
+            stopped = stopped + 1;
+        }
+    }
+    try {
+        var batch = Removals::new();
+        g.remove_grouped("<e:hub>", "<e:v0>", "\"v3\"", batch, late);
+        batch.flush(late);
+    } catch (ex) {
+        if ((ex.message ?? "").contains("deadline exceeded")) {
+            stopped = stopped + 1;
+        }
+    }
+    try {
+        g.add_within("<e:hub>", "<e:v0>", "\"v3\"", null, late);
+    } catch (ex) {
+        if ((ex.message ?? "").contains("deadline exceeded")) {
+            stopped = stopped + 1;
+        }
+    }
+    drop_graph("fs_clock");
+    Assert::equals(stopped, 3);
+}
+
+/// Many values, the other end of a link. Links removed from an object with very many incoming links, each from another
+/// subject: with a batch, the incoming links of the object are read once. What is left is what removals one by
+/// one leave, filed or still queued.
+@test
+fn test_links_removed_from_a_much_linked_object_leave_what_removals_one_by_one_leave() {
+    for (_, tidied in [true, false]) {
+        for (_, name in ["fs_target_single", "fs_target_grouped"]) {
+            drop_graph(name);
+            var g = Graph::get_or_create(name, 0, 256, null, 2000000).resolve();
+            for (var i = 0; i < 3000; i++) {
+                g.add("<e:s${i}>", "<e:to${i % 2}>", "<e:target>");
+            }
+            if (tidied) {
+                while (g.tidy_next() > 0) {
+                }
+                // a few more, queued
+                for (var i = 3000; i < 3050; i++) {
+                    g.add("<e:s${i}>", "<e:to0>", "<e:target>");
+                }
+            }
+        }
+        var a = Graph::by_name("fs_target_single")!!.resolve();
+        var b = Graph::by_name("fs_target_grouped")!!.resolve();
+        var batch = Removals::new();
+        for (var i = 0; i < 3050; i = i + 5) {
+            a.remove("<e:s${i}>", "<e:to${i % 2}>", "<e:target>");
+            b.remove_grouped("<e:s${i}>", "<e:to${i % 2}>", "<e:target>", batch, null);
+            // absent: the other predicate
+            a.remove("<e:s${i}>", "<e:to${(i + 1) % 2}>", "<e:target>");
+            b.remove_grouped("<e:s${i}>", "<e:to${(i + 1) % 2}>", "<e:target>", batch, null);
+        }
+        batch.flush(null);
+        while (a.tidy_next() > 0) {
+        }
+        while (b.tidy_next() > 0) {
+        }
+        held_large_same("fs_target_single", "fs_target_grouped", "incoming, tidied ${tidied}");
+        held_large_consistent(b, "incoming, grouped");
+        Assert::equals(match("fs_target_grouped", null, null, "<e:target>", 0, 100000).rows.size(), stats("fs_target_grouped")!!.links);
+        Assert::equals(match("fs_target_grouped", "<e:s5>", null, null, 0, 10).rows.size(), 0);
+        Assert::equals(match("fs_target_grouped", "<e:s6>", null, null, 0, 10).rows.size(), 1);
+    }
+    drop_graph("fs_target_single");
+    drop_graph("fs_target_grouped");
+}

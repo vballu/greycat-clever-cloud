@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Git hook: refuses a push if a pushed commit carries a secret, according to gitleaks.
+# Every commit the remote does not have yet is read, not only the tree of the tip: a secret added then removed by
+# commits that did not go through pre-commit (rebase, cherry-pick, --no-verify, a clone without hooks) would reach the
+# history of the remote. These commits run from the tip the remote knows to the pushed tip; for a new branch, or a
+# remote tip unknown here, they are all those that no known branch of this remote carries.
+# The changes are read by `git log -p` with `-m` (the content a merge adds), `--text` and `--no-textconv`: a file
+# marked binary or `-diff` in .gitattributes is read like any other, and `export-ignore` changes nothing.
+# The messages are read too: gitleaks reads only the changes, and a token pasted into the message of a commit or of an
+# annotated tag would get through. The messages of the same commits, and those of the pushed tags, go through
+# `gitleaks stdin`.
+# A tag is followed to the end of its chain: a tag of a tag carries a message too, and a tag on a blob or a tree would
+# make gitleaks read zero commits.
+# The message of every tag of the chain is read, and a chain that does not end on a commit is refused.
+# The `secrets` job of the continuous integration (scripts/ci/leak_scan.sh) runs the same two commands (checked by scripts/platform/test_continuous_integration.py).
+# Found values are never shown (--redact).
+# Where the workstation has the line patterns file of the guard (GUARD_PATTERNS, otherwise greycat/guard-patterns in
+# the user's configuration folder), which the continuous integration has not, the push first runs the guard
+# (tests/test_guard.py) on the checked-out tree; a failing guard refuses the push.
+set -euo pipefail
+command -v gitleaks >/dev/null || { echo "pre-push hook: gitleaks not found, push refused (install gitleaks)" >&2; exit 1; }
+# gitleaks reads its configuration from the scanned folder, or from these variables: it could allow a path or a whole
+# rule. The default rules only, as in the `secrets` job.
+unset GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
+if [ -e .gitleaks.toml ] || [ -L .gitleaks.toml ]; then
+  echo "pre-push hook: .gitleaks.toml would change the rules of gitleaks, push refused. Remove it." >&2
+  exit 1
+fi
+patterns="${GUARD_PATTERNS:-${XDG_CONFIG_HOME:-${HOME:-/nonexistent}/.config}/greycat/guard-patterns}"
+if [ -f tests/test_guard.py ] && { [ -n "${GUARD_PATTERNS:-}" ] || [ -f "$patterns" ]; }; then
+  command -v uv >/dev/null || { echo "pre-push hook: uv not found, the guard cannot run, push refused (install uv)" >&2; exit 1; }
+  # the hook reads the pushed references on its standard input: the guard must not take it
+  if ! uv run --with pytest==9.2.0 pytest -q -x tests/test_guard.py </dev/null >&2; then
+    echo "pre-push hook: the guard (tests/test_guard.py) fails, push refused. Fix what it names, then push again." >&2
+    exit 1
+  fi
+fi
+remote="$1"
+zero=0000000000000000000000000000000000000000
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ "$local_sha" = "$zero" ] && continue  # deleting a branch sends nothing
+  # the chain of tags, down to the object it points to at its end
+  obj="$local_sha" tags=""
+  while [ "$(git cat-file -t "$obj")" = tag ]; do
+    tags="$tags $obj"
+    obj="$(git cat-file -p "$obj" | sed -n '1s/^object //p')"
+  done
+  if [ "$(git cat-file -t "$obj" 2>/dev/null)" != commit ]; then
+    echo "pre-push hook: $local_ref does not point to a commit at the end of its chain of tags, push refused. Push only tags of commits." >&2
+    exit 1
+  fi
+  if [ "$remote_sha" = "$zero" ] || ! git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
+    range="$obj --not --remotes=$remote"
+  else
+    range="$remote_sha..$obj"
+  fi
+  if ! gitleaks git --log-opts="-m --text --no-textconv $range" --no-banner --redact --exit-code 1 >&2; then
+    echo "pre-push hook: a pushed commit to $remote_ref ($local_ref) may contain a secret, push refused. Remove the secret from the history (rebase), then push again." >&2
+    exit 1
+  fi
+  if ! { git log --format=%B $range; for tag in $tags; do git cat-file -p "$tag"; done; } \
+      | gitleaks stdin --no-banner --redact --exit-code 1 >&2; then
+    echo "pre-push hook: the message of a commit or tag pushed to $remote_ref ($local_ref) may contain a secret, push refused. Rewrite the message (rebase, or create the tag again), then push again." >&2
+    exit 1
+  fi
+done

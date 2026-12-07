@@ -1,0 +1,503 @@
+// Malformed numbers and long values in the SPARQL engine in GCL: a malformed integer is not a number, neither on the
+// fast path, nor kept by a filter, nor in a sum; `+1` after a predicate is a number and not a path; a long stored
+// value does not refuse the whole query; negative zero keeps its sign; `words_hold` has a ceiling and a deadline.
+// First one test per rule, whose comments say what goes wrong without it. Then the family of each rule, and its
+// other side (what must not change). The table of malformed
+// numbers, against each operand and through each operation: number_table_test.gcl, written by
+// tools/number_table.py.
+
+fn numbers_clean() {
+    for (_, name in graphs()) {
+        if (name == "default" || name.startsWith("<num:")) {
+            drop_graph(name);
+        }
+    }
+}
+
+/// The value of an expression, as TSV writes it; empty when it is an error.
+fn numbers_value(expr: String): String {
+    try {
+        var a = SpEngine::written_for("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT (${expr} AS ?x) {}", false, null, null, SpRights::of(null, null, null, null, false), 20, 0, SpWriter::TSV, SpWriter::NTRIPLES);
+        return a.split('\n')[2];
+    } catch (e) {
+        return "EXC ${e.message}";
+    }
+}
+
+/// The answer of a query in TSV, its rows separated by " | "; "EXC …" when the query is refused.
+fn numbers_tsv(query: String): String {
+    try {
+        var a = SpEngine::written_for("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ${query}", false, null, null, SpRights::of(null, null, null, null, false), 20, 0, SpWriter::TSV, SpWriter::NTRIPLES);
+        var cut = a.indexOf('\n');
+        return a.slice(cut + 1, a.size()).replace("\n", " | ");
+    } catch (e) {
+        return "EXC ${e.message}";
+    }
+}
+
+fn numbers_update(text: String): String {
+    try {
+        SpUpdater::run_within(text, false, "num", null, null, SpLimits::of(20, 0));
+        return "ok";
+    } catch (e) {
+        return "EXC ${e.message}";
+    }
+}
+
+// ---------------------------------------------------------------- a malformed integer is not computed on the fast path
+
+@test
+fn test_a_malformed_integer_is_not_a_number_on_the_fast_path() {
+    // `SpNum::packed` and `SpNum::fixed` (number.gcl) read a text without knowing whether it is that of an integer:
+    // `arith` and `compare` call them only after the form check (`number`, `SpNum::valid`). Otherwise
+    // `"1.5"^^xsd:integer` would be computed as soon as the other operand is a decimal, the operation a division, or a
+    // comparison. All these expressions must be errors, like `"1.5"^^xsd:integer + 1`.
+    var sum = numbers_value("\"1.5\"^^xsd:integer + 0.5");
+    var quotient = numbers_value("\"1.5\"^^xsd:integer / 2");
+    var above = numbers_value("\"1.5\"^^xsd:integer > 1");
+    var same = numbers_value("\"1.5\"^^xsd:integer = 1.5");
+    var byte = numbers_value("\"1.5\"^^xsd:byte * 2.0");
+    var dot = numbers_value("\"1.\"^^xsd:integer - 0.5");
+    println("malformed number: \"1.5\"^^xsd:integer + 0.5 => ${sum}; / 2 => ${quotient}; > 1 => ${above}; = 1.5 => ${same}; \"1.5\"^^xsd:byte * 2.0 => ${byte}; \"1.\"^^xsd:integer - 0.5 => ${dot}");
+    Assert::equals(sum, "");
+    Assert::equals(quotient, "");
+    Assert::equals(above, "");
+    Assert::equals(same, "");
+    Assert::equals(byte, "");
+    Assert::equals(dot, "");
+}
+
+@test
+fn test_a_stored_malformed_integer_is_not_kept_by_a_filter() {
+    // The same rule on a stored value: the filter `?o > 1` does not keep `"1.5"^^xsd:integer`, and a sort places it
+    // in the same way against a decimal and against a double.
+    numbers_clean();
+    var g = Loader::graph(Graph::DEFAULT);
+    g.add("<num:s>", "<num:p>", "\"1.5\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+    g.add("<num:s>", "<num:p>", "\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+    var kept = numbers_tsv("SELECT ?o { <num:s> <num:p> ?o FILTER(?o > 1.0) } ORDER BY STR(?o)");
+    println("malformed number: FILTER(?o > 1.0) keeps ${kept}");
+    numbers_clean();
+    Assert::equals(kept, "?o | \"3\"^^<http://www.w3.org/2001/XMLSchema#integer> | ");
+}
+
+// ---------------------------------------------------------------- `+1` after a predicate is read as a number
+
+@test
+fn test_a_number_written_with_a_plus_after_a_predicate() {
+    // After a predicate, the `+` of a positive number is not the "one or more" sign of a path: `<s> <p> +1` is not
+    // read `<s> <p>+ 1`. In the SPARQL grammar, `+1` is a single token (INTEGER_POSITIVE, the longest token wins).
+    // `INSERT DATA { <s> <p> +1 }` is accepted, and the pattern `?s <p> +3` looks for the term `+3`, as it does after
+    // a comma.
+    numbers_clean();
+    var first = numbers_update("INSERT DATA { <num:a> <num:p> +1 }");
+    var second = numbers_update("INSERT DATA { <num:b> <num:p> 3 . <num:c> <num:p> 0 , +3 }");
+    var found = numbers_tsv("SELECT ?s { ?s <num:p> +3 }");
+    println("signed number after a predicate: INSERT DATA { <a> <p> +1 } => ${first}; the pattern ?s <p> +3, when <b> carries 3 and <c> carries +3, returns ${found}");
+    numbers_clean();
+    Assert::equals(second, "ok");
+    Assert::equals(first, "ok");
+    Assert::equals(found, "?s | <num:c> | ");
+}
+
+// ---------------------------------------------------------------- a stored value of more than 1 MB does not refuse the whole query
+
+@test
+fn test_a_long_stored_value_does_not_refuse_the_whole_query() {
+    // The rule: a stored value of more than 1 MB is returned as it is when it is only read, and it is an error of the
+    // expression (a row without a value) when it is computed. That is what UCASE, STR, COALESCE, IF and ENCODE_FOR_URI
+    // do. MIN, MAX and SAMPLE, which only return a value read, follow it, and so do GROUP_CONCAT, CONCAT and REPLACE,
+    // which check while building their value (`limits.room`) before the check in `grouped`. A single value of 2 MB in
+    // a graph does not make `SELECT (MIN(?o) AS ?m) { ?s ?p ?o }` fail.
+    numbers_clean();
+    var g = Loader::graph(Graph::DEFAULT);
+    var b = Buffer {};
+    for (var i = 0; i < 262144; i++) {
+        b.add("abcdefgh");
+    }
+    g.add("<num:s>", "<num:p>", "\"${b.toString()}\"");
+    g.add("<num:s>", "<num:p>", "\"short\"");
+    g.add("<num:t>", "<num:p>", "\"bacon\"");
+    var min = numbers_tsv("SELECT (STRLEN(STR(MIN(?o))) AS ?m) (COUNT(*) AS ?n) { ?s <num:p> ?o }");
+    var sample = numbers_tsv("SELECT ?s (COUNT(*) AS ?n) (STRLEN(STR(SAMPLE(?o))) AS ?m) { ?s <num:p> ?o } GROUP BY ?s ORDER BY ?s");
+    var joined = numbers_tsv("SELECT ?s (STRLEN(GROUP_CONCAT(?o)) AS ?m) { ?s <num:p> ?o } GROUP BY ?s ORDER BY ?s");
+    var concat = numbers_tsv("SELECT ?s (STRLEN(CONCAT(?o, \"x\")) AS ?m) { ?s <num:p> ?o } ORDER BY ?s ?m");
+    var replaced = numbers_tsv("SELECT ?s (STRLEN(REPLACE(?o, \"c\", \"C\")) AS ?m) { ?s <num:p> ?o } ORDER BY ?s ?m");
+    var filtered = numbers_tsv("SELECT ?o { ?s <num:p> ?o FILTER(CONCAT(?o, \"x\") = \"shortx\") }");
+    var upper = numbers_tsv("SELECT ?s (STRLEN(UCASE(?o)) AS ?m) { ?s <num:p> ?o } ORDER BY ?s ?m");
+    println("long stored value: MIN => ${min}; SAMPLE => ${sample}; GROUP_CONCAT => ${joined}; CONCAT => ${concat}; REPLACE => ${replaced}; FILTER(CONCAT) => ${filtered}; UCASE => ${upper}");
+    numbers_clean();
+    // for comparison, UCASE returns a row without a value for the long value, and answers for the others
+    Assert::isFalse(upper.startsWith("EXC"));
+    Assert::isFalse(min.startsWith("EXC"));
+    Assert::isFalse(sample.startsWith("EXC"));
+    Assert::isFalse(joined.startsWith("EXC"));
+    Assert::isFalse(concat.startsWith("EXC"));
+    Assert::isFalse(replaced.startsWith("EXC"));
+    Assert::equals(filtered, "?o | \"short\" | ");
+}
+
+// ---------------------------------------------------------------- the negative zero of a float written without a dot or exponent
+
+@test
+fn test_negative_zero_written_without_a_dot_keeps_its_sign() {
+    // `"-0"^^xsd:double` and `"-0"^^xsd:float` are valid spellings of negative zero (XML Schema). `valued` does not
+    // read them through `float::parse` alone, which returns positive zero for a text without a dot or an exponent:
+    // `1e0 / "-0"^^xsd:double` returns `-INF`, as `1e0 / "-0.0"^^xsd:double` and `1e0 / -0e0` do.
+    var plain = numbers_value("1e0 / \"-0\"^^xsd:double");
+    var single = numbers_value("\"1\"^^xsd:float / \"-0\"^^xsd:float");
+    var cast = numbers_value("1e0 / xsd:double(\"-0\")");
+    var dotted = numbers_value("1e0 / \"-0.0\"^^xsd:double");
+    println("negative zero: 1e0 / \"-0\"^^xsd:double => ${plain}; as xsd:float => ${single}; 1e0 / xsd:double(\"-0\") => ${cast}; 1e0 / \"-0.0\"^^xsd:double => ${dotted}");
+    Assert::equals(dotted, "\"-INF\"^^<http://www.w3.org/2001/XMLSchema#double>");
+    Assert::equals(plain, "\"-INF\"^^<http://www.w3.org/2001/XMLSchema#double>");
+    Assert::equals(single, "\"-INF\"^^<http://www.w3.org/2001/XMLSchema#float>");
+    Assert::equals(cast, "\"-INF\"^^<http://www.w3.org/2001/XMLSchema#double>");
+}
+
+// ================================================================ the families of each rule
+
+fn numbers_xsd(kind: String, text: String): String {
+    return "\"${text}\"^^<http://www.w3.org/2001/XMLSchema#${kind}>";
+}
+
+/// Malformed numbers of each type: none has the form of its type.
+fn numbers_bad(): Array<String> {
+    var out = Array<String> {};
+    for (_, pair in [
+        ["integer", "1.5"], ["integer", "1."], ["integer", "1e2"], ["integer", "+-5"], ["integer", "abc"], ["byte", "1.5"], ["long", "++7"],
+        ["decimal", "1e2"], ["decimal", "+-5.0"], ["decimal", "1.2.3"], ["double", "+-5e0"], ["double", "1e"], ["double", "+-INF"],
+        ["double", "+NaN"], ["float", "+-5"], ["float", "abc"],
+    ]) {
+        out.add(numbers_xsd(pair[0], pair[1]));
+    }
+    return out;
+}
+
+/// Well-formed numbers, one per computation path: two integers, two decimals, one double, one xsd:float.
+fn numbers_good(): Array<String> {
+    var out = Array<String> {};
+    for (_, pair in [["integer", "3"], ["integer", "99999999999999999999"], ["decimal", "2.5"], ["decimal", "99999999999999999.9"], ["double", "4.5E0"], ["float", "1.5"]]) {
+        out.add(numbers_xsd(pair[0], pair[1]));
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------- the family of malformed integers, on stored values
+
+@test
+fn test_a_stored_malformed_number_is_kept_by_no_filter() {
+    // Each malformed number is stored next to well-formed numbers. No numeric filter keeps it, whatever the kind of the
+    // other operand (integer, decimal, double) and the operation done before the comparison.
+    numbers_clean();
+    var g = Loader::graph(Graph::DEFAULT);
+    var bad = numbers_bad();
+    var good = numbers_good();
+    for (i, t in bad) {
+        g.add("<num:bad${i}>", "<num:p>", t);
+    }
+    for (i, t in good) {
+        g.add("<num:good${i}>", "<num:p>", t);
+    }
+    var filters = [
+        "?o > 0", "?o > 0.0", "?o > 0e0", "?o < 1e30", "?o != 77.5", "?o >= 1", "0.5 < ?o", "?o = ?o && ?o > 0", "?o * 1 > 0", "?o / 2 > 0", "?o - 0.5 > 0",
+        "?o + 0.5 > 0", "?o + 1e0 > 0", "-?o < 0", "ABS(?o) > 0", "ROUND(?o) >= 0", "?o IN (3, 2.5, 4.5e0, 1.5, 99999999999999999999, 99999999999999999.9)",
+        "ISNUMERIC(?o)", "xsd:double(?o) > 0",
+        // the truth value of a malformed number is false (SPARQL 17.2.2), `"+-5"^^xsd:integer` included
+        "?o", "?o && true", "IF(?o, true, false)",
+    ];
+    var wrong = 0;
+    for (_, f in filters) {
+        var kept = numbers_tsv("SELECT ?s { ?s <num:p> ?o FILTER(${f}) } ORDER BY ?s");
+        if (kept != "?s | <num:good0> | <num:good1> | <num:good2> | <num:good3> | <num:good4> | <num:good5> | ") {
+            wrong = wrong + 1;
+            println("malformed number: FILTER(${f}) keeps ${kept}");
+        }
+    }
+    // the reverse: no negated filter keeps it either (an error is not false)
+    var denied = numbers_tsv("SELECT ?s { ?s <num:p> ?o FILTER(!(?o > 1e30)) } ORDER BY ?s");
+    numbers_clean();
+    Assert::equals(wrong, 0);
+    Assert::equals(denied, "?s | <num:good0> | <num:good1> | <num:good2> | <num:good3> | <num:good4> | <num:good5> | ");
+}
+
+@test
+fn test_a_malformed_number_fails_a_sum_and_an_average() {
+    // SUM and AVG: a single value that is not a number puts the aggregate in error, wherever it is in the group and
+    // whatever path the others take (machine integers, fixed point, digits, floats).
+    var wrong = 0;
+    var others = ["1 2", "0.5 2", "0.5 1.25", "99999999999999999.9 0.5", "99999999999999999999 1", "1e0 2", "0.5 \"1.5\"^^xsd:float"];
+    for (_, t in numbers_bad()) {
+        for (_, o in others) {
+            for (_, values in ["${t} ${o}", "${o} ${t}"]) {
+                var got = numbers_tsv("SELECT (SUM(?v) AS ?t) (AVG(?v) AS ?a) (COUNT(?v) AS ?n) { VALUES ?v { ${values} } }");
+                if (got != "?t\t?a\t?n | \t\t\"3\"^^<http://www.w3.org/2001/XMLSchema#integer> | ") {
+                    wrong = wrong + 1;
+                    println("malformed number: SUM and AVG of { ${values} } return ${got}");
+                }
+            }
+        }
+    }
+    // without the malformed value, the sum and the average answer
+    Assert::equals(numbers_tsv("SELECT (SUM(?v) AS ?t) (AVG(?v) AS ?a) { VALUES ?v { 0.5 2 } }"), "?t\t?a | \"2.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>\t\"1.25\"^^<http://www.w3.org/2001/XMLSchema#decimal> | ");
+    Assert::equals(wrong, 0);
+}
+
+@test
+fn test_the_sort_stays_an_order_with_malformed_numbers() {
+    // The risk: a malformed integer taken for a number against a decimal (fast path), and not against a double, would
+    // make the sort order intransitive. Every pair and every triple of terms is checked: the order is antisymmetric
+    // and transitive, and a malformed number sorts before any number.
+    var terms = Array<String> {};
+    for (_, t in numbers_bad()) {
+        terms.add(t);
+    }
+    for (_, t in numbers_good()) {
+        terms.add(t);
+    }
+    for (_, t in [numbers_xsd("decimal", "1.5"), numbers_xsd("double", "1.5E0"), numbers_xsd("integer", "1"), numbers_xsd("integer", "2"), numbers_xsd("decimal", "1.75"), numbers_xsd("double", "NaN"), numbers_xsd("double", "-INF"), numbers_xsd("decimal", "100.0"), numbers_xsd("double", "1.0E2"), "\"1.5\"", "\"abc\"@fr"]) {
+        terms.add(t);
+    }
+    var n = terms.size();
+    var wrong = 0;
+    for (var i = 0; i < n; i++) {
+        for (var j = 0; j < n; j++) {
+            var ij = SpEngine::order_terms(terms[i], terms[j]);
+            var ji = SpEngine::order_terms(terms[j], terms[i]);
+            if ((ij < 0 && ji <= 0) || (ij > 0 && ji >= 0) || (ij == 0 && ji != 0)) {
+                wrong = wrong + 1;
+                println("malformed number: order not antisymmetric between ${terms[i]} and ${terms[j]}: ${ij} and ${ji}");
+            }
+            for (var k = 0; k < n; k++) {
+                if (ij <= 0 && SpEngine::order_terms(terms[j], terms[k]) <= 0 && SpEngine::order_terms(terms[i], terms[k]) > 0) {
+                    wrong = wrong + 1;
+                    if (wrong <= 20) {
+                        println("malformed number: order not transitive: ${terms[i]} <= ${terms[j]} <= ${terms[k]}, but ${terms[i]} > ${terms[k]}");
+                    }
+                }
+            }
+        }
+    }
+    var bad = numbers_bad();
+    var good = numbers_good();
+    for (_, b in bad) {
+        for (_, g in good) {
+            if (SpEngine::order_terms(b, g) >= 0) {
+                wrong = wrong + 1;
+                println("malformed number: ${b} does not sort before ${g}");
+            }
+        }
+    }
+    println("malformed number: sort order on ${n} terms, ${wrong} deviations");
+    Assert::equals(wrong, 0);
+    // and through a query: the well-formed numbers come out in the order of their value, after the others
+    numbers_clean();
+    var graph = Loader::graph(Graph::DEFAULT);
+    for (i, t in bad) {
+        graph.add("<num:bad${i}>", "<num:p>", t);
+    }
+    for (i, t in good) {
+        graph.add("<num:good${i}>", "<num:p>", t);
+    }
+    var sorted = numbers_tsv("SELECT ?s { ?s <num:p> ?o } ORDER BY ?o OFFSET ${bad.size()}");
+    var top = numbers_tsv("SELECT (MAX(?o) AS ?m) { ?s <num:p> ?o }");
+    numbers_clean();
+    Assert::equals(sorted, "?s | <num:good5> | <num:good2> | <num:good0> | <num:good4> | <num:good3> | <num:good1> | ");
+    Assert::equals(top, "?m | ${numbers_xsd("integer", "99999999999999999999")} | ");
+}
+
+@test
+fn test_rare_but_valid_forms_stay_numbers() {
+    // The other side: the form check does not refuse a valid spelling. The same forms, against each operation, are in
+    // the table (number_table_test.gcl); here on a stored value, through a filter and through a sort.
+    numbers_clean();
+    var g = Loader::graph(Graph::DEFAULT);
+    var rare = [numbers_xsd("integer", "+5"), numbers_xsd("decimal", "5."), numbers_xsd("decimal", ".5"), numbers_xsd("decimal", "+.5"), numbers_xsd("double", "+5"), numbers_xsd("double", "5."), numbers_xsd("double", "+INF"), numbers_xsd("float", "+2.5"), numbers_xsd("integer", "05")];
+    for (i, t in rare) {
+        g.add("<num:r${i}>", "<num:p>", t);
+    }
+    var kept = numbers_tsv("SELECT (COUNT(*) AS ?n) { ?s <num:p> ?o FILTER(?o > 0.25 && ?o * 2 >= 1) }");
+    var total = numbers_tsv("SELECT (SUM(?o) AS ?t) { ?s <num:p> ?o FILTER(?o < 1e30) }");
+    var first = numbers_tsv("SELECT ?s { ?s <num:p> ?o } ORDER BY ?o ?s LIMIT 3");
+    numbers_clean();
+    Assert::equals(kept, "?n | \"9\"^^<http://www.w3.org/2001/XMLSchema#integer> | ");
+    // 5 + 5 + 0.5 + 0.5 + 5 + 5 + 2.5 + 5: the sum becomes a double from the first float
+    Assert::equals(total, "?t | \"28.5\"^^<http://www.w3.org/2001/XMLSchema#double> | ");
+    Assert::equals(first, "?s | <num:r2> | <num:r3> | <num:r7> | ");
+}
+
+// ---------------------------------------------------------------- both sides of the `+` sign
+
+@test
+fn test_a_signed_number_is_an_object_and_a_path_stays_a_path() {
+    numbers_clean();
+    var written = numbers_update("INSERT DATA { <num:a> <num:p> +1 , +1.5 , +1e0 , -2 ; <num:q> +7 . <num:a> <num:n> <num:b> . <num:b> <num:n> <num:c> . <num:c> <num:q> <num:d> . <num:x> <num:r> 3 . <num:y> <num:r> +3 }");
+    Assert::equals(written, "ok");
+    // the signed numbers are stored as they are written
+    Assert::equals(numbers_tsv("SELECT ?o { <num:a> <num:p> ?o } ORDER BY STR(?o)"), "?o | \"+1\"^^<http://www.w3.org/2001/XMLSchema#integer> | \"+1.5\"^^<http://www.w3.org/2001/XMLSchema#decimal> | \"+1e0\"^^<http://www.w3.org/2001/XMLSchema#double> | \"-2\"^^<http://www.w3.org/2001/XMLSchema#integer> | ");
+    Assert::equals(numbers_tsv("SELECT ?s { ?s <num:q> +7 }"), "?s | <num:a> | ");
+    Assert::equals(numbers_tsv("SELECT ?s { ?s <num:p> +1.5 }"), "?s | <num:a> | ");
+    Assert::equals(numbers_tsv("SELECT ?s { ?s <num:p> +1e0 }"), "?s | <num:a> | ");
+    Assert::equals(numbers_tsv("SELECT ?s { ?s <num:p> -2 }"), "?s | <num:a> | ");
+    // stuck to the predicate, `+3` stays a number (the longest token wins): only <y> carries `+3`
+    Assert::equals(numbers_tsv("SELECT ?s { ?s <num:r>+3 }"), "?s | <num:y> | ");
+    Assert::equals(numbers_tsv("SELECT ?s { ?s <num:r> +3 }"), "?s | <num:y> | ");
+    // with a space after it, `+` is the sign of a path: `<r>+ 3` finds <x>, `<r>+ +3` finds <y>
+    Assert::equals(numbers_tsv("SELECT ?s { ?s <num:r>+ 3 }"), "?s | <num:x> | ");
+    Assert::equals(numbers_tsv("SELECT ?s { ?s <num:r> + 3 }"), "?s | <num:x> | ");
+    Assert::equals(numbers_tsv("SELECT ?s { ?s <num:r>+ +3 }"), "?s | <num:y> | ");
+    Assert::equals(numbers_tsv("SELECT ?s { ?s <num:r>++3 }"), "?s | <num:y> | ");
+    // the paths do not change
+    Assert::equals(numbers_tsv("SELECT ?o { <num:a> <num:n>+ ?o } ORDER BY ?o"), "?o | <num:b> | <num:c> | ");
+    Assert::equals(numbers_tsv("SELECT ?o { <num:a> <num:n>+?o } ORDER BY ?o"), "?o | <num:b> | <num:c> | ");
+    Assert::equals(numbers_tsv("SELECT ?o { <num:a> (<num:n>)+ ?o } ORDER BY ?o"), "?o | <num:b> | <num:c> | ");
+    Assert::equals(numbers_tsv("SELECT ?o { <num:a> <num:n>+/<num:q> ?o }"), "?o | <num:d> | ");
+    Assert::equals(numbers_tsv("SELECT ?o { <num:a> (<num:n>+)/<num:q> ?o }"), "?o | <num:d> | ");
+    Assert::equals(numbers_tsv("SELECT ?s { ?s <num:n>+ <num:c> } ORDER BY ?s"), "?s | <num:a> | <num:b> | ");
+    Assert::equals(numbers_tsv("SELECT ?o { <num:a> <num:n>* ?o } ORDER BY ?o"), "?o | <num:a> | <num:b> | <num:c> | ");
+    Assert::equals(numbers_tsv("SELECT ?o { <num:a> <num:n>+|<num:q> ?o } ORDER BY STR(?o)"), "?o | \"+7\"^^<http://www.w3.org/2001/XMLSchema#integer> | <num:b> | <num:c> | ");
+    // a path stays forbidden in a template, a signed number is allowed there
+    Assert::isTrue(numbers_update("INSERT DATA { <num:a> <num:n>+ <num:z> }").startsWith("EXC"));
+    Assert::equals(numbers_update("DELETE DATA { <num:y> <num:r> +3 }"), "ok");
+    Assert::equals(numbers_tsv("SELECT ?s { ?s <num:r> ?o } ORDER BY ?s"), "?s | <num:x> | ");
+    // in an expression, nothing changes
+    Assert::equals(numbers_value("1 +1"), "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+    Assert::equals(numbers_value("2 * +3"), "\"6\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+    numbers_clean();
+}
+
+// ---------------------------------------------------------------- both sides of the ceiling of a value
+
+@test
+fn test_the_long_value_is_an_error_of_the_expression_and_the_query_alone_stays_refused() {
+    numbers_clean();
+    var g = Loader::graph(Graph::DEFAULT);
+    var b = Buffer {};
+    for (var i = 0; i < 262144; i++) {
+        b.add("abcdefgh");
+    }
+    g.add("<num:s>", "<num:p>", "\"${b.toString()}\"");
+    g.add("<num:s>", "<num:p>", "\"short\"");
+    g.add("<num:t>", "<num:p>", "\"bacon\"");
+    // MIN, MAX and SAMPLE return the value read, as it is: its size shows it (STRLEN reads without computing)
+    var smallest = numbers_tsv("SELECT (STRLEN(MIN(?o)) AS ?m) { ?s <num:p> ?o }");
+    var largest = numbers_tsv("SELECT (MAX(?o) AS ?m) { ?s <num:p> ?o }");
+    // a value built on what an aggregate returns is an error of the expression: the row stays, without a value
+    var built = numbers_tsv("SELECT (UCASE(MIN(?o)) AS ?m) (COUNT(*) AS ?n) { ?s <num:p> ?o }");
+    // GROUP_CONCAT: the group of the long value is in error, the other answers
+    var joined = numbers_tsv("SELECT ?s (GROUP_CONCAT(?o ; separator=\"+\") AS ?m) { ?s <num:p> ?o } GROUP BY ?s ORDER BY ?s");
+    // a REPLACE that shortens the text enough answers; one that keeps it long is an error of the expression
+    var shorter = numbers_tsv("SELECT ?s (REPLACE(?o, \"(abcdefgh)+\", \"x\") AS ?m) { ?s <num:p> ?o } ORDER BY ?s ?m");
+    var longer = numbers_tsv("SELECT ?s (STRLEN(REPLACE(?o, \"a\", \"AA\")) AS ?m) { ?s <num:p> ?o } ORDER BY ?s ?m");
+    // CONCAT in a sort and in a HAVING: an error, not a refusal
+    var having = numbers_tsv("SELECT ?s { ?s <num:p> ?o } GROUP BY ?s HAVING(STRLEN(GROUP_CONCAT(?o)) > 2) ORDER BY ?s");
+    // the other side: a value too large built by the query alone stays a refusal of the query
+    var alone = numbers_tsv("SELECT (STRLEN(CONCAT(?t18, ?t18, ?t18, ?t18, ?t18)) AS ?m) { BIND(\"abcdefgh\" AS ?t0) BIND(CONCAT(?t0, ?t0) AS ?t1) BIND(CONCAT(?t1, ?t1) AS ?t2) BIND(CONCAT(?t2, ?t2) AS ?t3) BIND(CONCAT(?t3, ?t3) AS ?t4) BIND(CONCAT(?t4, ?t4) AS ?t5) BIND(CONCAT(?t5, ?t5) AS ?t6) BIND(CONCAT(?t6, ?t6) AS ?t7) BIND(CONCAT(?t7, ?t7) AS ?t8) BIND(CONCAT(?t8, ?t8) AS ?t9) BIND(CONCAT(?t9, ?t9) AS ?t10) BIND(CONCAT(?t10, ?t10) AS ?t11) BIND(CONCAT(?t11, ?t11) AS ?t12) BIND(CONCAT(?t12, ?t12) AS ?t13) BIND(CONCAT(?t13, ?t13) AS ?t14) BIND(CONCAT(?t14, ?t14) AS ?t15) BIND(CONCAT(?t15, ?t15) AS ?t16) BIND(CONCAT(?t16, ?t16) AS ?t17) BIND(CONCAT(?t17, ?t17) AS ?t18) }");
+    var grown = numbers_tsv("SELECT (GROUP_CONCAT(?t15) AS ?m) { BIND(\"abcdefgh\" AS ?t0) BIND(CONCAT(?t0, ?t0) AS ?t1) BIND(CONCAT(?t1, ?t1) AS ?t2) BIND(CONCAT(?t2, ?t2) AS ?t3) BIND(CONCAT(?t3, ?t3) AS ?t4) BIND(CONCAT(?t4, ?t4) AS ?t5) BIND(CONCAT(?t5, ?t5) AS ?t6) BIND(CONCAT(?t6, ?t6) AS ?t7) BIND(CONCAT(?t7, ?t7) AS ?t8) BIND(CONCAT(?t8, ?t8) AS ?t9) BIND(CONCAT(?t9, ?t9) AS ?t10) BIND(CONCAT(?t10, ?t10) AS ?t11) BIND(CONCAT(?t11, ?t11) AS ?t12) BIND(CONCAT(?t12, ?t12) AS ?t13) BIND(CONCAT(?t13, ?t13) AS ?t14) BIND(CONCAT(?t14, ?t14) AS ?t15) VALUES ?i { 1 2 3 4 5 6 7 8 9 } }");
+    println("long stored value: STRLEN(MIN) => ${smallest}; MAX => ${largest}; UCASE(MIN) => ${built}; GROUP_CONCAT => ${joined}; short REPLACE => ${shorter}; long REPLACE => ${longer}; HAVING => ${having}; query alone => ${alone.slice(0, 90)}; ${grown.slice(0, 90)}");
+    numbers_clean();
+    Assert::equals(smallest, "?m | \"2097152\"^^<http://www.w3.org/2001/XMLSchema#integer> | ");
+    Assert::equals(largest, "?m | \"short\" | ");
+    Assert::equals(built, "?m\t?n | \t\"3\"^^<http://www.w3.org/2001/XMLSchema#integer> | ");
+    Assert::equals(joined, "?s\t?m | <num:s>\t | <num:t>\t\"bacon\" | ");
+    Assert::equals(shorter, "?s\t?m | <num:s>\t\"short\" | <num:s>\t\"x\" | <num:t>\t\"bacon\" | ");
+    Assert::equals(longer, "?s\t?m | <num:s>\t | <num:s>\t\"5\"^^<http://www.w3.org/2001/XMLSchema#integer> | <num:t>\t\"6\"^^<http://www.w3.org/2001/XMLSchema#integer> | ");
+    Assert::equals(having, "?s | <num:t> | ");
+    Assert::isTrue(alone.startsWith("EXC execution: limit exceeded: a computed value is"));
+    Assert::isTrue(grown.startsWith("EXC execution: limit exceeded: a computed value is"));
+}
+
+// ---------------------------------------------------------------- the other spellings of negative zero
+
+@test
+fn test_every_spelling_of_negative_zero_keeps_its_sign() {
+    var wrong = 0;
+    for (_, kind in ["double", "float"]) {
+        for (_, text in ["-0", "-00", "-0.", "-.0", "-0.0", "-0e0", "-0E5", " -0 ", "-0.00e-3"]) {
+            var got = numbers_value("${numbers_xsd(kind, text)} * 1e0");
+            var over = numbers_value("1e0 / ${numbers_xsd(kind, text)}");
+            if (got != numbers_xsd("double", "-0.0") || over != numbers_xsd("double", "-INF")) {
+                wrong = wrong + 1;
+                println("negative zero: \"${text}\"^^xsd:${kind} * 1e0 => ${got}; 1e0 / it => ${over}");
+            }
+        }
+        // the other side: positive zero stays positive, and an integer or a decimal has no negative zero
+        for (_, text in ["0", "+0", "0.0", "+0e0"]) {
+            var over = numbers_value("1e0 / ${numbers_xsd(kind, text)}");
+            if (over != numbers_xsd("double", "INF")) {
+                wrong = wrong + 1;
+                println("negative zero: 1e0 / \"${text}\"^^xsd:${kind} => ${over}");
+            }
+        }
+    }
+    Assert::equals(wrong, 0);
+    Assert::equals(numbers_value("1e0 / \"-0\"^^xsd:integer"), numbers_xsd("double", "INF"));
+    Assert::equals(numbers_value("1e0 / \"-0.0\"^^xsd:decimal"), numbers_xsd("double", "INF"));
+    Assert::equals(numbers_value("STR(\"-0\"^^xsd:double + \"-0\"^^xsd:double)"), "\"-0.0\"");
+    Assert::equals(numbers_value("\"-0\"^^xsd:double = 0e0"), "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>");
+}
+
+// ---------------------------------------------------------------- `words_hold` under a ceiling and under the deadline
+
+@test
+fn test_words_hold_has_a_ceiling_and_a_deadline() {
+    // under its limits, the function answers
+    Assert::isTrue(words_hold("\"Le secteur agricole\"@fr", "\"AGRICOLE secteur\""));
+    Assert::isFalse(words_hold("\"Le secteur agricole\"@fr", "\"agricole\"@en"));
+    Assert::isTrue(SpEngine::words_held("\"Le secteur agricole\"@fr", "\"secteur\"", SpLimits::of(20, 0)));
+    // the question above the ceiling of a query text: refused before it is read
+    var limits = SpLimits::of(20, 0);
+    limits.text_max = 64;
+    var b = Buffer {};
+    for (var i = 0; i < 20; i++) {
+        b.add("mot${i} ");
+    }
+    var told = "";
+    try {
+        SpEngine::words_held("\"Le secteur agricole\"@fr", "\"${b.toString()}\"", limits);
+    } catch (e) {
+        told = e.message ?? "";
+    }
+    Assert::isTrue(told.startsWith("execution: limit exceeded: the question of a word search is"));
+    Assert::isTrue(told.contains("TRIPLESTORE_QUERY_TEXT_MAX_KIB"));
+    // the value above the ceiling of a value: refused before it is cut
+    limits = SpLimits::of(20, 0);
+    limits.value_max = 64;
+    told = "";
+    try {
+        SpEngine::words_held("\"${b.toString()}\"", "\"mot3\"", limits);
+    } catch (e) {
+        told = e.message ?? "";
+    }
+    Assert::isTrue(told.startsWith("execution: limit exceeded: the value to search for words is"));
+    Assert::isTrue(told.contains("TRIPLESTORE_VALUE_MAX_KIB"));
+    // just under the ceilings, it answers
+    limits = SpLimits::of(20, 0);
+    limits.value_max = b.toString().size() + 2;
+    limits.text_max = 6;
+    Assert::isTrue(SpEngine::words_held("\"${b.toString()}\"", "\"mot3\"", limits));
+    // the default ceilings are those of a query: 512 KiB of text, 1 MiB of value
+    var big = Buffer {};
+    for (var i = 0; i < 150000; i++) {
+        big.add("abcdefg ");
+    }
+    told = "";
+    var t0 = time::now().to(DurationUnit::milliseconds);
+    try {
+        words_hold("\"${big.toString()}\"", "\"zzz abcdefg\"");
+    } catch (e) {
+        told = e.message ?? "";
+    }
+    println("words_hold on a value of ${big.toString().size()} bytes: \"${told}\" in ${time::now().to(DurationUnit::milliseconds) - t0} ms");
+    Assert::isTrue(told.startsWith("execution: limit exceeded: the value to search for words is 1200002 bytes"));
+    // a request whose deadline has passed is stopped
+    var late = SpLimits::of(20, 0);
+    late.deadline = time::now() - duration::new(1, DurationUnit::seconds);
+    told = "";
+    try {
+        SpEngine::words_held("\"Le secteur agricole\"@fr", "\"secteur\"", late);
+    } catch (e) {
+        told = e.message ?? "";
+    }
+    Assert::isTrue(told.startsWith("execution: deadline exceeded"));
+}

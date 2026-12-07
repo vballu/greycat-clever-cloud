@@ -1,0 +1,879 @@
+/// An exact number: an integer or a decimal, held by its digits.
+///
+/// It is the only type the engine computes an `xsd:integer` or an `xsd:decimal` on. Never a float.
+///
+/// The rules, the same for every operation:
+/// - a number written with more than `DIGITS_MAX` characters is not a number the engine computes (`read` returns
+///   null, and the operation is a type error): every loop of this file is bounded by this constant;
+/// - a sum, a difference and a product are exact, then rounded to `FRACTION` digits after the point;
+/// - a quotient is rounded to `FRACTION` digits after the point;
+/// - rounding is to the nearest, half to the even digit (that of `decimal` in Python, the reference of the tests);
+/// - a result whose integer part exceeds `WHOLE_MAX` digits is an error (XPath FOAR0002), like a division by zero
+///   (FOAR0001).
+///
+/// XML Schema allows the precision of a decimal to be limited (18 digits at least) and then requires rounding, not
+/// refusal. Refusing as soon as the computation leaves 64 bits would make an ordinary product
+/// (`48.85837 * 0.017453292519943295`) an error.
+@volatile
+type SpNum {
+    negative: bool;
+    /// the digits of the value without its point, without a leading zero ("0" for zero)
+    digits: String;
+    /// how many of these digits come after the point
+    scale: int;
+
+    /// The most characters of a written number that the engine computes, sign and point included.
+    static DIGITS_MAX: int = 64;
+    /// The most digits a result keeps after the point.
+    static FRACTION: int = 18;
+    /// The most digits of the integer part of a result.
+    static WHOLE_MAX: int = 40;
+    /// Digits are computed in groups of nine.
+    static BASE: int = 1000000000;
+
+    /// Reads a number written `[+-]digits[.digits]`, without an exponent. Null for any other form, or when too long.
+    static fn read(text: String): SpNum? {
+        var n = text.size();
+        if (n == 0 || n > SpNum::DIGITS_MAX) {
+            return null;
+        }
+        var i = 0;
+        var negative = false;
+        if (text.get(0) == '-' || text.get(0) == '+') {
+            negative = text.get(0) == '-';
+            i = 1;
+        }
+        var start = i;
+        var dot = -1;
+        // bounded: `DIGITS_MAX` characters at most, checked on entry
+        for (var k = i; k < n; k++) {
+            var c = text.get(k);
+            if (c == '.') {
+                if (dot >= 0) {
+                    return null;
+                }
+                dot = k;
+            } else if (!SpLexer::is_digit(c)) {
+                return null;
+            }
+        }
+        var digits = text.slice(start, n);
+        var scale = 0;
+        if (dot >= 0) {
+            scale = n - dot - 1;
+            digits = "${text.slice(start, dot)}${text.slice(dot + 1, n)}";
+        }
+        if (digits.size() == 0) {
+            return null;
+        }
+        return SpNum::made(negative, digits, scale);
+    }
+
+    /// True when a text has the form of an integer (`whole`) or of a decimal that `read` reads. Builds nothing: it is
+    /// the check made at every reading of a number, thousands of times per query.
+    static fn valid(text: String, whole: bool): bool {
+        var n = text.size();
+        if (n == 0 || n > SpNum::DIGITS_MAX) {
+            return false;
+        }
+        var i = 0;
+        if (text.get(0) == '-' || text.get(0) == '+') {
+            i = 1;
+        }
+        var digits = 0;
+        var dots = 0;
+        // bounded: `DIGITS_MAX` characters at most, checked on entry
+        for (var k = i; k < n; k++) {
+            var c = text.get(k);
+            if (c == '.') {
+                dots = dots + 1;
+            } else if (SpLexer::is_digit(c)) {
+                digits = digits + 1;
+            } else {
+                return false;
+            }
+        }
+        return digits > 0 && dots <= 1 && !(whole && dots > 0);
+    }
+
+    /// A small number in a single integer: `absolute value * 64 + scale * 2 + sign`. -1 when the text is not an integer
+    /// or a decimal, or has more than 15 digits. It is the engine's ordinary path: nothing is built to read a number
+    /// that fits in an integer.
+    ///
+    /// `whole` says that the text is that of an integer: a point then refuses it, as `valid` does. Otherwise
+    /// `"1.5"^^xsd:integer` would be computed by this path, and refused by the other.
+    static fn packed(text: String, whole: bool): int {
+        var n = text.size();
+        if (n == 0 || n > 17) {
+            return -1;
+        }
+        var i = 0;
+        var negative = 0;
+        var first = text.get(0);
+        if (first == '-') {
+            negative = 1;
+            i = 1;
+        } else if (first == '+') {
+            i = 1;
+        }
+        var value = 0;
+        var digits = 0;
+        var scale = -1;
+        // bounded: 17 characters at most, checked on entry (`DIGITS_MAX` is the general ceiling)
+        for (var k = i; k < n; k++) {
+            var c = (text.get(k) as int) - 48;
+            if (c >= 0 && c <= 9) {
+                value = value * 10 + c;
+                digits = digits + 1;
+                if (scale >= 0) {
+                    scale = scale + 1;
+                }
+            } else if (c == -2 && scale < 0 && !whole) {
+                // the point
+                scale = 0;
+            } else {
+                return -1;
+            }
+        }
+        if (digits == 0 || digits > 15) {
+            return -1;
+        }
+        if (scale < 0) {
+            scale = 0;
+        }
+        if (value == 0) {
+            negative = 0;
+        }
+        return value * 64 + scale * 2 + negative;
+    }
+
+    static UNIT: int = 1000000000000000000;
+
+    /// A fixed-point number: its integer part, its digits after the point as an 18-digit integer, and its sign (1 for
+    /// a negative number). Null when the text is not an integer or a decimal, or when either part has more than 18
+    /// digits. It is the second ordinary path: a quotient has 18 digits after the point, and does not fit in a single
+    /// integer together with its integer part.
+    /// `only_whole` says that the text is that of an integer: a point refuses it.
+    static fn fixed(text: String, only_whole: bool): Array<int>? {
+        var n = text.size();
+        if (n == 0 || n > 40) {
+            return null;
+        }
+        var i = 0;
+        var negative = 0;
+        var first = text.get(0);
+        if (first == '-') {
+            negative = 1;
+            i = 1;
+        } else if (first == '+') {
+            i = 1;
+        }
+        var whole = 0;
+        var part = 0;
+        var whole_digits = 0;
+        var part_digits = -1;
+        // bounded: 40 characters at most, checked on entry (`DIGITS_MAX` is the general ceiling)
+        for (var k = i; k < n; k++) {
+            var c = (text.get(k) as int) - 48;
+            if (c >= 0 && c <= 9) {
+                if (part_digits < 0) {
+                    if (whole_digits >= 18) {
+                        return null;
+                    }
+                    whole = whole * 10 + c;
+                    if (whole > 0) {
+                        whole_digits = whole_digits + 1;
+                    }
+                } else {
+                    if (part_digits >= 18) {
+                        return null;
+                    }
+                    part = part * 10 + c;
+                    part_digits = part_digits + 1;
+                }
+            } else if (c == -2 && part_digits < 0 && !only_whole) {
+                part_digits = 0;
+            } else {
+                return null;
+            }
+        }
+        if (n == i || (n == i + 1 && part_digits == 0)) {
+            // a sign alone, a point alone
+            return null;
+        }
+        if (part_digits > 0 && part_digits < 18) {
+            part = part * SpNum::ten(18 - part_digits);
+        }
+        var out = Array<int> {};
+        out.add(whole);
+        out.add(part);
+        out.add(negative);
+        return out;
+    }
+
+    /// An integer part and digits after the point, both of the same sign, written as a decimal.
+    static fn fixed_text(whole: int, part: int): String {
+        // both parts take the same sign
+        if (whole > 0 && part < 0) {
+            whole = whole - 1;
+            part = part + SpNum::UNIT;
+        } else if (whole < 0 && part > 0) {
+            whole = whole + 1;
+            part = part - SpNum::UNIT;
+        }
+        var sign = "";
+        if (whole < 0 || part < 0) {
+            sign = "-";
+            whole = 0 - whole;
+            part = 0 - part;
+        }
+        if (part == 0) {
+            return "${sign}${whole}.0";
+        }
+        var digits = "${SpNum::UNIT + part}";
+        var last = digits.size();
+        // bounded: the digits after the point, 18 at most (`FRACTION`)
+        while (digits.get(last - 1) == '0') {
+            last = last - 1;
+        }
+        return "${sign}${whole}.${digits.slice(1, last)}";
+    }
+
+    /// The sum or the difference of two fixed-point numbers (`fixed`), written as a decimal. Null when the integer part
+    /// overflows. `whole_a` and `whole_b`: the operand is an integer.
+    static fn fixed_sum(ta: String, tb: String, subtract: bool, whole_a: bool, whole_b: bool): String? {
+        var a = SpNum::fixed(ta, whole_a);
+        if (a == null) {
+            return null;
+        }
+        var b = SpNum::fixed(tb, whole_b);
+        if (b == null) {
+            return null;
+        }
+        var sign_a = 1 - 2 * a[2];
+        var sign_b = 1 - 2 * b[2];
+        if (subtract) {
+            sign_b = 0 - sign_b;
+        }
+        try {
+            var whole = sign_a * a[0] + sign_b * b[0];
+            var part = sign_a * a[1] + sign_b * b[1];
+            if (part >= SpNum::UNIT) {
+                part = part - SpNum::UNIT;
+                whole = whole + 1;
+            } else if (part <= 0 - SpNum::UNIT) {
+                part = part + SpNum::UNIT;
+                whole = whole - 1;
+            }
+            return SpNum::fixed_text(whole, part);
+        } catch {
+            return null;
+        }
+    }
+
+    /// Ten to the power `power`, for `power` from 0 to 18.
+    static fn ten(power: int): int {
+        var out = 1;
+        // bounded: 18 turns at most (`FRACTION`)
+        for (var i = 0; i < power; i++) {
+            out = out * 10;
+        }
+        return out;
+    }
+
+    /// A scaled integer, written as a decimal: at least one digit on each side of the point, no trailing zero.
+    /// `scale` is 18 at most.
+    static fn shown(value: int, scale: int): String {
+        var sign = "";
+        if (value < 0) {
+            sign = "-";
+            value = 0 - value;
+        }
+        if (scale == 0) {
+            return "${sign}${value}.0";
+        }
+        var unit = SpNum::ten(scale);
+        var part = value % unit;
+        if (part == 0) {
+            return "${sign}${value / unit}.0";
+        }
+        var digits = "${unit + part}";
+        var last = digits.size();
+        // bounded: the digits after the point, 18 at most (`FRACTION`)
+        while (digits.get(last - 1) == '0') {
+            last = last - 1;
+        }
+        return "${sign}${value / unit}.${digits.slice(1, last)}";
+    }
+
+    /// Compares two small numbers (`packed`): -1, 0 or 1. Null when the scaling overflows.
+    static fn quick_compare(pa: int, pb: int): int? {
+        var va = pa / 64;
+        var vb = pb / 64;
+        var sa = (pa % 64) / 2;
+        var sb = (pb % 64) / 2;
+        if (pa % 2 == 1) {
+            va = 0 - va;
+        }
+        if (pb % 2 == 1) {
+            vb = 0 - vb;
+        }
+        try {
+            if (sa < sb) {
+                va = va * SpNum::ten(sb - sa);
+            } else if (sb < sa) {
+                vb = vb * SpNum::ten(sa - sb);
+            }
+        } catch {
+            return null;
+        }
+        if (va < vb) {
+            return -1;
+        }
+        if (va > vb) {
+            return 1;
+        }
+        return 0;
+    }
+
+    /// The sum, difference, product or quotient of two small numbers, written as a decimal, by a computation on
+    /// integers. Null when this path is not enough (too many digits, rounding to do, a division by zero): the
+    /// computation on digits (`add`, `multiply`, `divide`) then answers. Both return the same value: the reference
+    /// table goes through one or the other depending on the operands.
+    /// `whole_a` and `whole_b`: the operand is an integer, and its text carries no point.
+    static fn quick(op: String, ta: String, tb: String, whole_a: bool, whole_b: bool): String? {
+        var pa = SpNum::packed(ta, whole_a);
+        var pb = -1;
+        if (pa >= 0) {
+            pb = SpNum::packed(tb, whole_b);
+        }
+        if (pa < 0 || pb < 0) {
+            if (op == "+" || op == "-") {
+                // an operand of more than fifteen digits (a quotient): the fixed-point sum
+                return SpNum::fixed_sum(ta, tb, op == "-", whole_a, whole_b);
+            }
+            return null;
+        }
+        var va = pa / 64;
+        var vb = pb / 64;
+        var sa = (pa % 64) / 2;
+        var sb = (pb % 64) / 2;
+        var negative_a = pa % 2 == 1;
+        var negative_b = pb % 2 == 1;
+        try {
+            if (op == "*") {
+                if (sa + sb > 18) {
+                    return null;
+                }
+                var product = va * vb;
+                if (negative_a != negative_b) {
+                    product = 0 - product;
+                }
+                return SpNum::shown(product, sa + sb);
+            }
+            if (op == "/") {
+                if (vb == 0) {
+                    return null;
+                }
+                // a / b = A × 10^(scale of b) / (B × 10^(scale of a))
+                var n = va * SpNum::ten(sb);
+                var d = vb * SpNum::ten(sa);
+                var whole = n / d;
+                var r = n % d;
+                var part = 0;
+                var done = 0;
+                // bounded: `FRACTION` digits after the point
+                while (r != 0 && done < 18) {
+                    r = r * 10;
+                    part = part * 10 + r / d;
+                    r = r % d;
+                    done = done + 1;
+                }
+                if (r != 0) {
+                    // to the nearest, half to even
+                    if (r * 2 > d || (r * 2 == d && part % 2 == 1)) {
+                        part = part + 1;
+                        if (part == 1000000000000000000) {
+                            part = 0;
+                            whole = whole + 1;
+                        }
+                    }
+                }
+                var sign = "";
+                if (negative_a != negative_b && (whole != 0 || part != 0)) {
+                    sign = "-";
+                }
+                if (part == 0) {
+                    return "${sign}${whole}.0";
+                }
+                var digits = "${SpNum::ten(done) + part}";
+                var last = digits.size();
+                // bounded: the digits after the point, 18 at most (`FRACTION`)
+                while (digits.get(last - 1) == '0') {
+                    last = last - 1;
+                }
+                return "${sign}${whole}.${digits.slice(1, last)}";
+            }
+            if (negative_a) {
+                va = 0 - va;
+            }
+            if (negative_b) {
+                vb = 0 - vb;
+            }
+            var scale = sa;
+            if (sa < sb) {
+                va = va * SpNum::ten(sb - sa);
+                scale = sb;
+            } else if (sb < sa) {
+                vb = vb * SpNum::ten(sa - sb);
+            }
+            if (op == "-") {
+                return SpNum::shown(va - vb, scale);
+            }
+            return SpNum::shown(va + vb, scale);
+        } catch {
+            return null;
+        }
+    }
+
+    /// A number made of its digits: leading zeros are removed, and zero has no sign.
+    static fn made(negative: bool, digits: String, scale: int): SpNum {
+        var first = 0;
+        // bounded: the digits of a number or a result, `LENGTH_MAX` at most
+        while (first < digits.size() - 1 && digits.get(first) == '0') {
+            first = first + 1;
+        }
+        if (first > 0) {
+            digits = digits.slice(first, digits.size());
+        }
+        return SpNum { negative: negative && digits != "0", digits: digits, scale: scale };
+    }
+
+    /// The most digits a computation handles: two operands of `DIGITS_MAX` digits and the rounding.
+    static LENGTH_MAX: int = 256;
+
+    /// A scaled integer (`value` is the number multiplied by ten to the power `scale`).
+    static fn of_scaled(value: int, scale: int): SpNum {
+        if (value < 0) {
+            return SpNum::made(true, "${0 - value}", scale);
+        }
+        return SpNum::made(false, "${value}", scale);
+    }
+
+    static fn of_int(value: int): SpNum {
+        if (value < 0) {
+            return SpNum::read("${value}")!!;
+        }
+        return SpNum { negative: false, digits: "${value}", scale: 0 };
+    }
+
+    fn is_zero(): bool {
+        return this.digits == "0";
+    }
+
+    fn is_whole(): bool {
+        return this.scale == 0;
+    }
+
+    /// `count` zeros, taken from a ready-made string (`LENGTH_MAX` at most).
+    static fn zeros(count: int): String {
+        return SpNum::ZEROS.slice(0, count);
+    }
+
+    static ZEROS: String = "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+
+    /// Digits in groups of nine, least significant first.
+    static fn limbs(digits: String): Array<int> {
+        var out = Array<int> {};
+        var end = digits.size();
+        // bounded: the digits of a number or a result, `LENGTH_MAX` at most
+        while (end > 0) {
+            var start = end - 9;
+            if (start < 0) {
+                start = 0;
+            }
+            out.add(int::parse(digits.slice(start, end)));
+            end = start;
+        }
+        return out;
+    }
+
+    /// Groups turned back into digits, without leading zeros.
+    static fn text(limbs: Array<int>): String {
+        var top = limbs.size() - 1;
+        // bounded: the groups of a result, `LENGTH_MAX` digits at most
+        while (top > 0 && limbs[top] == 0) {
+            top = top - 1;
+        }
+        var b = Buffer {};
+        b.add("${limbs[top]}");
+        // bounded: the groups of a result, `LENGTH_MAX` digits at most
+        for (var i = top - 1; i >= 0; i--) {
+            b.add("${SpNum::BASE + limbs[i]}".slice(1, 10));
+        }
+        return b.toString();
+    }
+
+    /// Compares two digit strings without leading zeros: -1, 0 or 1.
+    static fn order(x: String, y: String): int {
+        if (x.size() != y.size()) {
+            if (x.size() < y.size()) {
+                return -1;
+            }
+            return 1;
+        }
+        var c = x.compare(y);
+        if (c < 0) {
+            return -1;
+        }
+        if (c > 0) {
+            return 1;
+        }
+        return 0;
+    }
+
+    static fn plus(x: String, y: String): String {
+        var a = SpNum::limbs(x);
+        var b = SpNum::limbs(y);
+        var out = Array<int> {};
+        var carry = 0;
+        // bounded: the groups of two numbers, `LENGTH_MAX` digits at most
+        for (var i = 0; i < a.size() || i < b.size(); i++) {
+            var sum = carry;
+            if (i < a.size()) {
+                sum = sum + a[i];
+            }
+            if (i < b.size()) {
+                sum = sum + b[i];
+            }
+            out.add(sum % SpNum::BASE);
+            carry = sum / SpNum::BASE;
+        }
+        out.add(carry);
+        return SpNum::text(out);
+    }
+
+    /// `x - y`, for `x` at least equal to `y`.
+    static fn minus(x: String, y: String): String {
+        var a = SpNum::limbs(x);
+        var b = SpNum::limbs(y);
+        var out = Array<int> {};
+        var borrow = 0;
+        // bounded: the groups of two numbers, `LENGTH_MAX` digits at most
+        for (var i = 0; i < a.size(); i++) {
+            var d = a[i] - borrow;
+            if (i < b.size()) {
+                d = d - b[i];
+            }
+            borrow = 0;
+            if (d < 0) {
+                d = d + SpNum::BASE;
+                borrow = 1;
+            }
+            out.add(d);
+        }
+        return SpNum::text(out);
+    }
+
+    static fn times(x: String, y: String): String {
+        var a = SpNum::limbs(x);
+        var b = SpNum::limbs(y);
+        var out = Array<int> {};
+        out.fill(a.size() + b.size() + 1, 0);
+        // bounded: the groups of an operand, `DIGITS_MAX` digits at most
+        for (var i = 0; i < a.size(); i++) {
+            var carry = 0;
+            // bounded: the groups of an operand, `DIGITS_MAX` digits at most
+            for (var j = 0; j < b.size(); j++) {
+                var cell = a[i] * b[j] + out[i + j] + carry;
+                out.set(i + j, cell % SpNum::BASE);
+                carry = cell / SpNum::BASE;
+            }
+            out.set(i + b.size(), out[i + b.size()] + carry);
+        }
+        return SpNum::text(out);
+    }
+
+    /// The digits of a number brought to the scale `scale`, at least equal to its own.
+    fn at_scale(scale: int): String {
+        if (this.is_zero() || scale == this.scale) {
+            return this.digits;
+        }
+        return "${this.digits}${SpNum::zeros(scale - this.scale)}";
+    }
+
+    /// The value when it fits in a 64-bit integer with room to spare, for a direct computation.
+    fn small(): int? {
+        if (this.digits.size() > 17) {
+            return null;
+        }
+        var value = int::parse(this.digits);
+        if (this.negative) {
+            return 0 - value;
+        }
+        return value;
+    }
+
+    static fn compare(a: SpNum, b: SpNum): int {
+        if (a.negative != b.negative) {
+            if (a.negative) {
+                return -1;
+            }
+            return 1;
+        }
+        // zero has no sign and is not scaled: it is handled separately
+        var c = 0;
+        if (a.is_zero() || b.is_zero()) {
+            if (!a.is_zero()) {
+                c = 1;
+            } else if (!b.is_zero()) {
+                c = -1;
+            }
+        } else {
+            var scale = a.scale;
+            if (b.scale > scale) {
+                scale = b.scale;
+            }
+            c = SpNum::order(a.at_scale(scale), b.at_scale(scale));
+        }
+        if (a.negative || b.negative) {
+            return 0 - c;
+        }
+        return c;
+    }
+
+    fn opposite(): SpNum {
+        return SpNum::made(!this.negative, this.digits, this.scale);
+    }
+
+    static fn add(a: SpNum, b: SpNum): SpNum {
+        var scale = a.scale;
+        if (b.scale > scale) {
+            scale = b.scale;
+        }
+        var x = a.at_scale(scale);
+        var y = b.at_scale(scale);
+        if (x.size() <= 17 && y.size() <= 17) {
+            // the ordinary path: two numbers that fit in an integer
+            var vx = int::parse(x);
+            var vy = int::parse(y);
+            if (a.negative) {
+                vx = 0 - vx;
+            }
+            if (b.negative) {
+                vy = 0 - vy;
+            }
+            var sum = vx + vy;
+            if (sum < 0) {
+                return SpNum::made(true, "${0 - sum}", scale);
+            }
+            return SpNum::made(false, "${sum}", scale);
+        }
+        if (a.negative == b.negative) {
+            return SpNum::made(a.negative, SpNum::plus(x, y), scale);
+        }
+        var c = SpNum::order(SpNum::made(false, x, 0).digits, SpNum::made(false, y, 0).digits);
+        // (a scaled zero stays "0": `made` returns its digits as they are)
+        if (c == 0) {
+            return SpNum::made(false, "0", scale);
+        }
+        if (c > 0) {
+            return SpNum::made(a.negative, SpNum::minus(x, y), scale);
+        }
+        return SpNum::made(b.negative, SpNum::minus(y, x), scale);
+    }
+
+    static fn subtract(a: SpNum, b: SpNum): SpNum {
+        return SpNum::add(a, b.opposite());
+    }
+
+    static fn multiply(a: SpNum, b: SpNum): SpNum {
+        var negative = a.negative != b.negative;
+        if (a.digits.size() + b.digits.size() <= 18) {
+            return SpNum::made(negative, "${int::parse(a.digits) * int::parse(b.digits)}", a.scale + b.scale);
+        }
+        return SpNum::made(negative, SpNum::times(a.digits, b.digits), a.scale + b.scale);
+    }
+
+    /// The quotient rounded to `places` digits after the point. Null for a division by zero.
+    static fn divide(a: SpNum, b: SpNum, places: int): SpNum? {
+        if (b.is_zero()) {
+            return null;
+        }
+        var negative = a.negative != b.negative;
+        // a / b = A × 10^(scale of b) / (B × 10^(scale of a)), then `places` more digits on the numerator
+        if (a.is_zero()) {
+            return SpNum::made(false, "0", 0);
+        }
+        var divisor = b.digits;
+        if (a.scale > 0) {
+            divisor = "${b.digits}${SpNum::zeros(a.scale)}";
+        }
+        var quotient = "";
+        var up = false;
+        if (a.digits.size() <= 17 && divisor.size() <= 17 && b.scale <= 17) {
+            // The ordinary path: two numbers that fit in an integer. The quotient is worked out digit by digit on
+            // integers, and stops as soon as it comes out exact. An overflow (a quotient of more than 18 digits)
+            // goes through the long division on the digits, further down.
+            try {
+                var d = int::parse(divisor);
+                var n = int::parse(a.digits);
+                // bounded: the scale of the divisor, 17 at most (`DIGITS_MAX`)
+                for (var z = 0; z < b.scale; z++) {
+                    n = n * 10;
+                }
+                // the whole part and the digits after the point are kept apart: together, they would overflow an
+                // integer as soon as the quotient exceeds ten (`40 / 3`)
+                var whole = n / d;
+                var r = n % d;
+                var part = 0;
+                var unit = 1;
+                var done = 0;
+                // bounded: `FRACTION` digits after the point at most
+                while (r != 0 && done < places && done < 18) {
+                    r = r * 10;
+                    part = part * 10 + r / d;
+                    r = r % d;
+                    unit = unit * 10;
+                    done = done + 1;
+                }
+                if (r == 0 || done == places) {
+                    var odd = (done == 0 && whole % 2 == 1) || (done > 0 && part % 2 == 1);
+                    if (r * 2 > d || (r * 2 == d && odd)) {
+                        part = part + 1;
+                        if (part == unit) {
+                            part = 0;
+                            whole = whole + 1;
+                        }
+                    }
+                    if (done == 0) {
+                        return SpNum::made(negative, "${whole}", 0);
+                    }
+                    return SpNum::made(negative, "${whole}${"${unit + part}".slice(1, done + 1)}", done);
+                }
+            } catch {
+                // too large for an integer: long division
+            }
+        }
+        // long division, one digit at a time: the remainder stays smaller than ten times the divisor
+        var numerator = "${a.digits}${SpNum::zeros(b.scale + places)}";
+        var rest = "0";
+        var b_out = Buffer {};
+        var last = 0;
+        // bounded: the digits of the numerator, `LENGTH_MAX` at most
+        for (var i = 0; i < numerator.size(); i++) {
+            rest = SpNum::made(false, "${rest}${numerator.slice(i, i + 1)}", 0).digits;
+            last = 0;
+            // bounded: nine turns at most for one digit of the quotient, which has `LENGTH_MAX` digits at most
+            while (SpNum::order(rest, divisor) >= 0) {
+                rest = SpNum::minus(rest, divisor);
+                last = last + 1;
+            }
+            b_out.add("${last}");
+        }
+        quotient = b_out.toString();
+        var twice = SpNum::order(SpNum::plus(rest, rest), divisor);
+        up = twice > 0 || (twice == 0 && last % 2 == 1);
+        if (up) {
+            quotient = SpNum::plus(quotient, "1");
+        }
+        return SpNum::made(negative, quotient, places);
+    }
+
+    /// The number rounded to `places` digits after the point, to the nearest, half to even.
+    fn rounded(places: int): SpNum {
+        if (this.scale <= places) {
+            return this;
+        }
+        var cut = this.scale - places;
+        var digits = this.digits;
+        if (digits.size() <= cut) {
+            digits = "${SpNum::zeros(cut + 1 - digits.size())}${digits}";
+        }
+        var kept = digits.slice(0, digits.size() - cut);
+        var rest = digits.slice(digits.size() - cut, digits.size());
+        var first = (rest.get(0) as int) - 48;
+        var up = first > 5;
+        if (first == 5) {
+            var more = SpNum::made(false, rest.slice(1, rest.size()), 0).digits != "0" && rest.size() > 1;
+            var odd = ((kept.get(kept.size() - 1) as int) - 48) % 2 == 1;
+            up = more || odd;
+        }
+        if (up) {
+            kept = SpNum::plus(kept, "1");
+        }
+        return SpNum::made(this.negative, kept, places);
+    }
+
+    /// The largest integer not above the number (`direction` -1), the smallest not below it (`direction` 1), or the
+    /// nearest integer, half towards positive infinity (`direction` 0, the rounding of XPath `fn:round`). The result
+    /// keeps the form of a decimal with no digit after the point.
+    fn whole_part(direction: int): SpNum {
+        if (this.scale == 0) {
+            return this;
+        }
+        var digits = this.digits;
+        if (digits.size() <= this.scale) {
+            digits = "${SpNum::zeros(this.scale + 1 - digits.size())}${digits}";
+        }
+        var kept = digits.slice(0, digits.size() - this.scale);
+        var rest = digits.slice(digits.size() - this.scale, digits.size());
+        var some = SpNum::made(false, rest, 0).digits != "0";
+        var away = false;
+        if (direction < 0) {
+            away = this.negative && some;
+        } else if (direction > 0) {
+            away = !this.negative && some;
+        } else {
+            var first = (rest.get(0) as int) - 48;
+            var exactly_half = first == 5 && (rest.size() == 1 || SpNum::made(false, rest.slice(1, rest.size()), 0).digits == "0");
+            if (this.negative) {
+                // -2.5 goes to -2: half goes towards positive infinity
+                away = first >= 5 && !exactly_half;
+            } else {
+                away = first >= 5;
+            }
+        }
+        if (away) {
+            kept = SpNum::plus(kept, "1");
+        }
+        return SpNum::made(this.negative, kept, 0);
+    }
+
+    /// True when the whole part fits in `WHOLE_MAX` digits.
+    fn fits(): bool {
+        return this.digits.size() - this.scale <= SpNum::WHOLE_MAX;
+    }
+
+    /// The number written as a decimal: at least one digit on each side of the point, no trailing zero.
+    fn decimal_text(): String {
+        var digits = this.digits;
+        if (digits.size() <= this.scale) {
+            digits = "${SpNum::zeros(this.scale + 1 - digits.size())}${digits}";
+        }
+        var whole = digits.slice(0, digits.size() - this.scale);
+        var part = digits.slice(digits.size() - this.scale, digits.size());
+        var last = part.size();
+        // bounded: the digits after the point of a result, `LENGTH_MAX` at most
+        while (last > 0 && part.get(last - 1) == '0') {
+            last = last - 1;
+        }
+        part = part.slice(0, last);
+        if (part.size() == 0) {
+            part = "0";
+        }
+        var sign = "";
+        if (this.negative && (whole != "0" || part != "0")) {
+            sign = "-";
+        }
+        return "${sign}${whole}.${part}";
+    }
+
+    /// The number written as an integer. It then has no digit after the point.
+    fn integer_text(): String {
+        if (this.negative) {
+            return "-${this.digits}";
+        }
+        return this.digits;
+    }
+}

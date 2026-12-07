@@ -1,0 +1,297 @@
+/// Tests of the loading API.
+
+@test
+fn test_ingest_counts_added_duplicates_and_errors() {
+    var r = ingest("t_ingest", [
+        "<http://example.org/s> <http://example.org/p> <http://example.org/o> .",
+        "<http://example.org/s> <http://example.org/p> \"chat\"@FR .",
+        "# a comment",
+        "",
+        "<http://example.org/s> <http://example.org/p> <http://example.org/o> .",
+        "<http://example.org/s> <http://example.org/p> oops .",
+    ]);
+    Assert::equals(r.lines, 6);
+    Assert::equals(r.added, 2);
+    Assert::equals(r.duplicates, 1);
+    Assert::equals(r.errors, 1);
+    Assert::equals(r.samples.size(), 1);
+    Assert::equals(count("t_ingest"), 2);
+}
+
+@test
+fn test_ingest_twice_does_not_duplicate() {
+    var lines = ["<http://example.org/a> <http://example.org/p> <http://example.org/b> .", "<http://example.org/b> <http://example.org/p> <http://example.org/c> ."];
+    Assert::equals(ingest("t_twice", lines).added, 2);
+    var again = ingest("t_twice", lines);
+    Assert::equals(again.added, 0);
+    Assert::equals(again.duplicates, 2);
+    Assert::equals(count("t_twice"), 2);
+}
+
+@test
+fn test_stats_and_count() {
+    ingest("t_stats", [
+        "<http://example.org/a> <http://example.org/p> <http://example.org/b> .",
+        "<http://example.org/a> <http://example.org/q> <http://example.org/b> .",
+        "<http://example.org/b> <http://example.org/p> \"x\" .",
+    ]);
+    var s = stats("t_stats")!!;
+    Assert::equals(s.resources, 4);
+    Assert::equals(s.triples, 3);
+    Assert::equals(s.links, 2);
+    Assert::equals(s.values, 1);
+    Assert::equals(s.link_threshold, 0);
+    Assert::equals(s.content_min, 256);
+    Assert::equals(s.district_size, 2000000);
+    Assert::equals(s.pending, 2);
+    Assert::equals(s.tidied, 0);
+    Assert::isFalse(s.loading);
+    Assert::equals(count("t_stats"), 3);
+    Assert::isNull(stats("t_unknown"));
+    Assert::equals(count("t_unknown"), 0);
+}
+
+@test
+fn test_create_graph_sets_its_settings_once() {
+    var s = create_graph("t_settings", 64, 1000, null, 5000);
+    Assert::equals(s.district_size, 5000);
+    Assert::equals(s.link_threshold, 64);
+    Assert::equals(s.content_min, 1000);
+    Assert::equals(create_graph("t_settings", 0, 10, "folded", null).link_threshold, 64);
+    Assert::equals(stats("t_settings")!!.key_mode, "exact");
+    ingest("t_settings", ["<http://example.org/a> <http://example.org/p> <http://example.org/b> ."]);
+    Assert::equals(stats("t_settings")!!.link_threshold, 64);
+}
+
+@test
+fn test_ingested_triples_are_found_by_match() {
+    ingest("t_match", ["<http://example.org/a> <http://example.org/p> \"chat\"@FR ."]);
+    var page = match("t_match", "<http://example.org/a>", null, null, 0, 10);
+    Assert::equals(page.rows.size(), 1);
+    Assert::equals(page.rows.get(0).o, "\"chat\"@fr");
+    Assert::isNull(page.next);
+    Assert::isTrue(graphs().size() > 0);
+}
+
+@test
+fn test_import_file_reads_an_uploaded_file_as_one_batch() {
+    File::mkdir("files/automate/t_import");
+    var w = TextWriter<String> { path: "files/automate/t_import/sample.nt" };
+    w.writeln("<http://example.org/a> <http://example.org/p> <http://example.org/b> .");
+    w.writeln("# a comment");
+    w.writeln("<http://example.org/a> <http://example.org/p> \"chat\"@FR .");
+    w.writeln("not a triple");
+    w.flush();
+    var r = import_file("t_file", "automate/t_import/sample.nt");
+    Assert::equals(r.lines, 4);
+    Assert::equals(r.added, 2);
+    Assert::equals(r.errors, 1);
+    Assert::equals(count("t_file"), 2);
+    Assert::equals(import_file("t_file", "automate/t_import/sample.nt").duplicates, 2);
+}
+
+fn import_refused(path: String): bool {
+    try {
+        import_file("t_refused", path);
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+@test
+fn test_import_file_refuses_a_path_outside_files() {
+    Assert::isTrue(import_refused("../project.gcl"));
+    Assert::isTrue(import_refused("/etc/hosts"));
+    Assert::isTrue(import_refused("a/../../project.gcl"));
+}
+
+/// The samples of the lines in error hold the message only, not the whole error with the stack of the server.
+@test
+fn test_the_samples_of_an_ingest_hold_the_message_not_the_stack() {
+    var r = ingest("l_samples", ["<e:a> <e:p> \"no end ."]);
+    Assert::equals(r.errors, 1);
+    Assert::equals(r.samples[0], "unterminated string: <e:a> <e:p> \"no end .");
+    var gone = remove_triples("l_samples", ["<e:a> <e:p> \"no end ."]);
+    Assert::equals(gone.samples[0], "unterminated string: <e:a> <e:p> \"no end .");
+    drop_graph("l_samples");
+}
+
+/// A file put outside `files/automate/` is deleted by the handler of the uploads; a file
+/// of the loaders stays. The handler is run here on real files; the upload itself, by each account of a real
+/// GreyCat, is in `tools/test_integration_roles.py`.
+@test
+fn test_a_file_put_outside_the_folder_of_the_loaders_is_deleted() {
+    Assert::isTrue(Uploads::kept("files/automate/batch.nt"));
+    Assert::isTrue(Uploads::kept("files/automate/sub/batch.nt"));
+    Assert::isFalse(Uploads::kept("files/automate/"));
+    Assert::isFalse(Uploads::kept("files/automate"));
+    Assert::isFalse(Uploads::kept("files/automates/batch.nt"));
+    Assert::isFalse(Uploads::kept("files/reader/batch.nt"));
+    Assert::isFalse(Uploads::kept("files/writer/automate/batch.nt"));
+    File::mkdir("files/reader_upload");
+    File::mkdir("files/automate");
+    var foreign = "files/reader_upload/upload.bin";
+    var own = "files/automate/test_upload.nt";
+    for (_, path in [foreign, own]) {
+        var w = TextWriter<String> { path: path };
+        w.write("<e:a> <e:p> <e:b> .");
+        w.flush();
+    }
+    Assert::isTrue(File::open(foreign) != null);
+    on_file_put(foreign);
+    on_file_put(own);
+    Assert::isTrue(File::open(foreign) == null);
+    Assert::isTrue(File::open(own) != null);
+    File::delete(own);
+}
+
+/// What a function of the loaders answers for `path`: "read", or its refusal.
+fn uploads_answer(path: String): String {
+    try {
+        Uploads::resolved(path);
+        return "read";
+    } catch (ex) {
+        return ex.message ?? "error";
+    }
+}
+
+/// The functions of the loaders read `files/${path}` from GCL, where GreyCat checks no folder. Refusing `..` and a
+/// leading `/` only would let the account `automate` read the log of GreyCat (`files/root/streams/log.ndjson`) and
+/// write `*.folded` into the folder of another account. Every path must name a file under `files/automate/`, written
+/// plainly, without a link on the way.
+@test
+fn test_the_loaders_read_and_write_under_their_folder_only() {
+    var outside = "path must name a file under files/automate/";
+    for (_, path in ["root/streams/log.ndjson", "reader/x", "automates/x", "automate", "automate/", "", "/automate/x",
+                     "automate/../root/streams/log.ndjson", "automate/a/../../root/x", "automate/./x", "./automate/x",
+                     "automate//x", "automate/x/", "automate\\..\\root\\x", "automate/x\n", "automate/\tx", "AUTOMATE/x",
+                     "automate/..", "automate/."]) {
+        Assert::equals(uploads_answer(path), outside);
+    }
+    Assert::equals(uploads_answer("automate/x.nt"), "read");
+    Assert::equals(uploads_answer("automate/sub/x.nt"), "read");
+    // a link under files/automate/ to another folder is refused, the folder of the link as much as the file
+    File::mkdir("files/automate/t_folder");
+    File::mkdir("files/root_mimic/streams");
+    var w = TextWriter<String> { path: "files/root_mimic/streams/log.ndjson" };
+    w.writeln("{\"secret\":1}");
+    w.flush();
+    // the link cannot be made from GCL: it is made by the shell test (tools/test_integration_roles.py); here, the
+    // functions refuse a path to the log of another account before reading it
+    Assert::equals(uploads_answer("root_mimic/streams/log.ndjson"), outside);
+    Assert::isTrue(import_refused("root_mimic/streams/log.ndjson"));
+    // bulk_fold writes next to the file it reads: refused outside, nothing written
+    try {
+        bulk_fold("root_mimic/streams/log.ndjson");
+        Assert::isTrue(false);
+    } catch (ex) {
+        Assert::equals(ex.message, outside);
+    }
+    Assert::isTrue(File::open("files/root_mimic/streams/log.ndjson.folded") == null);
+    File::delete("files/root_mimic");
+    File::delete("files/automate/t_folder");
+}
+
+/// Writes `size` bytes into `folder``name`, creating the folder.
+fn uploads_put(folder: String, name: String, size: int) {
+    File::mkdir(folder);
+    var w = TextWriter<String> { path: "${folder}${name}" };
+    var block = "x";
+    while (block.size() < 65536) {
+        block = "${block}${block}";
+    }
+    var left = size;
+    while (left >= block.size()) {
+        w.write(block);
+        left = left - block.size();
+    }
+    w.write(block.slice(0, left));
+    w.flush();
+}
+
+/// `on_file_put` is called after a whole upload only. The results of background tasks
+/// (`files/<account>/tasks/<id>/result.gcb`, kept 24 hours by GreyCat) and an upload cut before its end would stay:
+/// the account `reader` could fill the disk. The sweep deletes everything under `files/` outside `files/automate/` and
+/// `files/root/`, except the results of tasks, kept while young and small.
+@test
+fn test_the_sweep_keeps_only_the_folders_of_greycat_and_the_loaders() {
+    uploads_put("files/automate/t_sweep/", "batch.nt", 10);
+    uploads_put("files/root/t_sweep/", "journal", 10);
+    uploads_put("files/reader_swept/", "slow0.bin", 10);
+    uploads_put("files/reader_swept/sub/", "x", 10);
+    uploads_put("files/reader_swept/tasks/7/", "result.gcb", 10);
+    uploads_put("files/reader_swept/tasks/8/", "other.bin", 10);
+    uploads_put("files/reader_swept/tasks/9/", "result.gcb", Uploads::RESULTS_SIZE + 1);
+    uploads_put("files/writer_swept/tasks/3/", "result.gcb.tmp", 10);
+    Uploads::sweep(time::now());
+    Assert::isTrue(File::open("files/automate/t_sweep/batch.nt") != null);
+    Assert::isTrue(File::open("files/root/t_sweep/journal") != null);
+    Assert::isTrue(File::open("files/reader_swept/slow0.bin") == null);
+    Assert::isTrue(File::open("files/reader_swept/sub/") == null);
+    Assert::isTrue(File::open("files/reader_swept/tasks/8/") == null);
+    // a young and small result stays, for the account that waits for it; one larger than the budget goes
+    Assert::isTrue(File::open("files/reader_swept/tasks/7/result.gcb") != null);
+    Assert::isTrue(File::open("files/reader_swept/tasks/9/") == null);
+    Assert::isTrue(File::open("files/writer_swept/tasks/3/result.gcb.tmp") != null);
+    // past its age, the result goes too
+    Uploads::sweep(time::now() + Uploads::RESULT_AGE + 1s);
+    Assert::isTrue(File::open("files/reader_swept/tasks/7/") == null);
+    Assert::isTrue(File::open("files/writer_swept/tasks/3/") == null);
+    Assert::isTrue(File::open("files/automate/t_sweep/batch.nt") != null);
+    File::delete("files/automate/t_sweep");
+    File::delete("files/root/t_sweep");
+    File::delete("files/reader_swept");
+    File::delete("files/writer_swept");
+}
+
+/// The budget of the results of one account: the newest are kept, the oldest deleted until the rest fits.
+@test
+fn test_the_results_of_an_account_fit_in_their_budget() {
+    var third = Uploads::RESULTS_SIZE / 3 + 1;
+    uploads_put("files/reader_budget/tasks/1/", "result.gcb", third);
+    uploads_put("files/reader_budget/tasks/2/", "result.gcb", third);
+    uploads_put("files/reader_budget/tasks/3/", "result.gcb", third);
+    Uploads::sweep(time::now());
+    var kept = 0;
+    for (_, id in ["1", "2", "3"]) {
+        if (File::open("files/reader_budget/tasks/${id}/result.gcb") != null) {
+            kept++;
+        }
+    }
+    Assert::equals(kept, 2);
+    File::delete("files/reader_budget");
+}
+
+/// A client without account can launch background tasks on the public functions of GreyCat; their results
+/// (`files/public/tasks/<id>/result.gcb`, 10 bytes each) take a folder and a block each, which the budget in bytes
+/// does not count: 40 000 results would keep 156 MiB for 400 KiB counted. Nothing is kept under
+/// `files/public/`, and an account keeps its newest `RESULTS_COUNT` results at most.
+@test
+fn test_no_result_without_account_and_a_count_per_account() {
+    uploads_put("files/public/tasks/5/", "result.gcb", 10);
+    uploads_put("files/public/tasks/6/", "result.gcb.tmp", 10);
+    var extra = 5;
+    for (var i = 0; i < Uploads::RESULTS_COUNT + extra; i++) {
+        uploads_put("files/reader_count/tasks/${i}/", "result.gcb", 10);
+    }
+    Uploads::sweep(time::now());
+    Assert::isTrue(File::open("files/public/tasks/5/result.gcb") == null);
+    Assert::isTrue(File::open("files/public/tasks/6/result.gcb.tmp") == null);
+    Assert::equals(File::ls("files/reader_count/tasks/", null, false).size(), Uploads::RESULTS_COUNT);
+    File::delete("files/reader_count");
+}
+
+/// A call with the `task` header cut before the end of its arguments leaves `gcdata/jobs/<id>/arguments.json`, which
+/// GreyCat keeps until it restarts. A folder of `gcdata/jobs/` whose task GreyCat does not
+/// hold goes once nothing was written into it for `Jobs::IDLE`. A test of GreyCat runs outside any task: the folder of
+/// a live task that stays, and the real cut call, are in `tools/test_integration_roles.py`.
+@test
+fn test_the_arguments_of_a_task_that_never_started_are_swept() {
+    var id = 987654321;
+    uploads_put("${Jobs::FOLDER}${id}/", "arguments.json", 10);
+    Jobs::sweep(time::now());
+    Assert::isTrue(File::open("${Jobs::FOLDER}${id}/arguments.json") != null);
+    Jobs::sweep(time::now() + Jobs::IDLE + 1s);
+    Assert::isTrue(File::open("${Jobs::FOLDER}${id}/") == null);
+}

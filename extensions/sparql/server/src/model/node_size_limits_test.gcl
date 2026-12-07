@@ -1,0 +1,193 @@
+/// Tests of the size of the nodes of a graph. GreyCat 8.4 writes again a whole block of 128 nodes of one type whenever
+/// one of them changes, and never gives back the old copy of a block larger than about 4 MB: a long literal in a node of
+/// its own, a subject of many literals or a long term would make every later write copy megabytes that stay in the
+/// storage for ever. Each node stays under a few kilobytes: these tests check the shapes, and the responses.
+
+fn nb_rows(graph: String, s: String?, p: String?, o: String?): Array<TripleRow> {
+    return match(graph, s, p, o, 0, 100000).rows;
+}
+
+/// A literal whose text has `size` bytes, `s` (one byte) repeated after a number, in French.
+fn nb_literal(i: int, size: int, s: String): String {
+    var b = Buffer {};
+    b.add("${i} ");
+    while (b.size() < size) {
+        b.add(s);
+    }
+    return "\"${b.toString()}\"@fr";
+}
+
+@test
+fn test_a_long_literal_is_kept_in_pieces_and_read_whole() {
+    var g = Graph::get_or_create("nb_pieces", 0, 256, null, 1000).resolve();
+    // 3 000 bytes of characters of two, three and four bytes: three pieces or more, each a whole number of characters
+    var long = nb_literal(1, 3000, "é€😀\uFFFDa");
+    Assert::isTrue(g.add("<e:s>", "<e:p>", long));
+    var v = g.find("<e:s>")!!.resolve().values!![0];
+    Assert::isNull(v.text);
+    var c = v.content!!.resolve();
+    Assert::isNull(c.text);
+    Assert::isTrue(c.pieces!!.size() >= 3);
+    for (_, p in c.pieces!!) {
+        var t = p.resolve().text;
+        Assert::isTrue(t.size() <= Piece::SIZE && t.size() >= Piece::SIZE - 3 || p == c.pieces!!.last());
+        // a piece starts on a whole character: never on a byte that continues one
+        Assert::isTrue((t.get(0) as int) != 65533 || t.slice(0, 3) == "\uFFFD");
+    }
+    Assert::equals(v.get(), long);
+    // the same literal is the same triple; read by its object, by its subject, and taken off
+    Assert::isFalse(g.add("<e:s>", "<e:p>", long));
+    Assert::equals(nb_rows("nb_pieces", null, "<e:p>", long).size(), 1);
+    Assert::equals(nb_rows("nb_pieces", "<e:s>", null, null)[0].o, long);
+    Assert::isTrue(g.remove("<e:s>", "<e:p>", long));
+    Assert::equals(nb_rows("nb_pieces", "<e:s>", null, null).size(), 0);
+    Assert::equals(g.triples, 0);
+}
+
+@test
+fn test_a_literal_that_holds_in_one_piece_is_kept_whole_in_its_content() {
+    var g = Graph::get_or_create("nb_one_piece", 0, 256, null, 1000).resolve();
+    var medium = nb_literal(2, 600, "a");
+    Assert::isTrue(g.add("<e:s>", "<e:p>", medium));
+    var c = g.find("<e:s>")!!.resolve().values!![0].content!!.resolve();
+    Assert::equals(c.text, medium);
+    Assert::isNull(c.pieces);
+    // exactly one piece long: still whole; one character more: two pieces
+    Assert::isNull(Content::of(nb_literal(0, Piece::SIZE - 5, "b")).resolve().pieces);
+    Assert::equals(Content::of(nb_literal(0, Piece::SIZE - 4, "b")).resolve().pieces!!.size(), 2);
+}
+
+@test
+fn test_a_graph_set_to_keep_long_literals_in_its_resources_keeps_them_in_contents_beyond_the_bound() {
+    // with content_min 1000, a literal of 999 characters still leaves the resource: the bound caps the setting
+    var g = Graph::get_or_create("nb_content_min", 0, 1000, null, 1000).resolve();
+    var text = nb_literal(3, 300, "c");
+    Assert::isTrue(g.add("<e:s>", "<e:p>", text));
+    var v = g.find("<e:s>")!!.resolve().values!![0];
+    Assert::isNull(v.text);
+    Assert::equals(v.get(), text);
+    Assert::equals(Graph::inline_max(1000), Graph::VALUE_INLINE);
+    Assert::equals(Graph::inline_max(20), 20);
+    // a short one stays in the value
+    Assert::isTrue(g.add("<e:s>", "<e:p>", "\"short\""));
+    Assert::equals(g.find("<e:s>")!!.resolve().values!![1].text, "\"short\"");
+}
+
+@test
+fn test_literals_beyond_the_first_ones_go_to_pages_in_the_order_they_came() {
+    var g = Graph::get_or_create("nb_pages", 0, 256, null, 1000).resolve();
+    for (var i = 0; i < 300; i++) {
+        Assert::isTrue(g.add("<e:s>", "<e:p>", nb_literal(i, 100 + i % 150, "x")));
+    }
+    var r = g.find("<e:s>")!!.resolve();
+    Assert::equals(r.values!!.size(), Resource::VALUES_INLINE);
+    Assert::equals(r.value_count(), 300);
+    Assert::equals(r.paged, 300 - Resource::VALUES_INLINE);
+    var held = 0;
+    for (_, n in r.value_pages!!) {
+        var page = n.resolve();
+        Assert::isTrue(page.values.size() <= ValuePage::VALUES);
+        Assert::isTrue(page.bytes <= ValuePage::BYTES);
+        held = held + page.values.size();
+    }
+    Assert::equals(held, 300 - Resource::VALUES_INLINE);
+    var rows = nb_rows("nb_pages", "<e:s>", null, null);
+    Assert::equals(rows.size(), 300);
+    for (i, row in rows) {
+        Assert::equals(row.o, nb_literal(i, 100 + i % 150, "x"));
+    }
+    // a duplicate is refused, in the resource and in a page
+    Assert::isFalse(g.add("<e:s>", "<e:p>", nb_literal(3, 103, "x")));
+    Assert::isFalse(g.add("<e:s>", "<e:p>", nb_literal(200, 150, "x")));
+    Assert::equals(g.triples, 300);
+}
+
+@test
+fn test_literals_are_taken_off_the_resource_and_its_pages_and_the_order_stays() {
+    var g = Graph::get_or_create("nb_pages_off", 0, 256, null, 1000).resolve();
+    for (var i = 0; i < 100; i++) {
+        Assert::isTrue(g.add("<e:s>", "<e:p>", "\"v${i}\""));
+    }
+    // one by one: in the resource, in a page
+    Assert::isTrue(g.remove("<e:s>", "<e:p>", "\"v3\""));
+    Assert::isTrue(g.remove("<e:s>", "<e:p>", "\"v70\""));
+    Assert::isFalse(g.remove("<e:s>", "<e:p>", "\"v70\""));
+    var r = g.find("<e:s>")!!.resolve();
+    Assert::equals(r.value_count(), 98);
+    Assert::equals(r.paged, 100 - Resource::VALUES_INLINE - 1);
+    // grouped, as an update does on a large subject: one change of several lines
+    var lines = "<e:s> <e:p> \"v0\" .\n<e:s> <e:p> \"v9\" .\n<e:s> <e:p> \"v50\" .\n<e:s> <e:p> \"v99\" .\n<e:s> <e:p> \"absent\" .";
+    Assert::equals(apply(Array<String> { "remove" }, Array<String> { "nb_pages_off" }, Array<String> { lines }).removed, 4);
+    Assert::equals(r.value_count(), 94);
+    var expected = Array<String> {};
+    for (var i = 0; i < 100; i++) {
+        if (i != 0 && i != 3 && i != 9 && i != 50 && i != 70 && i != 99) {
+            expected.add("\"v${i}\"");
+        }
+    }
+    var rows = nb_rows("nb_pages_off", "<e:s>", null, null);
+    Assert::equals(rows.size(), expected.size());
+    for (i, row in rows) {
+        Assert::equals(row.o, expected[i]);
+    }
+    // a literal added again comes after the others, in a page, as it came last
+    Assert::isTrue(g.add("<e:s>", "<e:p>", "\"v3\""));
+    var again = nb_rows("nb_pages_off", "<e:s>", null, null);
+    Assert::equals(again[again.size() - 1].o, "\"v3\"");
+    Assert::equals(g.values, 95);
+    Assert::equals(g.triples, 95);
+}
+
+@test
+fn test_a_subject_with_literals_in_pages_is_found_by_its_words() {
+    var g = Graph::get_or_create("nb_pages_words", 0, 256, null, 1000).resolve();
+    for (var i = 0; i < 40; i++) {
+        Assert::isTrue(g.add("<e:s>", "<e:p>", "\"mot${i} commun\""));
+    }
+    var s = g.find("<e:s>")!!;
+    Assert::equals(Graph::values_holding(s, Words::asked("\"mot33\""), "", null), -1);
+    Assert::equals(Graph::values_holding(s, Words::asked("\"mot99\""), "", null), 40);
+}
+
+@test
+fn test_a_long_term_is_kept_in_a_content_and_read_whole() {
+    var g = Graph::get_or_create("nb_long_term", 0, 256, null, 1000).resolve();
+    var b = Buffer {};
+    b.add_and_pad("<e:", Resource::TERM_INLINE + 100, 'i');
+    var long = "${b.toString()}>";
+    Assert::isTrue(g.add(long, "<e:p>", "\"v\""));
+    Assert::isTrue(g.add("<e:a>", "<e:q>", long));
+    Assert::isTrue(g.add(long, "<e:q>", long));
+    while (g.tidy_next() > 0) {
+    }
+    var r = g.find(long)!!.resolve();
+    Assert::equals(r.iri, "");
+    Assert::isNotNull(r.long_term);
+    Assert::equals(r.term(), long);
+    Assert::equals(nb_rows("nb_long_term", long, "<e:p>", null)[0].s, long);
+    Assert::equals(nb_rows("nb_long_term", "<e:a>", null, null)[0].o, long);
+    Assert::equals(nb_rows("nb_long_term", null, "<e:q>", long).size(), 2);
+    Assert::isFalse(g.add("<e:a>", "<e:q>", long));
+    Assert::isTrue(g.remove(long, "<e:q>", long));
+    Assert::equals(nb_rows("nb_long_term", null, "<e:q>", long).size(), 1);
+    // a term of TERM_INLINE characters stays in the resource
+    var c = Buffer {};
+    c.add_and_pad("<e:", Resource::TERM_INLINE - 1, 'j');
+    var short = "${c.toString()}>";
+    Assert::isTrue(g.add(short, "<e:p>", "\"v\""));
+    Assert::equals(g.find(short)!!.resolve().iri, short);
+}
+
+@test
+fn test_links_leave_the_resource_past_the_inline_bound_whatever_the_threshold_of_the_graph() {
+    var g = Graph::get_or_create("nb_links", 1000, 256, null, 1000).resolve();
+    for (var i = 0; i < Resource::LINKS_INLINE; i++) {
+        Assert::isTrue(g.add("<e:s>", "<e:p>", "<e:o${i}>"));
+    }
+    var r = g.find("<e:s>")!!.resolve();
+    Assert::equals(r.out!!.size(), Resource::LINKS_INLINE);
+    Assert::isTrue(g.add("<e:s>", "<e:p>", "<e:last>"));
+    Assert::isNull(r.out);
+    Assert::equals(r.out_list!!.size(), Resource::LINKS_INLINE + 1);
+    Assert::equals(nb_rows("nb_links", "<e:s>", null, null).size(), Resource::LINKS_INLINE + 1);
+}

@@ -1,0 +1,63 @@
+# The bridge tests run through cargo-nextest (scripts/verify.sh, steps bridge and bridge-debug).
+# Fail fast (docs/verification.md): the first failing test stops the suite, and each test has a 30 s timeout.
+# A test that overruns is stopped and counted as a failure ("timed out"). A test that needs more time has its own
+# entry in [[profile.default.overrides]], with its reason written above it.
+# Each test runs in its own process: a test stopped at its timeout does not take the others down with it.
+[profile.default]
+fail-fast = true
+slow-timeout = { period = "30s", terminate-after = 1 }
+
+# The tests that need more than 30 s, or come too close to it, each with its reason. Each timeout is at least twice
+# the time the test takes in the slower of the two builds (optimised in step bridge, debug in step bridge-debug) on
+# the 16-core Linux x86_64 machine of the verification. Every duration in this file is on that machine.
+
+# Eight LOADs from a slow server hold their places until their deadline, then the other clients' writes go through:
+# the test lasts just over 30 s.
+[[profile.default.overrides]]
+filter = 'test(=slow_load_documents_never_hold_the_reading_places)'
+slow-timeout = { period = "90s", terminate-after = 1 }
+
+# The test is about the 30 s cut-off on fetching a LOAD document: the test therefore lasts 30 s.
+[[profile.default.overrides]]
+filter = 'test(=a_load_document_is_fetched_in_thirty_seconds_at_most)'
+slow-timeout = { period = "90s", terminate-after = 1 }
+
+# A whole response read at the minimum rate, with a short write timeout: the rate is what the test checks, and the
+# test takes up to 25 s.
+[[profile.default.overrides]]
+filter = 'test(=a_reader_above_the_minimal_rate_gets_its_whole_answer_with_a_short_write_delay)'
+slow-timeout = { period = "60s", terminate-after = 1 }
+
+# Parsing a well-formed type-scoped JSON-LD document with a raised read timeout: its response is awaited 100 s at
+# most, and the parse takes up to about a minute in the debug build. It has no priority below: started first with
+# the heavy tests, it would run beside them.
+[[profile.default.overrides]]
+filter = 'test(=a_type_scoped_json_ld_passes_with_a_raised_read_timeout)'
+slow-timeout = { period = "150s", terminate-after = 1 }
+
+# A log reader slowed on purpose while the bridge stops: started first with the heavy tests (priority below), it runs
+# beside them and takes up to 25 s.
+[[profile.default.overrides]]
+filter = 'test(=stopping_with_a_slow_log_reader_cuts_no_line_and_says_what_is_missing)'
+slow-timeout = { period = "60s", terminate-after = 1 }
+
+# The tests that take 20 s or more, in either build, start first: nextest otherwise starts the tests in the order of
+# their binaries and names, and one of the five below, started last, would hold the end of the run alone.
+[[profile.default.overrides]]
+filter = '''
+  test(=slow_load_documents_never_hold_the_reading_places)
+  | test(=a_load_document_is_fetched_in_thirty_seconds_at_most)
+  | test(=a_reader_above_the_minimal_rate_gets_its_whole_answer_with_a_short_write_delay)
+  | test(=sends_that_do_not_move_give_their_room_back_when_another_client_needs_it)
+  | test(=stopping_with_a_slow_log_reader_cuts_no_line_and_says_what_is_missing)
+'''
+priority = 100
+
+# The debug build (bridge-debug step: cargo nextest run --profile debug) runs without optimisation: a test takes up
+# to three times its optimised duration there, and the longest test without its own entry
+# (sends_that_do_not_move_give_their_room_back_when_another_client_needs_it) takes up to 42 s. A 90 s timeout per test
+# leaves twice that. A test with its own entry above keeps that entry's timeout in the debug build, in place of these
+# 90 s. The rest comes from the default profile: stopping at the first failure, and the entries of
+# [[profile.default.overrides]].
+[profile.debug]
+slow-timeout = { period = "90s", terminate-after = 1 }

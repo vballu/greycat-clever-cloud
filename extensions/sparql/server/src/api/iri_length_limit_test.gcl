@@ -1,0 +1,340 @@
+// The length ceiling of IRIs and blank node labels, `TRIPLESTORE_IRI_MAX_BYTES` (4,096 bytes by default). A graph name
+// lives in the `Graph` node, which GreyCat 8.4 stores in blocks of 128 and rewrites whole at every write to the graph:
+// without a ceiling, 100 graphs with names of 60 KB, then 10 small writes from another account, take the storage of
+// GreyCat 8.4.666 from 21 to 90 MB, for good. These tests check the refusal through every entry point of GreyCat, and
+// the acceptance at the exact ceiling. Each test prints what it observes first.
+
+/// An IRI of exactly `size` bytes, without angle brackets.
+fn ab_iri(size: int): String {
+    return ab_iri_from("http://example.org/", size);
+}
+
+/// The same, starting with `start`: each test has its own graphs, and the tests of one file share the storage.
+fn ab_iri_from(start: String, size: int): String {
+    var b = Buffer {};
+    b.add_and_pad(start, size, 'i');
+    return b.toString();
+}
+
+// Each function below returns what the refused call says, or "passed" when it is not refused.
+
+fn ab_update(text: String): String {
+    try {
+        update(text, false, "m", null, null);
+    } catch (ex) {
+        return ex.message ?? "no message";
+    }
+    return "passed";
+}
+
+fn ab_check_iri(iri: String): String {
+    try {
+        NTriples::check_iri(iri);
+    } catch (ex) {
+        return ex.message ?? "no message";
+    }
+    return "passed";
+}
+
+fn ab_check_label(label: String): String {
+    try {
+        NTriples::check_label(label);
+    } catch (ex) {
+        return ex.message ?? "no message";
+    }
+    return "passed";
+}
+
+fn ab_apply(kind: String, graph: String, text: String): String {
+    try {
+        apply_within(Array<String> {kind}, Array<String> {graph}, Array<String> {text}, 0, 1000000000000);
+    } catch (ex) {
+        return ex.message ?? "no message";
+    }
+    return "passed";
+}
+
+fn ab_create_graph(name: String): String {
+    try {
+        create_graph(name, 0, 256, null, null);
+    } catch (ex) {
+        return ex.message ?? "no message";
+    }
+    return "passed";
+}
+
+fn ab_begin_load(name: String): String {
+    try {
+        begin_load(name);
+    } catch (ex) {
+        return ex.message ?? "no message";
+    }
+    return "passed";
+}
+
+fn ab_stored_term(term: String): String {
+    try {
+        Bulk::stored_term(term, false, "term number 1 of test");
+    } catch (ex) {
+        return ex.message ?? "no message";
+    }
+    return "passed";
+}
+
+fn ab_resource(term: String): String {
+    try {
+        Resource::of(term);
+    } catch (ex) {
+        return ex.message ?? "no message";
+    }
+    return "passed";
+}
+
+fn ab_graph(name: String): String {
+    try {
+        Graph::get_or_create(name, 0, 256, null, 1000);
+    } catch (ex) {
+        return ex.message ?? "no message";
+    }
+    return "passed";
+}
+
+fn ab_ingest(graph: String, lines: Array<String>): String {
+    try {
+        ingest(graph, lines);
+    } catch (ex) {
+        return ex.message ?? "no message";
+    }
+    return "passed";
+}
+
+/// The start of a message, for printing.
+fn ab_head(told: String): String {
+    if (told.size() > 120) {
+        return told.slice(0, 120);
+    }
+    return told;
+}
+
+fn ab_too_long(told: String): bool {
+    return told.contains(NTriples::IRI_TOO_LONG) && told.contains("TRIPLESTORE_IRI_MAX_BYTES");
+}
+
+@test
+fn test_the_iri_ceiling_is_4096_bytes_by_default_and_counts_bytes() {
+    var most = NTriples::iri_max();
+    println("IRI ceiling: ${most} bytes");
+    Assert::equals(most, NTriples::IRI_MAX_DEFAULT);
+    Assert::equals(most, 4096);
+    // at the ceiling: parsed; one byte more: refused, before any other check
+    NTriples::check_iri(ab_iri(most));
+    Assert::isTrue(ab_too_long(ab_check_iri(ab_iri(most + 1))));
+    // bytes, not characters: 2,047 "é" make 4,094 bytes, plus "e:" 4,096, and one more "é" 4,098
+    var b = Buffer {};
+    b.add("e:");
+    for (var i = 0; i < 2047; i++) {
+        b.add("é");
+    }
+    var accents = b.toString();
+    Assert::equals(accents.size(), 4096);
+    NTriples::check_iri(accents);
+    Assert::isTrue(ab_too_long(ab_check_iri("${accents}é")));
+    // a blank node label, likewise
+    var label = Buffer {};
+    label.add_and_pad("b", most, 'x');
+    NTriples::check_label(label.toString());
+    Assert::isTrue(ab_check_label("${label.toString()}x").startsWith(NTriples::LABEL_TOO_LONG));
+    Assert::equals(NTriples::term("_:${label.toString()}"), "_:${label.toString()}");
+}
+
+@test
+fn test_an_iri_or_a_graph_name_past_the_ceiling_is_refused_by_every_sparql_entry_point() {
+    var most = NTriples::iri_max();
+    var over = ab_iri(most + 1);
+    var edge = ab_iri(most);
+    update("INSERT DATA { GRAPH <urn:ab:src> { <urn:ab:s> <urn:ab:p> <urn:ab:o> } }", false, "m", null, null);
+    var entry_points = Array<String> {
+        "INSERT DATA { <${over}> <urn:ab:p> \"v\" }",
+        "INSERT DATA { <urn:ab:s> <${over}> \"v\" }",
+        "INSERT DATA { <urn:ab:s> <urn:ab:p> <${over}> }",
+        "INSERT DATA { <urn:ab:s> <urn:ab:p> \"v\"^^<${over}> }",
+        "INSERT DATA { GRAPH <${over}> { <urn:ab:s> <urn:ab:p> \"v\" } }",
+        "WITH <${over}> INSERT { <urn:ab:s> <urn:ab:p> \"v\" } WHERE { }",
+        "INSERT { GRAPH <${over}> { <urn:ab:s> <urn:ab:p> \"v\" } } WHERE { }",
+        "CREATE GRAPH <${over}>",
+        "COPY <urn:ab:src> TO <${over}>",
+        "MOVE <urn:ab:src> TO <${over}>",
+        "ADD <urn:ab:src> TO <${over}>",
+        "LOAD <http://example.org/doc> INTO GRAPH <${over}>",
+        "INSERT { ?s <urn:ab:p> \"v\" } WHERE { VALUES ?x { \"${ab_iri(most).slice(19, most)}i\" } BIND(IRI(CONCAT(\"http://example.org/\", ?x)) AS ?s) }",
+    };
+    var graphs = Graph::every().size();
+    for (i, text in entry_points) {
+        var told = ab_update(text);
+        println("entry point ${i}: ${ab_head(told)}");
+        Assert::isTrue(ab_too_long(told));
+    }
+    // a blank node label that is too long
+    var label = Buffer {};
+    label.add_and_pad("b", most + 1, 'x');
+    Assert::isTrue(ab_update("INSERT DATA { _:${label.toString()} <urn:ab:p> \"v\" }").contains(NTriples::LABEL_TOO_LONG));
+    // nothing written: no extra graph, the source graph intact
+    Assert::equals(Graph::every().size(), graphs);
+    Assert::equals(Graph::by_name("<urn:ab:src>")!!.resolve().triples, 1);
+    // at the exact ceiling: accepted, graph name included, and read
+    update("INSERT DATA { GRAPH <${edge}> { <${edge}> <${edge}> \"v\"^^<${edge}> } }", false, "m", null, null);
+    update("COPY <urn:ab:src> TO <${edge}>", false, "m", null, null);
+    Assert::equals(Graph::by_name("<${edge}>")!!.resolve().triples, 1);
+    var computed = "INSERT { GRAPH <${edge}> { ?s <urn:ab:p> \"v\" } } WHERE { VALUES ?x { \"${ab_iri(most).slice(19, most)}\" } BIND(IRI(CONCAT(\"http://example.org/\", ?x)) AS ?s) }";
+    update(computed, false, "m", null, null);
+    Assert::equals(Graph::by_name("<${edge}>")!!.resolve().triples, 2);
+}
+
+@test
+fn test_an_iri_or_a_graph_name_past_the_ceiling_is_refused_by_the_loaders() {
+    var most = NTriples::iri_max();
+    var over = ab_iri(most + 1);
+    var edge = ab_iri_from("http://l/", most);
+    var graphs = Graph::every().size();
+    var told = Array<String> {
+        // the bridge and `/greycat/store`: `apply_within`, one change per graph
+        ab_apply("add", "<urn:ab:load>", "<${over}> <urn:ab:p> \"v\" ."),
+        ab_apply("add", "<${over}>", "<urn:ab:s> <urn:ab:p> \"v\" ."),
+        ab_apply("create", "<${over}>", ""),
+        // a graph created by the loader
+        ab_create_graph("<${over}>"),
+        ab_begin_load("<${over}>"),
+        // the bulk load reads every term again through the strict parsing
+        ab_stored_term("<${over}>"),
+        // the last check, before a term is stored
+        ab_resource("<${over}>"),
+        ab_graph("<${over}>"),
+    };
+    for (i, t in told) {
+        println("loader ${i}: ${ab_head(t)}");
+        Assert::isTrue(ab_too_long(t));
+    }
+    Assert::equals(Graph::every().size(), graphs);
+    // The line-by-line loader refuses the whole call: a line that is too long is not counted as an error, which would
+    // leave the other lines written. (Within one call, the transaction rolls back the graph created before the line.)
+    var lines = Array<String> {"<urn:ab:s> <urn:ab:p> \"before\" .", "<${over}> <urn:ab:p> \"v\" ."};
+    var loaded = ab_ingest("<urn:ab:line>", lines);
+    println("line-by-line loader: ${ab_head(loaded)}");
+    Assert::isTrue(ab_too_long(loaded));
+    // at the exact ceiling: accepted by every loader
+    apply_within(Array<String> {"add"}, Array<String> {"<${edge}>"}, Array<String> {"<${edge}> <urn:ab:p> <${edge}> ."}, 0, 1000000000000);
+    Assert::equals(Graph::by_name("<${edge}>")!!.resolve().triples, 1);
+    Assert::equals(ingest("<urn:ab:line_at_ceiling>", Array<String> {"<${edge}> <urn:ab:p> \"v\" ."}).added, 1);
+    Assert::equals(Bulk::stored_term("<${edge}>", false, "test"), "<${edge}>");
+}
+
+@test
+fn test_a_graph_stored_under_a_name_longer_than_the_ceiling_stays_readable_and_removable() {
+    var most = NTriples::iri_max();
+    var long = "<${ab_iri(most * 3)}>";
+    // a graph stored while `TRIPLESTORE_IRI_MAX_BYTES` was higher: its node set as it is, without going through the
+    // creation
+    var g = Graph::get_or_create("<urn:ab:long>", 0, 256, null, 1000);
+    g.resolve().add("<urn:ab:s>", "<urn:ab:p>", "\"v\"");
+    Graph::release("<urn:ab:long>");
+    g.resolve().name = long;
+    Graph::hold(long, g);
+    // readable: by its name, its counters and its triples
+    Assert::equals(Graph::found(long), g);
+    Assert::equals(stats(long)!!.triples, 1);
+    Assert::equals(count(long), 1);
+    Assert::equals(match(long, null, null, null, 0, 10).rows.size(), 1);
+    Assert::equals(scan(long, null, null, null, null, 10).rows.size(), 1);
+    // no longer written: a write that names it is refused
+    var told = ab_apply("add", long, "<urn:ab:s> <urn:ab:p> \"w\" .");
+    println("write into a graph with a long name: ${ab_head(told)}");
+    Assert::isTrue(ab_too_long(told));
+    Assert::equals(g.resolve().triples, 1);
+    // removable through the operator's entry point
+    Assert::isTrue(drop_graph(long));
+    Assert::isNull(Graph::held(long));
+}
+
+/// A language tag of exactly `size` bytes, valid by its grammar: `en-x-` then private subtags of 8 characters at most.
+fn ab_lang(size: int): String {
+    var b = Buffer {};
+    b.add("en-x");
+    var n = 4;
+    // bounded: one subtag per 9 bytes asked for
+    while (n < size) {
+        var left = size - n - 1;
+        var piece = left;
+        if (piece > 8) {
+            piece = 8;
+        }
+        if (left - piece == 1) {
+            piece = piece - 1;
+        }
+        var part = Buffer {};
+        part.add_and_pad("-", piece + 1, 'a');
+        b.add(part.toString());
+        n = n + piece + 1;
+    }
+    return b.toString();
+}
+
+fn ab_lang_too_long(told: String): bool {
+    return told.contains(NTriples::LANG_TOO_LONG) && told.contains("the ceiling is 64");
+}
+
+/// The RFC 5646 grammar permits as many subtags as one likes, such as 600 private subtags (5,404 bytes). A tag of
+/// more than 64 bytes is refused whole through every entry point of GreyCat: a SPARQL update,
+/// written or computed (`STRLANG`), `apply_within` (the bridge, `/greycat/store`), the line-by-line loader, the strict
+/// parsing of the bulk load. At 64 bytes, it goes through.
+@test
+fn test_a_language_tag_past_64_bytes_is_refused_by_every_entry_point() {
+    var over = ab_lang(65);
+    var edge = ab_lang(64);
+    Assert::equals(over.size(), 65);
+    Assert::equals(edge.size(), 64);
+    var graphs = Graph::every().size();
+    var told = Array<String> {
+        ab_update("INSERT DATA { GRAPH <urn:ab:lang> { <urn:ab:s> <urn:ab:p> \"v\"@${over} } }"),
+        ab_update("INSERT { GRAPH <urn:ab:lang> { <urn:ab:s> <urn:ab:p> ?l } } WHERE { BIND(STRLANG(\"v\", \"${over}\") AS ?l) }"),
+        ab_apply("add", "<urn:ab:lang>", "<urn:ab:s> <urn:ab:p> \"v\"@${over} ."),
+        ab_stored_term("\"v\"@${over}"),
+    };
+    for (i, t in told) {
+        println("language tag, entry point ${i}: ${ab_head(t)}");
+        Assert::isTrue(ab_lang_too_long(t));
+    }
+    Assert::equals(Graph::every().size(), graphs);
+    Assert::isNull(Graph::by_name("<urn:ab:lang>"));
+    // The line-by-line loader refuses the whole call, instead of counting the line as an error. (Within one call, the
+    // transaction rolls back the graph created before the line; a test has no such call.)
+    var loaded = ab_ingest("<urn:ab:lang_line>", Array<String> {"<urn:ab:s> <urn:ab:p> \"before\" .", "<urn:ab:s> <urn:ab:p> \"v\"@${over} ."});
+    println("language tag, line-by-line loader: ${ab_head(loaded)}");
+    Assert::isTrue(ab_lang_too_long(loaded));
+    drop_graph("<urn:ab:lang_line>");
+    // at 64 bytes: written
+    update("INSERT DATA { GRAPH <urn:ab:lang> { <urn:ab:s> <urn:ab:p> \"v\"@${edge} } }", false, "m", null, null);
+    Assert::equals(Graph::by_name("<urn:ab:lang>")!!.resolve().triples, 1);
+    drop_graph("<urn:ab:lang>");
+}
+
+/// `BNODE("text")` of a text longer than the label ceiling: the embedded Oxigraph architecture refuses it (the bridge
+/// counts the label Oxigraph makes from the text), and GreyCat, which makes a short label, refuses it too, so that both
+/// architectures answer alike; at the ceiling, it goes through.
+@test
+fn test_bnode_of_a_text_past_the_label_ceiling_is_refused() {
+    var most = NTriples::iri_max();
+    var over = Buffer {};
+    over.add_and_pad("b", most + 1, 'x');
+    var edge = Buffer {};
+    edge.add_and_pad("b", most, 'x');
+    var told = ab_update("INSERT { GRAPH <urn:ab:bnode> { ?b <urn:ab:p> \"v\" } } WHERE { BIND(BNODE(\"${over.toString()}\") AS ?b) }");
+    println("BNODE of a text of ${most + 1} bytes: ${ab_head(told)}");
+    Assert::isTrue(told.contains(NTriples::LABEL_TOO_LONG));
+    Assert::isNull(Graph::by_name("<urn:ab:bnode>"));
+    // a read is not bounded, as in the embedded Oxigraph architecture: the node made is short
+    var read = SpEngine::json("SELECT (ISBLANK(BNODE(\"${over.toString()}\")) AS ?b) {}", false, null, null);
+    Assert::isTrue(read.contains("\"true\""));
+    update("INSERT { GRAPH <urn:ab:bnode> { ?b <urn:ab:p> \"v\" } } WHERE { BIND(BNODE(\"${edge.toString()}\") AS ?b) }", false, "m", null, null);
+    Assert::equals(Graph::by_name("<urn:ab:bnode>")!!.resolve().triples, 1);
+    drop_graph("<urn:ab:bnode>");
+}

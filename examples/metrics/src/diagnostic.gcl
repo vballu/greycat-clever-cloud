@@ -1,0 +1,22 @@
+/// Diagnostic functions of the hosting, unrelated to the metrics.
+
+/// Waits `seconds` then returns them. Measures whether a long request goes through, and after how long it fails,
+/// depending on the network path. Any account with `api` can call it; the wait is bounded to
+/// 7,200 seconds, the request time limit that the launcher gives GreyCat by default (GREYCAT_REQUEST_TTL): any other
+/// value is refused before waiting, so a call never holds a worker longer than a request may last.
+@expose
+fn wait_for(seconds: int): int {
+    if (seconds < 0 || seconds > 7200) {
+        throw "wait_for: seconds goes from 0 to 7200, got ${seconds}";
+    }
+    Runtime::sleep(duration::new(seconds, DurationUnit::seconds));
+    return seconds;
+}
+
+/// Starts the online compaction of the store (space of dead blocks given back). For administrators only: called on
+/// the instance with the root token, by `bin/greycat call diagnostic::compact`.
+@expose
+@permission("admin")
+fn compact() {
+    Runtime::defrag();
+}

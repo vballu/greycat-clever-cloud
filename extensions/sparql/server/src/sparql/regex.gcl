@@ -1,0 +1,1330 @@
+/// Regular expressions, written in GCL: GreyCat has none. They serve the SPARQL functions REGEX
+/// and REPLACE of the engine (engine.gcl).
+///
+/// What is read: literal characters, `.`, classes (`[a-z]`, `[^0-9]`, `\d`, `\w`, `\s` and their
+/// negations), anchors `^` and `$`, groups and alternatives (`(ab|cd)`), and the quantifiers `*`,
+/// `+`, `?`, `{n}`, `{n,}`, `{n,m}`. The flags are `i` (case), `s` (the dot matches a line break),
+/// `m` (the anchors match at each line), `x` (spaces of the pattern are ignored) and `q` (the
+/// pattern is plain text).
+///
+/// The search goes back on its choices until a way matches, the longest repetitions first.
+/// A replacement may name what a group took: `$1`, `$2`. What is not read: back-references.
+
+/// One element of a pattern. `kind` is "char" (the character `c`), "any", "set" (a class: pairs
+/// of bounds in `ranges`, negated or not), "group" (its alternatives in `alts`), "start" or
+/// "end". `min` and `max` say how many times it repeats; `max` is -1 for no limit.
+@volatile
+type RxNode {
+    kind: String;
+    c: int;
+    negate: bool;
+    ranges: Array<int>;
+    alts: Array<Array<RxNode>>;
+    min: int;
+    max: int;
+    /// for a group that captures: its number, from 1, in the order of the opening brackets; 0 otherwise
+    number: int;
+    /// for a class: the class subtracted from it (`[a-z-[aeiou]]`), null without a subtraction
+    minus: RxNode?;
+}
+
+/// What is left to match once the sequence being matched ends: the rest of the enclosing
+/// sequence, and, inside a repeated group, the group to try once more.
+@volatile
+type RxFrame {
+    nodes: Array<RxNode>;
+    idx: int;
+    next: RxFrame?;
+    repeat: RxNode?;
+    count: int;
+    start: int;
+}
+
+@volatile
+type Regex {
+    alts: Array<Array<RxNode>>;
+    insensitive: bool;
+    dot_all: bool;
+    multiline: bool;
+    /// the pattern being read, and the position in it
+    source: Array<int>;
+    pos: int;
+    extended: bool;
+    /// how many groups capture, and where each one last matched: its start and its end, -1 when it did not
+    groups: int;
+    caps: Array<int>;
+    /// the limits of the query that uses this pattern: its clock and its size ceiling; null outside a query
+    limits: SpLimits?;
+    /// The pattern compiled into instructions for the search (see `search`): the operation of each one, its two
+    /// operands, and the class of an instruction that tries one.
+    prog_op: Array<int>;
+    prog_x: Array<int>;
+    prog_y: Array<int>;
+    prog_set: Array<RxNode?>;
+    /// for each instruction, the last turn of the search that already took it: it is taken only once per position
+    mark: Array<int>;
+    turn: int;
+    /// true when the search records what the groups take (a replacement); false for a plain yes or no
+    track: bool;
+    /// true when the pattern can only match at the start of the text: the search does not try the other positions
+    anchored: bool;
+    /// the most steps one value may cost (`STEPS_MAX`; a test may lower it)
+    steps_max: int;
+    /// steps taken to match one text: a pattern whose cost explodes is stopped (see `STEPS_MAX`)
+    steps: int;
+    /// true when the pattern asks for a shortest repetition (`*?`, `+?`), which this engine does not do
+    lazy: bool;
+    /// how many choices (`|`) the pattern holds in all, at every level: one per sequence of elements
+    choices: int;
+    /// true when the pattern holds an unbounded repeated group one of whose turns may take nothing
+    empty_turns: bool;
+    /// true when a search has written into the places of the groups
+    dirty: bool;
+    /// the most steps the backtracking search may take before handing over (0: no limit of its own)
+    budget: int;
+    /// while the pattern is read: how many groups and classes are open one inside the other
+    nesting: int;
+    /// The most steps one text may cost. A pattern such as `(a+)+b` doubles its work with every character
+    /// of a text it does not match: without a cap, a few dozen characters hold a worker for hours.
+    static STEPS_MAX: int = 20000000;
+    /// The most instructions a pattern may give once its repetitions are expanded (`a{1000}` gives a thousand).
+    static PROGRAM_MAX: int = 200000;
+    /// The largest count written in a repetition `{n}` or `{n,m}`.
+    static REPEAT_MAX: int = 100000;
+    /// Above this text size, a pattern that starts with an unbounded repetition goes straight to the search without
+    /// backtracking.
+    static LONG_TEXT: int = 4096;
+    /// The most group places the threads of a replacement may hold together (instructions × places).
+    static PLACES_MAX: int = 2000000;
+    /// The most groups and classes open one inside the other in a pattern. Reading a pattern recurses at each
+    /// opening bracket and at each subtracted class (`alternatives`, `atom`, `class`), and `takes` recurses once per
+    /// subtracted class. The pattern read is a tree just as high, which GreyCat frees through nested native calls.
+    static NESTING_MAX: int = 50;
+    /// The most calls of `sequence` and `repeat` in progress, which call each other, to match a pattern against a
+    /// value. A repeated group costs two calls per turn, an optional or repeated element two, a group inside a
+    /// sequence four: 1,000 turns of a group, 500 groups in a row.
+    ///
+    /// On GreyCat 8.4.666, whatever the machine, the GCL stack has 131,072 slots, and a repeated group exhausts it at
+    /// 5,456 turns, that is 10,900 calls of 12 slots. This ceiling keeps the search under 24,000 slots, less than a
+    /// fifth of the stack. It adds to what the query has already stacked (`SpParser::DEPTH_MAX`, fewer than 4,500
+    /// slots), and the whole stays under a quarter.
+    ///
+    /// GreyCat's "stack overflow" error is not a safety net: close to its limit, the process sometimes falls over
+    /// before raising it. Nothing in this engine may wait for it.
+    static DEPTH_MAX: int = 2000;
+
+    static fn points(text: String): Array<int> {
+        var out = Array<int> {};
+        // counted: the characters of an operand (text, pattern, flags, replacement), whose size is counted before the call (`toil` in `computed`)
+        for (_, c in text.chars().codepoints) {
+            out.add(c as int);
+        }
+        return out;
+    }
+
+    /// The same, for a comparison that ignores case: beyond Latin-1, each letter is given in lower case,
+    /// as the library writes it (Greek, Cyrillic and the rest). One character stays one character: a letter
+    /// whose lower case is several is left as it is. ASCII and Latin-1 are left to `fold`, which keeps the
+    /// escapes of a pattern (`\\D` is not `\\d`).
+    static fn points_folded(text: String): Array<int> {
+        var out = Array<int> {};
+        // counted: the characters of an operand (text, pattern, flags, replacement), whose size is counted before the call (`toil` in `computed`)
+        for (_, c in text.chars().codepoints) {
+            var n = c as int;
+            if (n > 222) {
+                var one = Array<char> {};
+                one.add(c);
+                var lower = Chars { codepoints: one }.to_string().lowercase().chars().codepoints;
+                if (lower.size() == 1) {
+                    n = lower[0] as int;
+                }
+            }
+            out.add(n);
+        }
+        return out;
+    }
+
+    /// The points of a text for this pattern: folded when the pattern ignores case.
+    fn read(text: String): Array<int> {
+        if (this.insensitive) {
+            return Regex::points_folded(text);
+        }
+        return Regex::points(text);
+    }
+
+    /// Lowercase of one character, for the `i` flag: the basic Latin letters and the Latin-1 ones.
+    static fn fold(c: int): int {
+        if ((c >= 65 && c <= 90) || (c >= 192 && c <= 222 && c != 215)) {
+            return c + 32;
+        }
+        return c;
+    }
+
+    static fn node(kind: String): RxNode {
+        return RxNode { kind: kind, c: 0, negate: false, ranges: Array<int> {}, alts: Array<Array<RxNode>> {}, min: 1, max: 1, number: 0, minus: null };
+    }
+
+    /// Reads a pattern with its flags. Throws on a pattern that is not well formed.
+    static fn compile(pattern: String, flags: String): Regex {
+        return Regex::compile_within(pattern, flags, null);
+    }
+
+    /// The same, within the limits of a query: reading the pattern counts its work, then the search and the
+    /// replacement read the clock and the size ceiling.
+    static fn compile_within(pattern: String, flags: String, limits: SpLimits?): Regex {
+        var r = Regex {
+            alts: Array<Array<RxNode>> {}, insensitive: flags.contains("i"), dot_all: flags.contains("s"),
+            multiline: flags.contains("m"), source: Regex::points(pattern), pos: 0, extended: flags.contains("x"),
+            groups: 0, caps: Array<int> {}, steps: 0, lazy: false, choices: 0, empty_turns: false, nesting: 0, limits: limits, dirty: false, budget: 0, prog_op: Array<int> {}, prog_x: Array<int> {}, prog_y: Array<int> {}, prog_set: Array<RxNode?> {}, mark: Array<int> {}, turn: 0, track: false, anchored: false, steps_max: Regex::STEPS_MAX,
+        };
+        if (r.insensitive) {
+            r.source = Regex::points_folded(pattern);
+        }
+        // counted: the characters of an operand (text, pattern, flags, replacement), whose size is counted before the call (`toil` in `computed`)
+        for (_, flag in flags.chars().codepoints) {
+            if (flag != 'i' && flag != 's' && flag != 'm' && flag != 'x' && flag != 'q') {
+                throw "regular expression: a flag of ${flags} is not supported by this engine (i, s, m, x and q are)";
+            }
+        }
+        if (r.extended && !flags.contains("q")) {
+            // Flag `x`: the whitespace of the pattern is removed before any reading, except inside a class. `a +` is
+            // then `a+`: removed one by one during the reading, the `+` would find nothing to repeat.
+            var kept = Array<int> {};
+            var inside = 0;
+            var from = r.source;
+            // counted: the characters of an operand (text, pattern, flags, replacement), whose size is counted before the call (`toil` in `computed`)
+            for (var i = 0; i < from.size(); i++) {
+                var c = from[i];
+                if (c == 92 && i + 1 < from.size()) {
+                    kept.add(c);
+                    kept.add(from[i + 1]);
+                    i = i + 1;
+                } else {
+                    if (c == 91) {
+                        inside = inside + 1;
+                    } else if (c == 93 && inside > 0) {
+                        inside = inside - 1;
+                    }
+                    if (inside > 0 || !(c == 32 || c == 9 || c == 10 || c == 13)) {
+                        kept.add(c);
+                    }
+                }
+            }
+            r.source = kept;
+        }
+        if (flags.contains("q")) {
+            // plain text: every character stands for itself
+            var plain = Array<RxNode> {};
+            // counted: the characters of an operand (text, pattern, flags, replacement), whose size is counted before the call (`toil` in `computed`)
+            for (_, c in r.source) {
+                var n = Regex::node("char");
+                n.c = c;
+                plain.add(n);
+            }
+            r.alts.add(plain);
+            r.choices = 1;
+            return r;
+        }
+        r.alts = r.alternatives();
+        if (r.pos < r.source.size()) {
+            throw "regular expression: unexpected ) at ${r.pos}";
+        }
+        r.empty_turns = Regex::turns_empty(r.alts);
+        return r;
+    }
+
+    // ---------------------------------------------------------------- the pattern compiled into instructions
+
+    static CHAR: int = 0;
+    static ANY: int = 1;
+    static SET: int = 2;
+    static SPLIT: int = 3;
+    static JUMP: int = 4;
+    static SAVE: int = 5;
+    static BOL: int = 6;
+    static EOL: int = 7;
+    static MATCH: int = 8;
+
+    /// Adds an instruction and returns its place. Each instruction written is a step: a pattern that gives too many
+    /// once its repetitions are expanded is refused, saying why.
+    fn emit(op: int, x: int, set: RxNode?): int {
+        this.prog_op.add(op);
+        this.prog_x.add(x);
+        this.prog_y.add(0);
+        this.prog_set.add(set);
+        this.mark.add(0);
+        var limits = this.limits;
+        if (limits != null) {
+            limits.work(1);
+        }
+        if (this.prog_op.size() > Regex::PROGRAM_MAX) {
+            throw "execution: regular expression too costly: the pattern gives more than ${Regex::PROGRAM_MAX} instructions once its repetitions are expanded (`a{1000}` gives a thousand), on a text too long for backtracking alone";
+        }
+        return this.prog_op.size() - 1;
+    }
+
+    /// Compiles the pattern into instructions. The search follows them all together, position by position (see
+    /// `search`). Done once, the first time the search without backtracking is used: an ordinary pattern on an
+    /// ordinary text does not pay for it.
+    fn program() {
+        if (this.prog_op.size() > 0) {
+            if (this.prog_op[this.prog_op.size() - 1] == Regex::MATCH) {
+                return;
+            }
+            // a compilation stopped halfway (pattern too large) is done again, and refused in the same way
+            this.prog_op = Array<int> {};
+            this.prog_x = Array<int> {};
+            this.prog_y = Array<int> {};
+            this.prog_set = Array<RxNode?> {};
+            this.mark = Array<int> {};
+        }
+        this.emit_alts(this.alts);
+        this.emit(Regex::MATCH, 0, null);
+        // a pattern whose every choice starts with `^`, outside the `m` flag, only matches at the start of the text
+        this.anchored = !this.multiline && this.alts.size() > 0;
+        // counted: the top-level choices of the pattern, counted when the pattern was read (`alternatives`)
+        for (var a = 0; a < this.alts.size(); a++) {
+            var first = this.alts[a];
+            if (first.size() == 0 || first[0].kind != "start" || first[0].min < 1) {
+                this.anchored = false;
+            }
+        }
+    }
+
+    /// Choices: the first one first, as the backtracking search tried them.
+    fn emit_alts(alts: Array<Array<RxNode>>) {
+        var ends = Array<int> {};
+        // counted: each instruction written counts one step (`emit`)
+        for (var a = 0; a < alts.size(); a++) {
+            var split = -1;
+            if (a < alts.size() - 1) {
+                split = this.emit(Regex::SPLIT, 0, null);
+                this.prog_x.set(split, this.prog_op.size());
+            }
+            var nodes = alts[a];
+            // counted: each instruction written counts one step (`emit`)
+            for (var i = 0; i < nodes.size(); i++) {
+                this.emit_node(nodes[i]);
+            }
+            if (split >= 0) {
+                ends.add(this.emit(Regex::JUMP, 0, null));
+                this.prog_y.set(split, this.prog_op.size());
+            }
+        }
+        // counted: one jump instruction per choice, already counted when it was written
+        for (var i = 0; i < ends.size(); i++) {
+            this.prog_x.set(ends[i], this.prog_op.size());
+        }
+    }
+
+    /// An element and its repetition: as many copies as its minimum, then a loop (`*`, `+`, `{n,}`) or optional
+    /// copies (`?`, `{n,m}`). The longest match first.
+    fn emit_node(n: RxNode) {
+        // counted: each instruction written counts one step (`emit`)
+        for (var i = 0; i < n.min; i++) {
+            this.emit_once(n);
+        }
+        if (n.max < 0) {
+            var again = this.emit(Regex::SPLIT, 0, null);
+            this.prog_x.set(again, this.prog_op.size());
+            this.emit_once(n);
+            this.emit(Regex::JUMP, again, null);
+            this.prog_y.set(again, this.prog_op.size());
+            return;
+        }
+        var skips = Array<int> {};
+        // counted: each instruction written counts one step (`emit`)
+        for (var i = n.min; i < n.max; i++) {
+            var maybe = this.emit(Regex::SPLIT, 0, null);
+            this.prog_x.set(maybe, this.prog_op.size());
+            this.emit_once(n);
+            skips.add(maybe);
+        }
+        // counted: one instruction per optional copy, already counted when it was written
+        for (var i = 0; i < skips.size(); i++) {
+            this.prog_y.set(skips[i], this.prog_op.size());
+        }
+    }
+
+    fn emit_once(n: RxNode) {
+        if (n.kind == "char") {
+            this.emit(Regex::CHAR, n.c, null);
+        } else if (n.kind == "any") {
+            this.emit(Regex::ANY, 0, null);
+        } else if (n.kind == "set") {
+            this.emit(Regex::SET, 0, n);
+        } else if (n.kind == "start") {
+            this.emit(Regex::BOL, 0, null);
+        } else if (n.kind == "end") {
+            this.emit(Regex::EOL, 0, null);
+        } else {
+            if (n.number > 0) {
+                this.emit(Regex::SAVE, n.number * 2, null);
+            }
+            this.emit_alts(n.alts);
+            if (n.number > 0) {
+                this.emit(Regex::SAVE, n.number * 2 + 1, null);
+            }
+        }
+    }
+
+    /// Alternatives separated by `|`, up to the end or to a closing bracket.
+    fn alternatives(): Array<Array<RxNode>> {
+        var out = Array<Array<RxNode>> {};
+        var current = Array<RxNode> {};
+        // counted: the characters of an operand (text, pattern, flags, replacement), whose size is counted before the call (`toil` in `computed`)
+        while (this.pos < this.source.size() && this.source[this.pos] != 41) {
+            var c = this.source[this.pos];
+            if (c == 124) {
+                out.add(current);
+                this.choices = this.choices + 1;
+                current = Array<RxNode> {};
+                this.pos = this.pos + 1;
+            } else if (this.extended && (c == 32 || c == 9 || c == 10 || c == 13)) {
+                this.pos = this.pos + 1;
+            } else {
+                // each element read from the pattern is a step: a one-megabyte pattern reads the clock
+                var limits = this.limits;
+                if (limits != null) {
+                    limits.work(1);
+                }
+                var n = this.atom();
+                this.quantifier(n);
+                current.add(n);
+            }
+        }
+        out.add(current);
+        this.choices = this.choices + 1;
+        return out;
+    }
+
+    /// Counts one more group or class open in the pattern, and refuses the pattern beyond the ceiling.
+    fn open() {
+        this.nesting = this.nesting + 1;
+        if (this.nesting > Regex::NESTING_MAX) {
+            throw "regular expression: pattern nested too deeply: more than ${Regex::NESTING_MAX} groups or classes open one inside the other, at ${this.pos - 1}";
+        }
+    }
+
+    /// One element: a character, a class, a group, an anchor.
+    fn atom(): RxNode {
+        var c = this.source[this.pos];
+        this.pos = this.pos + 1;
+        if (c == 46) {
+            return Regex::node("any");
+        }
+        if (c == 94) {
+            return Regex::node("start");
+        }
+        if (c == 36) {
+            return Regex::node("end");
+        }
+        if (c == 40) {
+            // a group; `(?:` opens one too
+            var g = Regex::node("group");
+            if (this.pos + 1 < this.source.size() && this.source[this.pos] == 63 && this.source[this.pos + 1] == 58) {
+                this.pos = this.pos + 2;
+            } else {
+                this.groups = this.groups + 1;
+                g.number = this.groups;
+            }
+            this.open();
+            g.alts = this.alternatives();
+            this.nesting = this.nesting - 1;
+            if (this.pos >= this.source.size()) {
+                throw "regular expression: group not closed";
+            }
+            this.pos = this.pos + 1;
+            return g;
+        }
+        if (c == 91) {
+            return this.class();
+        }
+        if (c == 92) {
+            return this.escape(null);
+        }
+        if (c == 42 || c == 43 || c == 63) {
+            throw "regular expression: nothing to repeat at ${this.pos - 1}";
+        }
+        var n = Regex::node("char");
+        n.c = c;
+        return n;
+    }
+
+    /// What follows a backslash: a class (`\d`), or a character taken as itself. Inside a class,
+    /// `into` receives the bounds instead.
+    fn escape(into: RxNode?): RxNode {
+        if (this.pos >= this.source.size()) {
+            throw "regular expression: backslash at the end";
+        }
+        var c = this.source[this.pos];
+        this.pos = this.pos + 1;
+        var n = Regex::node("set");
+        if (into != null) {
+            n = into;
+        }
+        if (c == 100 || c == 68) {
+            Regex::range(n, 48, 57);
+        } else if (c == 119 || c == 87) {
+            Regex::range(n, 48, 57);
+            Regex::range(n, 65, 90);
+            Regex::range(n, 97, 122);
+            Regex::range(n, 95, 95);
+            Regex::range(n, 192, 1114111);
+        } else if (c == 115 || c == 83) {
+            Regex::range(n, 32, 32);
+            Regex::range(n, 9, 10);
+            Regex::range(n, 13, 13);
+        } else {
+            // A letter or a digit after a backslash that this engine does not know (\b, \p{L}, \1 and the
+            // like) is refused: taken as the character itself, the pattern would match something else, silently.
+            var known = c == 110 || c == 116 || c == 114;
+            if (!known && ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122))) {
+                throw "regular expression: the escape at ${this.pos - 1} (a backslash and a letter or a digit, such as \\b, \\p or \\1) is not supported by this engine";
+            }
+            // a character taken as itself: \. \\ \[ and the like, and \n \t \r
+            var literal = c;
+            if (c == 110) {
+                literal = 10;
+            } else if (c == 116) {
+                literal = 9;
+            } else if (c == 114) {
+                literal = 13;
+            }
+            var plain = Regex::node("char");
+            plain.c = literal;
+            return plain;
+        }
+        // \D, \W and \S: the class negated; inside a class, only the plain forms are read
+        if (c == 68 || c == 87 || c == 83) {
+            if (into != null) {
+                throw "regular expression: negated class inside a class";
+            }
+            n.negate = true;
+        }
+        if (into == null) {
+            this.tidy(n);
+        }
+        return n;
+    }
+
+    /// Tidies the ranges of a class: sorted, and those that touch or overlap merged into one. Testing a character
+    /// (`takes`) then uses a binary search: it depends not on how the class is written, but on what it means. A class
+    /// of 5,000 times the same letter is one range. Each bound fits in 21 bits: a range sorts as a single number.
+    fn tidy(n: RxNode) {
+        var pairs = Array<int> {};
+        // counted: the ranges of the class, counted in this function (`limits.work`)
+        for (var i = 0; i < n.ranges.size(); i = i + 2) {
+            pairs.add(n.ranges[i] * 2097152 + n.ranges[i + 1]);
+        }
+        var limits = this.limits;
+        if (limits != null) {
+            limits.work(pairs.size() * 4);
+        }
+        pairs.sort(SortOrder::asc);
+        var merged = Array<int> {};
+        // counted: the ranges of the class, counted in this function (`limits.work`)
+        for (var i = 0; i < pairs.size(); i++) {
+            var from = pairs[i] / 2097152;
+            var to = pairs[i] % 2097152;
+            var last = merged.size() - 1;
+            if (last >= 1 && from <= merged[last] + 1) {
+                if (to > merged[last]) {
+                    merged.set(last, to);
+                }
+            } else {
+                merged.add(from);
+                merged.add(to);
+            }
+        }
+        n.ranges = merged;
+    }
+
+    /// True if the character is in one of the ranges tidied by `tidy`, found by binary search.
+    static fn inside(ranges: Array<int>, c: int): bool {
+        var low = 0;
+        var high = ranges.size() / 2 - 1;
+        // counted: binary search among the ranges of the class, counted when the class was tidied (`tidy`)
+        while (low <= high) {
+            var middle = (low + high) / 2;
+            if (c < ranges[middle * 2]) {
+                high = middle - 1;
+            } else if (c > ranges[middle * 2 + 1]) {
+                low = middle + 1;
+            } else {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static fn range(n: RxNode, from: int, to: int) {
+        n.ranges.add(from);
+        n.ranges.add(to);
+    }
+
+    /// A class between square brackets.
+    ///
+    /// What is written in a class is read as XML Schema defines it, or refused, saying why: never misread
+    /// silently. A subtraction (`[a-z-[aeiou]]`) is read. A bare opening bracket, a reversed range or a range bounded
+    /// by `\d` are refused. A range may have an escape as a bound.
+    fn class(): RxNode {
+        var n = Regex::node("set");
+        if (this.pos < this.source.size() && this.source[this.pos] == 94) {
+            n.negate = true;
+            this.pos = this.pos + 1;
+        }
+        var first = true;
+        // counted: the characters of an operand (text, pattern, flags, replacement), whose size is counted before the call (`toil` in `computed`)
+        while (this.pos < this.source.size() && (this.source[this.pos] != 93 || first)) {
+            var c = this.source[this.pos];
+            if (!first && c == 45 && this.pos + 1 < this.source.size() && this.source[this.pos + 1] == 91) {
+                // `-[`: the class that follows is subtracted, and ends this one
+                this.pos = this.pos + 2;
+                this.open();
+                n.minus = this.class();
+                this.nesting = this.nesting - 1;
+                if (this.pos >= this.source.size() || this.source[this.pos] != 93) {
+                    throw "regular expression: a class subtraction must end its class, at ${this.pos}";
+                }
+                this.pos = this.pos + 1;
+                this.tidy(n);
+                return n;
+            }
+            first = false;
+            if (c == 91) {
+                throw "regular expression: inside a class, an opening bracket is written \\[, at ${this.pos}";
+            }
+            var from = this.class_item(n);
+            if (from < 0) {
+                // `\d`, `\w` or `\s`: its bounds are already in the class
+                continue;
+            }
+            if (this.pos + 1 < this.source.size() && this.source[this.pos] == 45 && this.source[this.pos + 1] != 93 && this.source[this.pos + 1] != 91) {
+                // a range: a-z
+                this.pos = this.pos + 1;
+                var to = this.class_item(null);
+                if (to < from) {
+                    throw "regular expression: reversed range in a class, at ${this.pos - 1}";
+                }
+                Regex::range(n, from, to);
+            } else {
+                Regex::range(n, from, from);
+            }
+        }
+        if (this.pos >= this.source.size()) {
+            throw "regular expression: class not closed";
+        }
+        this.pos = this.pos + 1;
+        this.tidy(n);
+        return n;
+    }
+
+    /// One element of a class: the character read, or -1 for `\d`, `\w` and `\s`, whose bounds are added to `into`.
+    /// Without `into`, the element bounds a range, and a class cannot bound one.
+    fn class_item(into: RxNode?): int {
+        var c = this.source[this.pos];
+        this.pos = this.pos + 1;
+        if (c != 92) {
+            return c;
+        }
+        if (this.pos >= this.source.size()) {
+            throw "regular expression: backslash at the end";
+        }
+        var e = this.source[this.pos];
+        if (e == 100 || e == 119 || e == 115 || e == 68 || e == 87 || e == 83) {
+            if (into == null) {
+                throw "regular expression: a class (\\d, \\w, \\s) cannot bound a range, at ${this.pos - 1}";
+            }
+            this.escape(into);
+            return -1;
+        }
+        return this.escape(null).c;
+    }
+
+    /// The repetition that follows an element, if any.
+    fn quantifier(n: RxNode) {
+        if (this.pos >= this.source.size()) {
+            return;
+        }
+        var c = this.source[this.pos];
+        if (c == 42) {
+            n.min = 0;
+            n.max = -1;
+        } else if (c == 43) {
+            n.max = -1;
+        } else if (c == 63) {
+            n.min = 0;
+        } else if (c == 123) {
+            // {n}, {n,} or {n,m}
+            var j = this.pos + 1;
+            var low = 0;
+            var high = -2;
+            var digits = 0;
+            // counted: the characters of an operand (text, pattern, flags, replacement), whose size is counted before the call (`toil` in `computed`)
+            while (j < this.source.size() && this.source[j] >= 48 && this.source[j] <= 57) {
+                low = low * 10 + this.source[j] - 48;
+                if (low > Regex::REPEAT_MAX) {
+                    // without this ceiling, the number would overflow, and GreyCat's raw error would come out as it is
+                    throw "regular expression: repetition too large at ${this.pos}: more than ${Regex::REPEAT_MAX} times";
+                }
+                digits = digits + 1;
+                j = j + 1;
+            }
+            if (j < this.source.size() && this.source[j] == 44) {
+                j = j + 1;
+                high = -1;
+                // counted: the characters of an operand (text, pattern, flags, replacement), whose size is counted before the call (`toil` in `computed`)
+                while (j < this.source.size() && this.source[j] >= 48 && this.source[j] <= 57) {
+                    if (high < 0) {
+                        high = 0;
+                    }
+                    high = high * 10 + this.source[j] - 48;
+                    if (high > Regex::REPEAT_MAX) {
+                        throw "regular expression: repetition too large at ${this.pos}: more than ${Regex::REPEAT_MAX} times";
+                    }
+                    j = j + 1;
+                }
+            }
+            if (digits == 0 || j >= this.source.size() || this.source[j] != 125) {
+                throw "regular expression: malformed repetition at ${this.pos}";
+            }
+            n.min = low;
+            if (high == -2) {
+                n.max = low;
+            } else {
+                if (high >= 0 && high < low) {
+                    throw "regular expression: reversed repetition ({${low},${high}}) at ${this.pos}";
+                }
+                n.max = high;
+            }
+            this.pos = j;
+        } else {
+            return;
+        }
+        this.pos = this.pos + 1;
+        // a `?` after a repetition asks for the shortest. Whether a text matches does not depend on it; what
+        // a replacement takes does: `replaced` refuses such a pattern rather than replace too much.
+        if (this.pos < this.source.size() && this.source[this.pos] == 63) {
+            this.pos = this.pos + 1;
+            this.lazy = true;
+        }
+    }
+
+    /// Whether one character matches an element that takes one character.
+    fn takes(n: RxNode, c: int): bool {
+        if (n.kind == "any") {
+            return this.dot_all || (c != 10 && c != 13);
+        }
+        if (n.kind == "char") {
+            return n.c == c || (this.insensitive && Regex::fold(n.c) == Regex::fold(c));
+        }
+        // the ranges are tidied (`tidy`): the test does not depend on their number
+        var inside = Regex::inside(n.ranges, c);
+        if (!inside && this.insensitive) {
+            var f = Regex::fold(c);
+            inside = Regex::inside(n.ranges, f) || (f >= 97 && Regex::inside(n.ranges, f - 32));
+        }
+        var taken = inside != n.negate;
+        var minus = n.minus;
+        if (taken && minus != null) {
+            return !this.takes(minus, c);
+        }
+        return taken;
+    }
+
+    /// Matches `nodes` from `idx` at `pos`, then what `frame` holds. Returns where the whole match ends, -1 for none.
+    ///
+    /// `depth` counts the calls of `sequence` and `repeat` in progress. What offers no choice (an anchor, an element
+    /// taken once, the rest of a frame) moves on through a loop, without a call: a long plain-text pattern does not
+    /// deepen the stack. A choice (a repetition, a group) costs a call, and the ceiling `DEPTH_MAX` stops the search
+    /// well before GreyCat's limit.
+    fn sequence(nodes: Array<RxNode>, idx: int, pos: int, frame: RxFrame?, text: Array<int>, depth: int): int {
+        if (depth > Regex::DEPTH_MAX) {
+            // too deep for the stack: the search without backtracking takes over
+            throw Regex::SWITCH;
+        }
+        // counted: each turn counts one step, and stops at the backtracking step count (`budget`)
+        while (true) {
+            this.steps = this.steps + 1;
+            if (this.steps % 16384 == 0) {
+                this.clock();
+            }
+            if (this.steps > this.budget) {
+                // backtracking has tried enough: the search without backtracking takes over
+                throw Regex::SWITCH;
+            }
+            if (idx >= nodes.size()) {
+                if (frame == null) {
+                    return pos;
+                }
+                var repeated = frame.repeat;
+                if (repeated != null) {
+                    // one more turn of a repeated group is done: what it took is what the group captures,
+                    // unless the rest fails
+                    var g = repeated.number * 2;
+                    var old_start = -1;
+                    var old_end = -1;
+                    if (g > 0) {
+                        old_start = this.caps[g];
+                        old_end = this.caps[g + 1];
+                        this.caps[g] = frame.start;
+                        this.caps[g + 1] = pos;
+                        this.dirty = true;
+                    }
+                    var end = -1;
+                    // A turn that took nothing, in a repetition without a maximum that already has its minimum, does
+                    // not count: it would start again for ever. The search without backtracking does the same (an
+                    // instruction is taken only once per position), and both return the same groups.
+                    if (pos != frame.start || frame.count < repeated.min || repeated.max >= 0) {
+                        end = this.repeat(repeated, frame.count + 1, frame.nodes, frame.idx, pos, frame.next, text, depth + 1);
+                    }
+                    if (end < 0 && g > 0) {
+                        this.caps[g] = old_start;
+                        this.caps[g + 1] = old_end;
+                    }
+                    return end;
+                }
+                // the rest of the frame, without a call
+                nodes = frame.nodes;
+                idx = frame.idx;
+                frame = frame.next;
+                continue;
+            }
+            var n = nodes[idx];
+            if (n.kind == "start") {
+                if (pos == 0 || (this.multiline && text[pos - 1] == 10)) {
+                    idx = idx + 1;
+                    continue;
+                }
+                return -1;
+            }
+            if (n.kind == "end") {
+                if (pos == text.size() || (this.multiline && text[pos] == 10)) {
+                    idx = idx + 1;
+                    continue;
+                }
+                return -1;
+            }
+            if (n.kind != "group" && n.min == 1 && n.max == 1) {
+                // an element taken exactly once: it takes the character, or the search fails here
+                if (pos < text.size() && this.takes(n, text[pos])) {
+                    idx = idx + 1;
+                    pos = pos + 1;
+                    continue;
+                }
+                return -1;
+            }
+            return this.repeat(n, 0, nodes, idx, pos, frame, text, depth + 1);
+        }
+        return -1;
+    }
+
+    /// The element `nodes[idx]`, already matched `count` times: once more if it can, else what follows.
+    fn repeat(n: RxNode, count: int, nodes: Array<RxNode>, idx: int, pos: int, frame: RxFrame?, text: Array<int>, depth: int): int {
+        if (n.max < 0 || count < n.max) {
+            if (n.kind == "group") {
+                // by index: GreyCat caps how many `for … in` may be open at once, and this function calls itself
+                // counted: each turn calls `sequence`, which counts one step
+                for (var a = 0; a < n.alts.size(); a++) {
+                    var inner = RxFrame { nodes: nodes, idx: idx, next: frame, repeat: n, count: count, start: pos };
+                    var end = this.sequence(n.alts[a], 0, pos, inner, text, depth + 1);
+                    if (end >= 0) {
+                        return end;
+                    }
+                }
+            } else {
+                // One character at a time, by a loop and not by a call per character: a long text does not
+                // deepen the stack. As many as it can take, then one given back at each failure of what follows.
+                var taken = count;
+                var here = pos;
+                // counted: the characters taken are counted just after the loop (`spent`)
+                while ((n.max < 0 || taken < n.max) && here < text.size() && this.takes(n, text[here])) {
+                    taken = taken + 1;
+                    here = here + 1;
+                    if ((taken - count) % 256 == 0) {
+                        // the clock is read during a long take: a class subtracted fifty times costs fifty tests
+                        // per character, and 1 MB would go by without a reading
+                        this.clock();
+                    }
+                }
+                // each character taken is a step: the greedy take counts like the rest of the search
+                this.spent(taken - count);
+                // counted: as many turns as characters taken, already counted
+                while (taken > count) {
+                    if (taken >= n.min) {
+                        var end = this.sequence(nodes, idx + 1, here, frame, text, depth + 1);
+                        if (end >= 0) {
+                            return end;
+                        }
+                    }
+                    taken = taken - 1;
+                    here = here - 1;
+                }
+            }
+        }
+        if (count >= n.min) {
+            return this.sequence(nodes, idx + 1, pos, frame, text, depth + 1);
+        }
+        return -1;
+    }
+
+    /// Where a match that starts at `pos` ends, -1 when there is none.
+    ///
+    /// The group places are made only once, and cleared only when a search has written into them. Made again at every
+    /// position of the text, a pattern of 2,000 groups on a text of 32,000 characters would write 130 million places
+    /// without counting a step.
+    fn at_position(text: Array<int>, pos: int): int {
+        var before = this.steps;
+        var places = (this.groups + 1) * 2;
+        if (this.caps.size() != places) {
+            var caps = Array<int> {};
+            caps.fill(places, -1);
+            this.caps = caps;
+            this.dirty = false;
+        } else if (this.dirty) {
+            // counted: the group places are counted just after the loop (`steps`)
+            for (var g = 0; g < places; g++) {
+                this.caps[g] = -1;
+            }
+            this.dirty = false;
+            this.steps = this.steps + this.groups;
+        }
+        // each position tried is a step: a long text counts, even when nothing in it matches
+        // (the count jumps: the clock is read when it passes a multiple of 16,384, not when it lands exactly on one)
+        this.steps = this.steps + 1;
+        if (this.steps / 16384 != before / 16384) {
+            this.clock();
+        }
+        // counted: each turn calls `sequence`, which counts one step
+        for (var a = 0; a < this.alts.size(); a++) {
+            var end = this.sequence(this.alts[a], 0, pos, null, text, 1);
+            if (end >= 0) {
+                return end;
+            }
+        }
+        return -1;
+    }
+
+    /// Before copying `more` characters into an output that holds `written`: the ceiling of a value is checked on the
+    /// size it will have, and the work is counted from what is about to be written.
+    fn copying(written: int, more: int) {
+        var limits = this.limits;
+        if (limits != null) {
+            limits.room(written + more);
+            limits.toil(more * 16);
+        }
+    }
+
+    /// Counts `units` steps in one go: the clock is read when the count passes a multiple of 16,384, and the search
+    /// is stopped at the step ceiling.
+    fn spent(units: int) {
+        var before = this.steps;
+        this.steps = before + units;
+        if (this.steps / 16384 != before / 16384) {
+            this.clock();
+        }
+        if (this.budget > 0 && this.steps > this.budget) {
+            // backtracking has tried enough: the search without backtracking takes over
+            throw Regex::SWITCH;
+        }
+        if (this.steps > this.steps_max) {
+            throw "execution: regular expression too costly: more than ${this.steps_max} steps on a single value. Simplify the expression or shorten the text.";
+        }
+    }
+
+    /// Reads the clock of the query, when the pattern serves one.
+    fn clock() {
+        var limits = this.limits;
+        if (limits != null) {
+            limits.late();
+        }
+    }
+
+    /// Adds to a list of threads the instruction `pc` and everything it reaches without taking a character (jumps,
+    /// choices, group starts and ends, anchors), in order of preference. An instruction already taken in this turn is
+    /// not taken again: this is what bounds the work of a position by the size of the pattern.
+    fn follow(pcs: Array<int>, held: Array<Array<int>>, pc0: int, pos: int, caps0: Array<int>, text: Array<int>) {
+        var todo = Array<int> {};
+        var todo_caps = Array<Array<int>> {};
+        todo.add(pc0);
+        todo_caps.add(caps0);
+        while (todo.size() > 0) {
+            var last = todo.size() - 1;
+            var pc = todo[last];
+            var caps = todo_caps[last];
+            todo.remove(last);
+            todo_caps.remove(last);
+            this.spent(1);
+            if (this.mark[pc] == this.turn) {
+                continue;
+            }
+            this.mark.set(pc, this.turn);
+            var op = this.prog_op[pc];
+            if (op == Regex::JUMP) {
+                todo.add(this.prog_x[pc]);
+                todo_caps.add(caps);
+            } else if (op == Regex::SPLIT) {
+                // the second choice is pushed first: the first will be followed first
+                todo.add(this.prog_y[pc]);
+                todo_caps.add(caps);
+                todo.add(this.prog_x[pc]);
+                todo_caps.add(caps);
+            } else if (op == Regex::SAVE) {
+                var noted = caps;
+                if (this.track) {
+                    // the group places are copied only when a thread writes into them
+                    noted = Array<int> {};
+                    noted.add_all(caps);
+                    noted.set(this.prog_x[pc], pos);
+                    this.spent(caps.size());
+                }
+                todo.add(pc + 1);
+                todo_caps.add(noted);
+            } else if (op == Regex::BOL) {
+                if (pos == 0 || (this.multiline && text[pos - 1] == 10)) {
+                    todo.add(pc + 1);
+                    todo_caps.add(caps);
+                }
+            } else if (op == Regex::EOL) {
+                if (pos == text.size() || (this.multiline && text[pos] == 10)) {
+                    todo.add(pc + 1);
+                    todo_caps.add(caps);
+                }
+            } else {
+                pcs.add(pc);
+                held.add(caps);
+            }
+        }
+    }
+
+    /// The group places of a thread that starts at `start`: all empty, except the start of the match.
+    fn fresh(start: int): Array<int> {
+        var caps = Array<int> {};
+        if (this.track) {
+            caps.fill((this.groups + 1) * 2, -1);
+            caps.set(0, start);
+        }
+        return caps;
+    }
+
+    /// The first match of the pattern from `from`: returns where it ends, -1 when there is none. `caps` then holds
+    /// where it starts (place 0) and what each group took, when `track` is true.
+    ///
+    /// The search never backtracks. It moves one character at a time and follows together every state of the
+    /// pattern still possible (the "threads"), in order of preference: the match that starts earliest, then, within a
+    /// choice or a repetition, the one the pattern prefers. Each instruction is taken only once per position: the
+    /// work is bounded by the length of the text multiplied by the size of the pattern. An ordinary pattern on a long
+    /// text (`.*mot` when the word is missing, a group repeated a thousand times) therefore answers, where
+    /// backtracking would start again at every position and end up refused.
+    fn search(text: Array<int>, from: int): int {
+        var n = text.size();
+        var pcs = Array<int> {};
+        var held = Array<Array<int>> {};
+        var matched = -1;
+        this.turn = this.turn + 1;
+        this.follow(pcs, held, 0, from, this.fresh(from), text);
+        var pos = from;
+        while (pos <= n) {
+            this.spent(1);
+            var next_pcs = Array<int> {};
+            var next_held = Array<Array<int>> {};
+            this.turn = this.turn + 1;
+            for (var i = 0; i < pcs.size(); i++) {
+                var pc = pcs[i];
+                var op = this.prog_op[pc];
+                this.spent(1);
+                if (op == Regex::MATCH) {
+                    // a match: the less preferred threads are dropped, the others may still extend it
+                    matched = pos;
+                    if (this.track) {
+                        var caps = Array<int> {};
+                        caps.add_all(held[i]);
+                        caps.set(1, pos);
+                        this.caps = caps;
+                    }
+                    break;
+                }
+                if (pos < n) {
+                    var c = text[pos];
+                    var taken = false;
+                    if (op == Regex::CHAR) {
+                        var wanted = this.prog_x[pc];
+                        taken = wanted == c || (this.insensitive && Regex::fold(wanted) == Regex::fold(c));
+                    } else if (op == Regex::ANY) {
+                        taken = this.dot_all || (c != 10 && c != 13);
+                    } else {
+                        taken = this.takes(this.prog_set[pc]!!, c);
+                    }
+                    if (taken) {
+                        this.follow(next_pcs, next_held, pc + 1, pos + 1, held[i], text);
+                    }
+                }
+            }
+            if (matched < 0 && pos < n && !this.anchored) {
+                // as long as nothing has matched, a match may also start at the next position: it is the least
+                // preferred thread, added after all the others
+                this.follow(next_pcs, next_held, 0, pos + 1, this.fresh(pos + 1), text);
+            }
+            pcs = next_pcs;
+            held = next_held;
+            if (pcs.size() == 0 && (matched >= 0 || this.anchored)) {
+                // no thread left, and no match can start further on
+                break;
+            }
+            pos = pos + 1;
+        }
+        return matched;
+    }
+
+    /// What the backtracking search throws when it hands over.
+    static SWITCH: String = "regex: the search without backtracking takes over";
+
+    /// Prepares a search in a text of `size` characters. Backtracking tries first, within a step count proportional
+    /// to the text: it is the fastest on an ordinary pattern and an ordinary text.
+    fn begin(size: int) {
+        this.steps = 0;
+        // The search is chosen from the pattern, before starting.
+        // - A pattern that starts with an unbounded repetition, with no anchor before it (`.*mot`, `\s+x`), reads the
+        //   text again at every position when the rest is missing: the search without backtracking is used at once.
+        // - Otherwise backtracking tries, within a step count per character that follows the number of choices of
+        //   the pattern: twenty words separated by `|` cost twenty-two steps per character, and that is not a costly
+        //   pattern. With a fixed count of sixteen steps, such a pattern would read the whole text twice (3.5 times
+        //   slower).
+        // - The leading repetition only decides on a long text (`LONG_TEXT`). On a short text, backtracking answers
+        //   in a few steps per character, and the search without backtracking cost six times more (`.*` followed by a
+        //   word near the end of a 70-character label).
+        // - An unbounded repeated group one of whose turns may take nothing (`(\w?(|\s))+`) is the only case where
+        //   the two searches do not return the same match. Such a pattern always starts with the search without
+        //   backtracking, whatever the size of the text: its answer does not depend on which search runs. It is
+        //   also the pattern that backtracking reads in a time that explodes.
+        if (this.empty_turns || (size > Regex::LONG_TEXT && this.forward_first())) {
+            this.budget = 0;
+            return;
+        }
+        this.budget = (4 + 2 * this.choices) * (size + 16);
+        if (this.budget > this.steps_max) {
+            this.budget = this.steps_max;
+        }
+    }
+
+    /// True when one of these choices may take nothing: all its elements are optional, anchors, or groups that may
+    /// themselves take nothing.
+    static fn hollow(alts: Array<Array<RxNode>>): bool {
+        // counted: the elements of the pattern, counted when it was read (`alternatives`)
+        for (var a = 0; a < alts.size(); a++) {
+            var nodes = alts[a];
+            var empty = true;
+            // counted: the elements of the pattern, counted when it was read (`alternatives`)
+            for (var i = 0; i < nodes.size() && empty; i++) {
+                var n = nodes[i];
+                empty = n.min == 0 || n.kind == "start" || n.kind == "end" || (n.kind == "group" && Regex::hollow(n.alts));
+            }
+            if (empty) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// True when the pattern holds, at any level, an unbounded repeated group one of whose turns may take nothing.
+    static fn turns_empty(alts: Array<Array<RxNode>>): bool {
+        // counted: the elements of the pattern, counted when it was read (`alternatives`)
+        for (var a = 0; a < alts.size(); a++) {
+            var nodes = alts[a];
+            // counted: the elements of the pattern, counted when it was read (`alternatives`)
+            for (var i = 0; i < nodes.size(); i++) {
+                var n = nodes[i];
+                if (n.kind == "group") {
+                    if (n.max < 0 && Regex::hollow(n.alts)) {
+                        return true;
+                    }
+                    if (Regex::turns_empty(n.alts)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /// True when a top-level choice starts with an unbounded repetition that nothing anchors.
+    fn forward_first(): bool {
+        // counted: the top-level choices of the pattern, counted when the pattern was read (`alternatives`)
+        for (var a = 0; a < this.alts.size(); a++) {
+            var first = this.alts[a];
+            if (first.size() > 0 && first[0].max < 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// The first match of the pattern from `from`: returns where it ends, -1 when there is none. Group places 0 and 1
+    /// say where it starts and ends; the others, what each group took (`track`).
+    ///
+    /// Two searches, one answer (`test_the_two_searches_agree` compares them). Backtracking tries first. When it
+    /// exceeds its step count (a long text the pattern reads again at every position) or its depth (a group repeated
+    /// a thousand times), the search without backtracking resumes at the same place: its work is bounded by the text
+    /// multiplied by the pattern, and the steps lost before it by 16 times the text.
+    fn first(text: Array<int>, from: int, track: bool): int {
+        if (this.budget > 0) {
+            try {
+                // counted: each position tried counts one step (`at_position`)
+                for (var p = from; p <= text.size(); p++) {
+                    var end = this.at_position(text, p);
+                    if (end >= 0) {
+                        this.caps.set(0, p);
+                        this.caps.set(1, end);
+                        this.dirty = true;
+                        return end;
+                    }
+                }
+                return -1;
+            } catch (e) {
+                // the message as it was written: throwing the caught error again would wrap it a second time, and
+                // "execution: " would no longer lead, where the bridge looks for it to answer 500 rather than 400
+                var told = e.message ?? "${e}";
+                if (told != Regex::SWITCH) {
+                    throw told;
+                }
+                this.budget = 0;
+                // the steps of the abandoned backtracking are not taken from the ceiling of the second search:
+                // otherwise, `.*mot` on 900 KB would be refused for steps the pattern did not cost
+                this.steps = 0;
+            }
+        }
+        this.track = track;
+        try {
+            this.program();
+        } catch (e) {
+            throw e.message ?? "${e}";
+        }
+        if (track && this.prog_op.size() * (this.groups + 1) * 2 > Regex::PLACES_MAX) {
+            // each thread of the search holds the places of every group: their product is capped
+            throw "execution: regular expression too costly: ${this.groups} groups in a pattern of ${this.prog_op.size()} instructions, on a text the replacement must read again. Remove groups ((?:…) does not count as one) or shorten the pattern.";
+        }
+        try {
+            var end = this.search(text, from);
+            this.dirty = true;
+            return end;
+        } catch (e) {
+            throw e.message ?? "${e}";
+        }
+    }
+
+    /// Whether the pattern matches somewhere in the text.
+    fn found(text: String): bool {
+        var points = this.read(text);
+        this.begin(points.size());
+        return this.first(points, 0, false) >= 0;
+    }
+
+    /// The text with each match replaced, from left to right, matches not overlapping.
+    fn replaced(text: String, replacement: String): String {
+        return this.replaced_by(text, replacement, true);
+    }
+
+    /// `replaced`. Without `back`, the search without backtracking answers alone: a test compares the two this way.
+    fn replaced_by(text: String, replacement: String, back: bool): String {
+        if (this.lazy) {
+            throw "regular expression: a shortest repetition (*? or +?) is not supported by this engine in a replacement";
+        }
+        var points = this.read(text);
+        this.begin(points.size());
+        if (!back) {
+            this.budget = 0;
+        }
+        // the characters themselves, to write the result: a number cannot be turned back into a character
+        var letters = text.chars().codepoints;
+        var by_letters = replacement.chars().codepoints;
+        var by = Regex::points(replacement);
+        // The replacement is checked first: `$` is written before a group number, `\` before `$` or `\`. Any other
+        // use is an error (XPath 5.6.3), not a character taken as itself.
+        // counted: the characters of an operand (text, pattern, flags, replacement), whose size is counted before the call (`toil` in `computed`)
+        for (var at_by = 0; at_by < by.size(); at_by++) {
+            if (by[at_by] == 92) {
+                if (at_by + 1 >= by.size() || (by[at_by + 1] != 92 && by[at_by + 1] != 36)) {
+                    throw "regular expression: in a replacement, a backslash may only stand before $ or before another backslash";
+                }
+                at_by = at_by + 1;
+            } else if (by[at_by] == 36 && (at_by + 1 >= by.size() || by[at_by + 1] < 48 || by[at_by + 1] > 57)) {
+                throw "regular expression: in a replacement, $ stands before a group number ($1), and a dollar sign is written \\$";
+            }
+        }
+        var out = Array<char> {};
+        var pos = 0;
+        var limits = this.limits;
+        while (pos <= points.size()) {
+            // the first match from here, in a single pass over the rest of the text
+            var end = this.first(points, pos, true);
+            if (limits != null) {
+                // What is already written is checked at every match: a replacement that grows the text (800 times
+                // `$0`) is stopped at the ceiling of a value, and the clock is read while it writes. A character is
+                // at least one byte: counting in characters refuses nothing wrongly.
+                limits.room(out.size());
+                limits.work(by.size() + 1);
+            }
+            if (end < 0) {
+                // no more matches: the rest of the text is kept as it is
+                this.copying(out.size(), points.size() - pos);
+                // counted: the length of what is copied has just been counted (`copying`)
+                for (var k = pos; k < points.size(); k++) {
+                    out.add(letters[k]);
+                }
+                break;
+            }
+            var start = this.caps[0];
+            if (end == start) {
+                // SPARQL refuses a pattern that matches an empty text
+                throw "regular expression: the pattern of a replacement matches an empty text";
+            }
+            this.copying(out.size(), start - pos);
+            // counted: the length of what is copied has just been counted (`copying`)
+            for (var k = pos; k < start; k++) {
+                out.add(letters[k]);
+            }
+            // the replacement, where `$1` stands for what the first group took and `\$` for a dollar
+            var i = 0;
+            // counted: the length of the replacement is counted at every match (`limits.work(by.size() + 1)`)
+            while (i < by.size()) {
+                var c = by[i];
+                if (c == 92 && i + 1 < by.size()) {
+                    out.add(by_letters[i + 1]);
+                    i = i + 2;
+                } else if (c == 36 && i + 1 < by.size() && by[i + 1] >= 48 && by[i + 1] <= 57) {
+                    // the longest number that names a group of the pattern
+                    var group = by[i + 1] - 48;
+                    i = i + 2;
+                    // counted: the digits of the replacement, counted at every match (`limits.work`)
+                    while (i < by.size() && by[i] >= 48 && by[i] <= 57 && group * 10 + by[i] - 48 <= this.groups) {
+                        group = group * 10 + by[i] - 48;
+                        i = i + 1;
+                    }
+                    // What a group took may be long: the size is checked BEFORE copying it, and the work counted from
+                    // its length. Checked only once per position, a single match of 512 KiB copied 200 times would
+                    // write 100 MiB before the first check.
+                    if (group > 0 && group <= this.groups && this.caps[group * 2] >= 0) {
+                        this.copying(out.size(), this.caps[group * 2 + 1] - this.caps[group * 2]);
+                        // counted: the length of what is copied has just been counted (`copying`)
+                        for (var k = this.caps[group * 2]; k < this.caps[group * 2 + 1]; k++) {
+                            out.add(letters[k]);
+                        }
+                    } else if (group == 0) {
+                        // `$0` is the whole match
+                        this.copying(out.size(), end - start);
+                        // counted: the length of what is copied has just been counted (`copying`)
+                        for (var k = start; k < end; k++) {
+                            out.add(letters[k]);
+                        }
+                    }
+                } else {
+                    out.add(by_letters[i]);
+                    i = i + 1;
+                }
+            }
+            pos = end;
+        }
+        return Chars { codepoints: out }.to_string();
+    }
+}

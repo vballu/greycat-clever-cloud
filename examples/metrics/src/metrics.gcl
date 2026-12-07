@@ -1,0 +1,411 @@
+/// Time series in GreyCat, in the JSON form of a Warp 10 export.
+/// A series is a class and its labels; its points go in a nodeTime.
+/// Indexes: by series key, by class, by application.
+///
+/// Receive, then tidy. Receiving a series writes what belongs to it alone: the series, its points, and
+/// its entry in the key index, so that it is never created twice. The two secondary indexes, by class
+/// and by application, are filled afterwards by a background task, from the `pending` queue. Filling
+/// them series by series during a load would rewrite their blocks at every batch.
+///
+/// Changing a stored type (not @volatile): GreyCat updates the types of an existing store at start, and refuses a
+/// required field added to a type it already holds ("abi update failed: can't add a non-nullable field"): GreyCat
+/// then stops. A stored type only gains nullable fields, never a required one.
+
+/// One line of the export: the JSON of a Warp 10 series (c class, l labels, v points).
+/// The attributes of the export (a) are not kept: GreyCat reads a line without them, ingest and import_file alike. In
+/// Warp 10 they are metadata that can change at any time, outside the identity of a series (its class and labels).
+@volatile
+type GtsLine {
+    c: String;
+    l: Map<String, String>;
+    v: Array<Array<any?>>;
+}
+
+type Series {
+    key: String;
+    cls: String;
+    org: String?;
+    app: String?;
+    labels: Map<String, String>;
+    /// numeric values; a boolean is 1.0 or 0.0
+    values: nodeTime<float>;
+    /// text values, rare
+    texts: nodeTime<String>;
+}
+
+var series: nodeIndex<String, node<Series>>;
+var by_class: nodeIndex<String, nodeIndex<String, node<Series>>>;
+var by_app: nodeIndex<String, nodeIndex<String, node<Series>>>;
+/// Series received, in order of arrival. Those before `LoadState.next` are in the secondary indexes.
+var pending: nodeList<node<Series>>;
+var load_state: node<LoadState?>;
+
+/// State of the load.
+type LoadState {
+    /// true during an initial load: received series wait, nothing is tidied
+    loading: bool;
+    /// position in `pending` of the first series not yet in the secondary indexes
+    next: int;
+}
+
+@volatile
+type IngestResult {
+    series: int;
+    points: int;
+    skipped: int;
+}
+
+@volatile
+type Point {
+    t: time;
+    v: float;
+}
+
+abstract type Metrics {
+    static fn state(): LoadState {
+        var s = load_state.resolve();
+        if (s == null) {
+            s = LoadState { loading: false, next: 0 };
+            load_state.set(s);
+        }
+        return s;
+    }
+
+    /// Puts at most `max` waiting series in the indexes by class and by application.
+    /// One transaction. Returns the number of series tidied, 0 when nothing waits.
+    static fn tidy_slice(max: int): int {
+        var s = Metrics::state();
+        var end = pending.size();
+        if (end > s.next + max) {
+            end = s.next + max;
+        }
+        var n = 0;
+        for (var i = s.next; i < end; i++) {
+            var ns = pending.get(i)!!;
+            var one = ns.resolve();
+            var c = by_class.get(one.cls);
+            if (c == null) {
+                c = nodeIndex<String, node<Series>> {};
+                by_class.set(one.cls, c);
+            }
+            c.set(one.key, ns);
+            var app = one.app;
+            if (app != null) {
+                var a = by_app.get(app);
+                if (a == null) {
+                    a = nodeIndex<String, node<Series>> {};
+                    by_app.set(app, a);
+                }
+                a.set(one.key, ns);
+            }
+            n = n + 1;
+        }
+        s.next = end;
+        return n;
+    }
+
+    /// Tidies everything that waits, slice by slice. For tests and small stores.
+    static fn tidy_all(): int {
+        var total = 0;
+        var n = Metrics::tidy_slice(Metrics::SLICE);
+        while (n > 0) {
+            total = total + n;
+            n = Metrics::tidy_slice(Metrics::SLICE);
+        }
+        return total;
+    }
+
+    /// Series tidied per transaction.
+    static SLICE: int = 200000;
+
+    /// Stable key: the class, then the labels sorted by name.
+    static fn key(cls: String, labels: Map<String, String>): String {
+        var names = Array<String> {};
+        for (k, _ in labels) {
+            names.add(k);
+        }
+        names.sort(SortOrder::asc);
+        var b = Buffer {};
+        b.add(cls);
+        b.add("{");
+        for (i, k in names) {
+            if (i > 0) {
+                b.add(",");
+            }
+            b.add(k);
+            b.add("=");
+            b.add(labels.get(k));
+        }
+        b.add("}");
+        return b.toString();
+    }
+
+    static fn get_or_create(line: GtsLine): node<Series> {
+        var k = Metrics::key(line.c, line.l);
+        var n = series.get(k);
+        if (n != null) {
+            return n;
+        }
+        var app = line.l.get("app_id");
+        n = node<Series> {
+            Series {
+                key: k,
+                cls: line.c,
+                org: line.l.get("owner_id"),
+                app: app,
+                labels: line.l,
+                values: nodeTime<float> {},
+                texts: nodeTime<String> {},
+            }
+        };
+        series.set(k, n);
+        // the indexes by class and by application are filled later, by the tidying task
+        pending.add(n);
+        return n;
+    }
+
+    /// Adds the points of a line and updates the counters of r.
+    static fn add(line: GtsLine, r: IngestResult) {
+        var n = Metrics::get_or_create(line);
+        r.series = r.series + 1;
+        for (_, p in line.v) {
+            // Warp 10: [t, value] or [t, lat, lon, elevation, value]; t in microseconds
+            var raw = p[0];
+            var v = p[p.size() - 1];
+            if (raw is int && v != null) {
+                var t = time::new(raw as int, DurationUnit::microseconds);
+                if (v is float) {
+                    n->values.setAt(t, v as float);
+                } else if (v is int) {
+                    n->values.setAt(t, (v as int) as float);
+                } else if (v is bool) {
+                    if (v as bool) {
+                        n->values.setAt(t, 1.0);
+                    } else {
+                        n->values.setAt(t, 0.0);
+                    }
+                } else if (v is String) {
+                    n->texts.setAt(t, v as String);
+                } else {
+                    r.skipped = r.skipped + 1;
+                    continue;
+                }
+                r.points = r.points + 1;
+            } else {
+                r.skipped = r.skipped + 1;
+            }
+        }
+    }
+
+    /// Imports an uncompressed ndjson file, one series per line.
+    static fn import_file(path: String): IngestResult {
+        var r = IngestResult { series: 0, points: 0, skipped: 0 };
+        var reader = JsonReader<GtsLine> { path: path };
+        while (reader.can_read()) {
+            Metrics::add(reader.read(), r);
+        }
+        return r;
+    }
+}
+
+/// Imports an ndjson file uploaded under `files/` (PUT /files/<account>/<path>): one series per line,
+/// in the form of the export. `path` is relative to `files/`. The whole file is one transaction:
+/// call it as a background task on a worker of the large class (header `task: large`).
+/// An uploaded file goes much faster than the same series as arguments of a call.
+@expose
+fn import_file(path: String): IngestResult {
+    if (path.contains("..") || path.startsWith("/")) {
+        throw "the path must stay under files/";
+    }
+    return Metrics::import_file("files/${path}");
+}
+
+/// Starts an initial load: received series wait, the indexes by class and by application are not
+/// filled. A series can be read by its key at once.
+@expose
+fn begin_load(): Stats {
+    Metrics::state().loading = true;
+    return stats();
+}
+
+/// Ends the initial load: the tidying task fills the indexes by class and by application, then keeps
+/// them up to date.
+@expose
+fn end_load(): Stats {
+    Metrics::state().loading = false;
+    return stats();
+}
+
+/// Tidies one slice of series now, whatever the state. Returns the number of series tidied.
+@expose
+fn tidy(): int {
+    return Metrics::tidy_slice(Metrics::SLICE);
+}
+
+/// One step of the tidying task: one slice, unless an initial load is running.
+fn tidy_step() {
+    var s = Metrics::state();
+    if (!s.loading && s.next < pending.size()) {
+        Metrics::tidy_slice(Metrics::SLICE);
+    }
+}
+
+/// Registers the tidying task with the scheduler, on a worker of the large class.
+/// Called at start: the scheduler keeps its tasks in memory only.
+@expose
+@permission("admin")
+fn start_tidying() {
+    Scheduler::add(tidy_step, FixedPeriodicity { every: 5s }, PeriodicOptions { task_class: TaskClass::large });
+}
+
+/// Writes through the API: a batch of series in the form of the export.
+@expose
+fn ingest(batch: Array<GtsLine>): IngestResult {
+    var r = IngestResult { series: 0, points: 0, skipped: 0 };
+    for (_, line in batch) {
+        Metrics::add(line, r);
+    }
+    return r;
+}
+
+/// Points of a series in [from_us, to_us] (microseconds since the epoch, as in Warp 10).
+@expose
+fn window(key: String, from_us: int, to_us: int): Array<Point> {
+    var from = time::new(from_us, DurationUnit::microseconds);
+    var to = time::new(to_us, DurationUnit::microseconds);
+    var out = Array<Point> {};
+    var n = series.get(key);
+    if (n == null) {
+        return out;
+    }
+    for (t, v in n->values[from..to]) {
+        out.add(Point { t: t, v: v });
+    }
+    return out;
+}
+
+/// Keys of the series of an application.
+@expose
+fn app_series(app: String): Array<String> {
+    var out = Array<String> {};
+    var a = by_app.get(app);
+    if (a != null) {
+        for (k, _ in a) {
+            out.add(k);
+        }
+    }
+    return out;
+}
+
+/// Mean of a class over all its series in [from_us, to_us].
+@expose
+fn class_mean(cls: String, from_us: int, to_us: int): float? {
+    var from = time::new(from_us, DurationUnit::microseconds);
+    var to = time::new(to_us, DurationUnit::microseconds);
+    var c = by_class.get(cls);
+    if (c == null) {
+        return null;
+    }
+    var sum = 0.0;
+    var count = 0;
+    for (_, n in c) {
+        for (_, v in n->values[from..to]) {
+            sum = sum + v;
+            count = count + 1;
+        }
+    }
+    if (count == 0) {
+        return null;
+    }
+    return sum / count;
+}
+
+@volatile
+type Stats {
+    series: int;
+    /// classes and applications already in the secondary indexes
+    classes: int;
+    apps: int;
+    /// series waiting to be put in the indexes by class and by application
+    pending: int;
+    /// series tidied
+    tidied: int;
+    /// true during an initial load
+    loading: bool;
+}
+
+/// Counters and state. The store is complete when `pending` is 0: `tidied` then equals `series`.
+/// While `pending` is not 0, the functions by class and by application do not see everything.
+@expose
+fn stats(): Stats {
+    var s = Metrics::state();
+    return Stats {
+        series: series.size(),
+        classes: by_class.size(),
+        apps: by_app.size(),
+        pending: pending.size() - s.next,
+        tidied: s.next,
+        loading: s.loading,
+    };
+}
+
+@volatile
+type PointCount {
+    series: int;
+    values: int;
+    texts: int;
+}
+
+/// Points actually stored, to compare with the log of the loader. Walks every series.
+@expose
+fn count_points(): PointCount {
+    var c = PointCount { series: 0, values: 0, texts: 0 };
+    for (_, n in series) {
+        c.series = c.series + 1;
+        c.values = c.values + n->values.size();
+        c.texts = c.texts + n->texts.size();
+    }
+    return c;
+}
+
+/// Sample of series keys for measurements: one series in `every`, at most `max`.
+@expose
+fn sample_keys(every: int, max: int): Array<String> {
+    var out = Array<String> {};
+    var i = 0;
+    for (k, _ in series) {
+        if (out.size() >= max) {
+            return out;
+        }
+        if (i % every == 0) {
+            out.add(k);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Samples of applications and of classes for measurements.
+@expose
+fn sample_apps(max: int): Array<String> {
+    var out = Array<String> {};
+    for (a, _ in by_app) {
+        if (out.size() >= max) {
+            return out;
+        }
+        out.add(a);
+    }
+    return out;
+}
+
+@expose
+fn sample_classes(max: int): Array<String> {
+    var out = Array<String> {};
+    for (c, _ in by_class) {
+        if (out.size() >= max) {
+            return out;
+        }
+        out.add(c);
+    }
+    return out;
+}

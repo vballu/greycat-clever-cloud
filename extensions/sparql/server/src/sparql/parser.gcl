@@ -1,0 +1,2518 @@
+/// SPARQL engine written in GCL, first stage: reading a query.
+///
+/// This is the GreyCat-native architecture (extensions/sparql/docs/design.md): everything
+/// inside GreyCat. The text of a query is cut into tokens, then read into a tree that the engine
+/// evaluates (engine.gcl).
+///
+/// What this stage reads: PREFIX and BASE; SELECT (DISTINCT, REDUCED, variables, `*`, expressions
+/// named with AS), ASK, CONSTRUCT and DESCRIBE; FROM and FROM NAMED; a group of triple patterns
+/// with `;`, `,`, `a`, collections and blank node property lists; FILTER, OPTIONAL, UNION, MINUS,
+/// GRAPH, BIND, VALUES, nested groups and sub-queries; GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET.
+/// property paths. Anything else (SERVICE) is refused with an error that names it.
+///
+/// A term of a query is kept in the canonical N-Triples form the storage uses: <iri>, _:label,
+/// "text", "text"@lang or "text"^^<datatype>.
+
+/// One token of a query.
+@volatile
+type SpToken {
+    /// "iri" (text without the brackets), "pname", "var" (without ? or $), "string" (content with
+    /// its escapes, without the quotes), "lang" (without @), "number", "word", "punct", "bnode",
+    /// "end"
+    kind: String;
+    text: String;
+    /// byte position in the query, for error messages
+    pos: int;
+}
+
+/// A term in a pattern or an expression: a variable, or a constant in canonical form.
+@volatile
+type SpTerm {
+    variable: bool;
+    /// the name of the variable, or the canonical term
+    value: String;
+}
+
+/// A property path. `kind` is "iri" (one predicate, in `iri`), "inv" (the path of `parts[0]`
+/// walked backwards), "seq" (the paths of `parts` one after the other), "alt" (any of them),
+/// "opt" (zero or one), "star" (zero or more), "plus" (one or more), or "neg" (any predicate but
+/// those of `parts`, each an "iri" or the "inv" of one).
+@volatile
+type SpPath {
+    kind: String;
+    iri: String?;
+    parts: Array<SpPath>;
+    /// how many nested calls it takes at most to follow this path (see `SpParser::DEPTH_MAX`)
+    depth: int;
+}
+
+@volatile
+type SpTriple {
+    s: SpTerm;
+    p: SpTerm;
+    o: SpTerm;
+    /// the path between `s` and `o` when it is more than one predicate; `p` is then unused
+    path: SpPath?;
+}
+
+/// An expression. `op` is "term" (a variable or a constant, in `term`), an operator ("||", "&&",
+/// "=", "!=", "<", ">", "<=", ">=", "+", "-", "*", "/", "!", "neg", "IN", "NOTIN"), "EXISTS" or
+/// "NOTEXISTS" (with `pattern`), the name of a function or of an aggregate in uppercase ("BOUND",
+/// "STR", "COUNT"…), or the IRI of a function between brackets.
+/// A chain `a || b || c` or `a && b && c` is ONE "||" or "&&" node with several arguments. A chain of three terms
+/// or more `a + b - c` is ONE "sum" node, and `a * b / c` ONE "product" node: `ops` then holds its operators, one
+/// character per argument after the first. Two terms stay a "+", "-", "*" or "/" node.
+@volatile
+type SpExpr {
+    op: String;
+    args: Array<SpExpr>;
+    term: SpTerm?;
+    /// the group of EXISTS and NOT EXISTS
+    pattern: SpPattern?;
+    /// DISTINCT inside an aggregate
+    distinct: bool;
+    /// the separator of GROUP_CONCAT, null for a space
+    separator: String?;
+    /// the operators of a "sum" or "product" chain, in order: `+-+` for `a + b - c + d`; null elsewhere
+    ops: String?;
+    /// how many levels the expression counts below it, itself included, EXISTS groups included
+    /// (see `SpParser::DEPTH_MAX`)
+    depth: int;
+}
+
+/// An expression given a name: `(expr AS ?name)`, or a plain variable when `expr` is null.
+@volatile
+type SpNamed {
+    name: String;
+    expr: SpExpr?;
+}
+
+/// A graph pattern. `kind` is:
+/// - "group": `parts` evaluated in order, each one joined with what precedes; `filters` applied at the end;
+/// - "bgp": `triples`;
+/// - "optional": `parts[0]` left-joined;
+/// - "union": the solutions of each of `parts`;
+/// - "graph": `parts[0]` evaluated in the graph `graph`;
+/// - "minus": the solutions so far, without those compatible with a solution of `parts[0]`;
+/// - "bind": `expr` computed and bound to the variable `name`;
+/// - "values": the rows `rows` of the variables `names`, a null for UNDEF;
+/// - "subquery": the solutions of `query`.
+@volatile
+type SpPattern {
+    kind: String;
+    triples: Array<SpTriple>;
+    parts: Array<SpPattern>;
+    filters: Array<SpExpr>;
+    graph: SpTerm?;
+    name: String?;
+    expr: SpExpr?;
+    names: Array<String>?;
+    rows: Array<Array<String?>>?;
+    query: SpQuery?;
+    /// how many levels the pattern counts below it, itself included: patterns, expressions, subqueries and paths
+    /// (see `SpParser::DEPTH_MAX`); 0 until it is measured
+    depth: int;
+}
+
+@volatile
+type SpOrder {
+    expr: SpExpr;
+    descending: bool;
+}
+
+@volatile
+type SpQuery {
+    /// "select", "ask", "construct" or "describe"
+    form: String;
+    /// what SELECT returns, null for `*`
+    projection: Array<SpNamed>?;
+    distinct: bool;
+    /// the template of CONSTRUCT
+    template: Array<SpTriple>;
+    /// what DESCRIBE describes; empty with `*`
+    described: Array<SpTerm>;
+    /// graphs named by FROM and by FROM NAMED, in canonical form
+    from: Array<String>;
+    from_named: Array<String>;
+    pattern: SpPattern;
+    group: Array<SpNamed>;
+    grouped: bool;
+    having: Array<SpExpr>;
+    order: Array<SpOrder>;
+    limit: int?;
+    offset: int;
+    /// VALUES written after the query
+    values: SpPattern?;
+}
+
+/// A triple of an update, with the graph it goes to or comes from; `graph` is null for the
+/// default graph of the operation.
+@volatile
+type SpQuad {
+    graph: SpTerm?;
+    triple: SpTriple;
+}
+
+/// One operation of an update request. `kind` is "insert_data", "delete_data", "modify" (DELETE
+/// and INSERT with WHERE, and DELETE WHERE), "load", "clear", "drop", "create", "add", "move" or
+/// "copy". A graph is given in canonical form, or as "default", "named" or "all".
+@volatile
+type SpOperation {
+    kind: String;
+    silent: bool;
+    delete: Array<SpQuad>;
+    insert: Array<SpQuad>;
+    /// the graph of WITH
+    with: String?;
+    using: Array<String>;
+    using_named: Array<String>;
+    pattern: SpPattern?;
+    /// what CLEAR, DROP and CREATE act on, where LOAD writes, the source of ADD, MOVE and COPY
+    target: String?;
+    /// where ADD, MOVE and COPY write; the document of LOAD
+    destination: String?;
+}
+
+abstract type SpLexer {
+    static fn is_space(c: char): bool {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+    }
+
+    /// A character of a name: a letter, a digit, an underscore, or anything beyond ASCII.
+    static fn is_name(c: char): bool {
+        var n = c as int;
+        return (n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122) || n == 95 || n >= 128;
+    }
+
+    static fn is_digit(c: char): bool {
+        var n = c as int;
+        return n >= 48 && n <= 57;
+    }
+
+    /// End of the IRI that starts at `from` (on its `<`), or -1 when this `<` is the comparison.
+    static fn iri_end(q: String, from: int): int {
+        var i = from + 1;
+        // bounded: the characters of the query text, capped on input (`TRIPLESTORE_QUERY_TEXT_MAX_KIB`, 512 KiB by default)
+        while (i < q.size()) {
+            var c = q.get(i);
+            if (c == '>') {
+                return i;
+            }
+            // as the standard says (IRIREF): no control character at all, not only whitespace
+            if ((c as int) <= 32 || c == '<' || c == '"' || c == '{' || c == '}' || c == '|' || c == '^' || c == '`') {
+                return -1;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    /// Cuts a query into tokens. Comments and spaces are dropped. The last token is "end".
+    ///
+    /// The cutting works within the limits of the query: each turn counts a step, so the clock is read, and each
+    /// token cut is counted in what the query holds, with the share of the tree it will give (`SpLimits::TOKEN`).
+    static fn tokens(q: String, limits: SpLimits): Array<SpToken> {
+        var out = Array<SpToken> {};
+        var i = 0;
+        var n = q.size();
+        var counted = 0;
+        // The cutting is linear, and its work counted from the characters read (one step per token, and one step
+        // per sixteen characters). `passed` is the last character counted; `run_end` is the end of the last run of
+        // names and dots read ahead.
+        var passed = 0;
+        var run_end = -1;
+        while (i < n) {
+            limits.work(1 + (i - passed) / 16);
+            passed = i;
+            if (out.size() > counted) {
+                counted = out.size();
+                limits.spend(SpLimits::TOKEN + out[counted - 1].text.size());
+            }
+            var c = q.get(i);
+            if (SpLexer::is_space(c)) {
+                i = i + 1;
+            } else if (c == '#') {
+                // a comment ends at the end of the line, `\r` like `\n` (the standard, and the bridge's parser).
+                // Ended only at `\n`, the bridge and GreyCat would not read the same text.
+                // bounded: the characters of the query text, capped on input (`TRIPLESTORE_QUERY_TEXT_MAX_KIB`, 512 KiB by default)
+                while (i < n && q.get(i) != '\n' && q.get(i) != '\r') {
+                    i = i + 1;
+                }
+            } else if (c == '<' && SpLexer::iri_end(q, i) > 0) {
+                var end = SpLexer::iri_end(q, i);
+                // An IRI is kept as it reads: its `\u` escapes are read here, once and for all (BASE, PREFIX, type
+                // of a literal, graph, predicate of a path), and what they hide is checked.
+                out.add(SpToken { kind: "iri", text: NTriples::iri_text(q.slice(i + 1, end)), pos: i });
+                i = end + 1;
+            } else if (c == '?' || c == '$') {
+                var j = i + 1;
+                // bounded: the characters of the query text, capped on input (`TRIPLESTORE_QUERY_TEXT_MAX_KIB`, 512 KiB by default)
+                while (j < n && SpLexer::is_name(q.get(j))) {
+                    j = j + 1;
+                }
+                if (j == i + 1) {
+                    // alone, `?` is the "zero or one" of a property path
+                    if (c == '$') {
+                        throw "variable without a name at ${i}";
+                    }
+                    out.add(SpToken { kind: "punct", text: "?", pos: i });
+                } else {
+                    out.add(SpToken { kind: "var", text: q.slice(i + 1, j), pos: i });
+                }
+                i = j;
+            } else if (c == '"' || c == '\'') {
+                // a string, short or long (three quotes); its content is kept with its escapes
+                var long = i + 2 < n && q.get(i + 1) == c && q.get(i + 2) == c;
+                var j = i + 1;
+                if (long) {
+                    j = i + 3;
+                }
+                var start = j;
+                var closed = false;
+                // bounded: the characters of the query text, capped on input (`TRIPLESTORE_QUERY_TEXT_MAX_KIB`, 512 KiB by default)
+                while (j < n && !closed) {
+                    var d = q.get(j);
+                    if (d == '\\') {
+                        j = j + 2;
+                    } else if (d == c && (!long || (j + 2 < n && q.get(j + 1) == c && q.get(j + 2) == c))) {
+                        closed = true;
+                    } else {
+                        if (!long && (d == '\n' || d == '\r')) {
+                            throw "line break in a string at ${j}";
+                        }
+                        j = j + 1;
+                    }
+                }
+                if (!closed) {
+                    throw "string not closed at ${i}";
+                }
+                out.add(SpToken { kind: "string", text: SpLexer::string_content(q.slice(start, j), c, long), pos: i });
+                if (long) {
+                    i = j + 3;
+                } else {
+                    i = j + 1;
+                }
+            } else if (c == '@') {
+                var j = i + 1;
+                // bounded: the characters of the query text, capped on input (`TRIPLESTORE_QUERY_TEXT_MAX_KIB`, 512 KiB by default)
+                while (j < n && (SpLexer::is_name(q.get(j)) || q.get(j) == '-')) {
+                    j = j + 1;
+                }
+                out.add(SpToken { kind: "lang", text: q.slice(i + 1, j), pos: i });
+                i = j;
+            } else if (SpLexer::is_digit(c) || (c == '.' && i + 1 < n && SpLexer::is_digit(q.get(i + 1)))) {
+                var j = i;
+                // bounded: the characters of the query text, capped on input (`TRIPLESTORE_QUERY_TEXT_MAX_KIB`, 512 KiB by default)
+                while (j < n && (SpLexer::is_digit(q.get(j)) || q.get(j) == '.' || q.get(j) == 'e' || q.get(j) == 'E'
+                    || ((q.get(j) == '+' || q.get(j) == '-') && (q.get(j - 1) == 'e' || q.get(j - 1) == 'E')))) {
+                    // a dot that ends the triple, not the number: "1 ." or "1."
+                    if (q.get(j) == '.' && !(j + 1 < n && SpLexer::is_digit(q.get(j + 1)))) {
+                        break;
+                    }
+                    j = j + 1;
+                }
+                out.add(SpToken { kind: "number", text: q.slice(i, j), pos: i });
+                i = j;
+            } else if (c == '_' && i + 1 < n && q.get(i + 1) == ':') {
+                var j = i + 2;
+                // bounded: the characters of the query text, capped on input (`TRIPLESTORE_QUERY_TEXT_MAX_KIB`, 512 KiB by default)
+                while (j < n && (SpLexer::is_name(q.get(j)) || q.get(j) == '-' || q.get(j) == '.')) {
+                    j = j + 1;
+                }
+                // bounded: the characters of the query text, capped on input (`TRIPLESTORE_QUERY_TEXT_MAX_KIB`, 512 KiB by default)
+                while (q.get(j - 1) == '.') {
+                    j = j - 1;
+                }
+                // the label follows the grammar, as when loading: `_:a×` is refused
+                NTriples::check_label(q.slice(i + 2, j));
+                out.add(SpToken { kind: "bnode", text: q.slice(i, j), pos: i });
+                i = j;
+            } else if (SpLexer::is_name(c) || c == ':') {
+                // a word, or a prefixed name: prefix, colon, local part
+                var j = i;
+                // bounded: the characters of the query text, capped on input (`TRIPLESTORE_QUERY_TEXT_MAX_KIB`, 512 KiB by default)
+                while (j < n && (SpLexer::is_name(q.get(j)) || q.get(j) == '-')) {
+                    j = j + 1;
+                }
+                // a prefix may hold dots, `x.y:`: only when a colon ends it
+                // A run `a.a.a` is read ahead only once: each word of the run ends at the same place. Read again after
+                // each word, it would cost the square of the text.
+                var dotted = j;
+                if (j <= run_end) {
+                    dotted = run_end;
+                } else {
+                    // counted: the characters read ahead are counted just after the loop, once per run
+                    while (dotted < n && (SpLexer::is_name(q.get(dotted)) || q.get(dotted) == '-' || q.get(dotted) == '.')) {
+                        dotted = dotted + 1;
+                    }
+                    run_end = dotted;
+                    limits.work((dotted - j) / 16);
+                }
+                if (dotted < n && q.get(dotted) == ':' && q.get(dotted - 1) != '.') {
+                    j = dotted;
+                }
+                if (j < n && q.get(j) == ':') {
+                    j = j + 1;
+                    // the local part: a backslash keeps the character after it, `\~` or `\.`
+                    var more = true;
+                    // bounded: the characters of the query text, capped on input (`TRIPLESTORE_QUERY_TEXT_MAX_KIB`, 512 KiB by default)
+                    while (more && j < n) {
+                        var l = q.get(j);
+                        if (l == '\\' && j + 1 < n) {
+                            // only these characters may follow the backslash
+                            if ("_~.-!$&'()*+,;=/?#@%".indexOf(q.get(j + 1)) < 0) {
+                                throw "this character cannot be escaped in a name, at ${j}";
+                            }
+                            j = j + 2;
+                        } else if (SpLexer::is_name(l) || l == '-' || l == '.' || l == ':' || l == '%') {
+                            j = j + 1;
+                        } else {
+                            more = false;
+                        }
+                    }
+                    // bounded: the characters of the query text, capped on input (`TRIPLESTORE_QUERY_TEXT_MAX_KIB`, 512 KiB by default)
+                    while (q.get(j - 1) == '.' && q.get(j - 2) != '\\') {
+                        j = j - 1;
+                    }
+                    out.add(SpToken { kind: "pname", text: q.slice(i, j).replace("\\", ""), pos: i });
+                } else {
+                    // a word without a colon is not a prefixed name: no SPARQL keyword holds a hyphen. It stops at
+                    // the first one: `?s a-1` is the word `a` then `-1`, like `?s a -1`, and `true-1` is a
+                    // subtraction.
+                    var dash = q.slice(i, j).indexOf('-');
+                    if (dash > 0) {
+                        j = i + dash;
+                    }
+                    out.add(SpToken { kind: "word", text: q.slice(i, j), pos: i });
+                }
+                i = j;
+            } else {
+                // punctuation, two characters first
+                var two = "";
+                if (i + 1 < n) {
+                    two = q.slice(i, i + 2);
+                }
+                if (two == "&&" || two == "||" || two == "!=" || two == "<=" || two == ">=" || two == "^^") {
+                    out.add(SpToken { kind: "punct", text: two, pos: i });
+                    i = i + 2;
+                } else if (c == '{' || c == '}' || c == '(' || c == ')' || c == '.' || c == ';' || c == ',' || c == '*' || c == '/'
+                    || c == '+' || c == '-' || c == '!' || c == '=' || c == '<' || c == '>' || c == '[' || c == ']' || c == '|' || c == '^' || c == '?') {
+                    out.add(SpToken { kind: "punct", text: q.slice(i, i + 1), pos: i });
+                    i = i + 1;
+                } else {
+                    throw "unexpected character at ${i}: ${q.slice(i, i + 1)}";
+                }
+            }
+        }
+        // (the characters of the last token)
+        limits.work((n - passed) / 16);
+        if (out.size() > counted) {
+            limits.spend(SpLimits::TOKEN + out[out.size() - 1].text.size());
+        }
+        out.add(SpToken { kind: "end", text: "", pos: n });
+        return out;
+    }
+
+    /// The content of a string of a query, written as the content of an N-Triples string: the
+    /// escapes are kept, a bare double quote and a bare line break are escaped, `\'` loses its backslash.
+    static fn string_content(raw: String, quote: char, long: bool): String {
+        if (quote == '"' && !long && !raw.contains("\\'")) {
+            return raw;
+        }
+        var b = Buffer {};
+        var i = 0;
+        // bounded: the characters of the query text, capped on input (`TRIPLESTORE_QUERY_TEXT_MAX_KIB`, 512 KiB by default)
+        while (i < raw.size()) {
+            var c = raw.get(i);
+            if (c == '\\' && i + 1 < raw.size()) {
+                if (raw.get(i + 1) == '\'') {
+                    b.add("'");
+                } else {
+                    b.add(raw.slice(i, i + 2));
+                }
+                i = i + 2;
+            } else {
+                if (c == '"') {
+                    b.add("\\\"");
+                } else if (c == '\n') {
+                    b.add("\\n");
+                } else if (c == '\r') {
+                    b.add("\\r");
+                } else if (c == '\t') {
+                    b.add("\\t");
+                } else {
+                    // a character may take several bytes: its bytes are copied until the next one starts
+                    var j = i + 1;
+                    // bounded: the characters of the query text, capped on input (`TRIPLESTORE_QUERY_TEXT_MAX_KIB`, 512 KiB by default)
+                    while (j < raw.size() && (raw.get(j) as int) == 65533) {
+                        j = j + 1;
+                    }
+                    b.add(raw.slice(i, j));
+                    i = j - 1;
+                }
+                i = i + 1;
+            }
+        }
+        return b.toString();
+    }
+}
+
+/// Reads the tokens of a query into its tree.
+@volatile
+type SpParser {
+    tokens: Array<SpToken>;
+    pos: int;
+    prefixes: Map<String, String>;
+    base: String?;
+    /// number of blank nodes written as [] or made for a collection so far: each one is a variable of its own
+    anonymous: int;
+    /// true once an aggregate has been read: the query is then grouped, even without GROUP BY
+    aggregated: bool;
+    /// the run of triple patterns being read, and the run each blank node label was first used in:
+    /// a label cannot be used in two different runs
+    scope: int;
+    labels: Map<String, int>;
+    /// in an update: the number of the operation being read, and the operation each blank node
+    /// label of an INSERT DATA was written in
+    operations: int;
+    data_labels: Map<String, int>;
+    /// true as soon as the text writes one of the two IRIs of word search (see `noted`)
+    words: bool;
+    /// the graphs the text names to read from, as the bridge names them (see `described`)
+    reads: Array<String>;
+    /// the limits of the query being read: the reading counts its work and its memory (see `start`)
+    limits: SpLimits;
+    /// how many constructs read by a nested call are open (see `enter`)
+    depth: int;
+
+    /// The most levels a query may nest: groups, subqueries, expressions, paths.
+    ///
+    /// Two things are held under this ceiling. The reading: each open brace, parenthesis, square bracket or prefix
+    /// operator counts as one (`enter`). The tree read: each expression, pattern and path carries its height
+    /// (`depth`), refused as soon as it exceeds the ceiling. A chain `a || b || c`, `a && b && c`, `a + b - c` or
+    /// `a * b / c` is a single node with several arguments, read and computed by a loop: it counts as one level,
+    /// whatever its length. Only real nesting (parentheses, calls) raises the tree.
+    ///
+    /// Every function that walks the tree recursively (here `free`; in engine.gcl `eval`, `grouped`, `walk_path`,
+    /// `variables`, `has_exists` and the others) goes down one level of the tree per call, two or three calls per
+    /// level at most: their depth is bounded by this ceiling, without a counter of their own. The tree is built only
+    /// here; the engine adds only one level to it (engine.gcl, `as_select`).
+    ///
+    /// Two limits of GreyCat 8.4.666 set this ceiling:
+    /// - the GCL call stack has 131,072 slots, whatever the machine. The costliest form (nested `+` paths) takes 28
+    ///   slots per level and exhausts it at 4,700 levels; at the ceiling, the tree takes fewer than 4,500;
+    /// - GreyCat frees a tree of objects through nested native calls, on the thread's stack. On an Apple M4 Mac, a
+    ///   worker thread (HTTP call, task, `greycat run`) has a 512 KiB stack and fails with a bus error at 2,400 tree
+    ///   levels; the test thread holds 37,000 levels (8 MiB). This is the lowest limit.
+    /// The ceiling is a sixteenth of this limit: on a worker thread whose stack is four times smaller (128 KB), it is
+    /// still a quarter of it.
+    ///
+    /// GreyCat's "stack overflow" error is not a safety net: close to its limit, the process sometimes falls over
+    /// before raising it. Nothing in this engine may wait for it.
+    static DEPTH_MAX: int = 150;
+
+    static XSD: String = "http://www.w3.org/2001/XMLSchema#";
+    static RDF_TYPE: String = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>";
+
+    static fn parse(query: String): SpQuery {
+        return SpParser::parse_within(query, SpLimits::read());
+    }
+
+    /// The same, within the limits of a query: reading the text counts its work and its memory like the rest.
+    static fn parse_within(query: String, limits: SpLimits): SpQuery {
+        return SpParser::start(query, limits).whole_query();
+    }
+
+    /// A parser ready to read this text, query or update.
+    ///
+    /// This is the engine's only entry point: every SPARQL text, wherever it comes from (query, update,
+    /// description), is read by a parser made here, and nowhere else. The limits therefore exist before the first
+    /// character is read: the text is refused if it exceeds its ceiling (`TRIPLESTORE_QUERY_TEXT_MAX_KIB`), then its
+    /// cutting and the building of its tree count their work (the clock is read) and their memory (the budget is
+    /// held). GreyCat does not depend on the bridge to protect itself from a text that is too large.
+    ///
+    /// This ceiling applies once GreyCat has received the text. GreyCat 8.4 has no setting that refuses a request by
+    /// its size (`--max_args_memory` only stores a large argument in a file, `--request_ttl` bounds the duration of
+    /// the request). A text of hundreds of megabytes sent straight to GreyCat therefore costs its reception, in time
+    /// and memory, before it is refused here. The size received is held by the bridge, the only path open to
+    /// clients, which refuses a text that is too long without reading it (`BRIDGE_QUERY_TEXT_MAX_KIB`). GreyCat must
+    /// not be reachable without it.
+    static fn start(text: String, limits: SpLimits): SpParser {
+        if (limits.text_max > 0 && text.size() > limits.text_max) {
+            throw "execution: limit exceeded: the SPARQL text is ${text.size()} bytes, the ceiling is ${limits.text_max} (TRIPLESTORE_QUERY_TEXT_MAX_KIB). To load data, send a document to the loader instead of an update.";
+        }
+        limits.late();
+        return SpParser {
+            tokens: SpLexer::tokens(text, limits), pos: 0, prefixes: Map<String, String> {}, base: null, anonymous: 0, aggregated: false, scope: 0,
+            labels: Map<String, int> {}, operations: 0, data_labels: Map<String, int> {}, depth: 0, words: false, reads: Array<String> {}, limits: limits,
+        };
+    }
+
+    /// The whole query: nothing may follow it.
+    fn whole_query(): SpQuery {
+        var q = this.query();
+        if (this.peek().kind != "end") {
+            this.fail("the end of the query");
+        }
+        return q;
+    }
+
+    /// The longest IRI of a PREFIX or a BASE, in bytes: it is copied into every name that uses it.
+    static PREFIX_MAX: int = 2048;
+
+    /// Refuses the IRI of a PREFIX or a BASE that is too long. It is an error of the query.
+    static fn short_enough(iri: String, what: String): String {
+        if (iri.size() > SpParser::PREFIX_MAX) {
+            throw "the IRI of a ${what} is ${iri.size()} bytes, the ceiling is ${SpParser::PREFIX_MAX}: such a long IRI would be copied into every name that uses it";
+        }
+        return iri;
+    }
+
+    /// Notes an IRI the query writes: word search is recognised by its two IRIs, wherever they come from (between
+    /// angle brackets, through a prefix, through BASE).
+    fn noted(iri: String): String {
+        // Each expanded IRI (prefixed name, relative IRI under BASE) is a new string, as long as the prefix. It is
+        // counted in what the query holds, and walking it in the work: without that, 7,500 uses of a 32 KB prefix
+        // would make 240 MB of IRIs for 6.6 MB counted.
+        this.limits.spend(SpLimits::SLOT + iri.size());
+        this.limits.toil(iri.size());
+        if (iri.contains("urn:greycat:words") || iri.contains("urn:greycat:contains")) {
+            this.words = true;
+        }
+        return iri;
+    }
+
+    /// What a query or an update does, as this parser reads it, in JSON: what the bridge shows the token that comes
+    /// with it (GreyCat-native architecture). The same parser reads the text to describe it and then to run it: what
+    /// the token judges is what GreyCat will do. Nothing here depends on the data.
+    ///
+    /// - `form`: "select", "ask", "construct" or "describe"; null for an update.
+    /// - `updates`: the kinds of operation, as the bridge names them: "insert", "delete", "load", "clear",
+    ///   "create", "drop". ADD is an "insert"; COPY a "drop" and an "insert"; MOVE likewise.
+    /// - `targets`: the graphs written. A bare IRI, "default" for the default graph, "?" for a graph taken from a
+    ///   variable, "*" for every graph (CLEAR or DROP of NAMED or ALL).
+    /// - `reads`: the graphs the text names to read from (FROM, FROM NAMED, GRAPH, WITH, USING, USING NAMED, source
+    ///   of ADD, COPY, MOVE), in the same way.
+    /// - `words`: the text uses word search, through its predicate or its function.
+    /// - `service`: the text carries the word SERVICE.
+    static fn described(text: String, update: bool): String {
+        return SpParser::described_within(text, update, SpLimits::read());
+    }
+
+    /// The same, within given limits: the description goes through the same entry point as the run.
+    static fn described_within(text: String, update: bool, limits: SpLimits): String {
+        var p = SpParser::start(text, limits);
+        var form: String? = null;
+        var kinds = Array<String> {};
+        var targets = Array<String> {};
+        if (update) {
+            // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+            for (_, op in p.whole_update()) {
+                var quads = Array<SpQuad> {};
+                if (op.kind == "insert_data") {
+                    kinds.add("insert");
+                    quads = op.insert;
+                } else if (op.kind == "delete_data") {
+                    kinds.add("delete");
+                    quads = op.delete;
+                } else if (op.kind == "modify") {
+                    if (op.delete.size() > 0) {
+                        kinds.add("delete");
+                    }
+                    if (op.insert.size() > 0) {
+                        kinds.add("insert");
+                    }
+                    quads.add_all(op.delete);
+                    quads.add_all(op.insert);
+                    var home = op.with;
+                    if (home != null) {
+                        p.reads.add(SpParser::bare(home));
+                    }
+                    // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+                    for (_, g in op.using) {
+                        p.reads.add(SpParser::bare(g));
+                    }
+                    // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+                    for (_, g in op.using_named) {
+                        p.reads.add(SpParser::bare(g));
+                    }
+                } else if (op.kind == "load" || op.kind == "create") {
+                    kinds.add(op.kind);
+                    targets.add(SpParser::bare(op.target!!));
+                } else if (op.kind == "clear" || op.kind == "drop") {
+                    kinds.add(op.kind);
+                    if (op.target == "named" || op.target == "all") {
+                        targets.add("*");
+                    } else {
+                        targets.add(SpParser::bare(op.target!!));
+                    }
+                } else {
+                    // ADD, COPY, MOVE: what they do to the destination graph, and for MOVE to the source graph.
+                    // From a graph to itself, they do nothing.
+                    p.reads.add(SpParser::bare(op.target!!));
+                    if (op.target != op.destination) {
+                        kinds.add("insert");
+                        targets.add(SpParser::bare(op.destination!!));
+                        if (op.kind != "add") {
+                            kinds.add("drop");
+                        }
+                        if (op.kind == "move") {
+                            targets.add(SpParser::bare(op.target!!));
+                        }
+                    }
+                }
+                // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+                for (_, q in quads) {
+                    var g = q.graph;
+                    if (g == null) {
+                        // without GRAPH, a template writes into the graph of WITH, otherwise into the default graph
+                        targets.add(SpParser::bare(op.with ?? "default"));
+                    } else if (g.variable) {
+                        targets.add("?");
+                    } else {
+                        targets.add(SpParser::bare(g.value));
+                    }
+                }
+            }
+        } else {
+            form = p.whole_query().form;
+        }
+        var b = Buffer {};
+        b.add("{\"form\":");
+        if (form == null) {
+            b.add("null");
+        } else {
+            b.add("\"${form}\"");
+        }
+        b.add(",\"updates\":");
+        SpParser::json_list(kinds, b);
+        b.add(",\"targets\":");
+        SpParser::json_list(targets, b);
+        b.add(",\"reads\":");
+        SpParser::json_list(p.reads, b);
+        // the word is looked for in the text too: too often rather than not enough, a token only uses it to refuse
+        b.add(",\"words\":${p.words || text.contains("urn:greycat:words") || text.contains("urn:greycat:contains")}");
+        b.add(",\"service\":${text.uppercase().contains("SERVICE")}}");
+        return b.toString();
+    }
+
+    /// A graph as the bridge names it: its IRI without angle brackets, or "default".
+    static fn bare(name: String): String {
+        if (name.startsWith("<")) {
+            return name.slice(1, name.size() - 1);
+        }
+        return name;
+    }
+
+    /// A list of texts in JSON, without duplicates, in the order of their first appearance.
+    static fn json_list(items: Array<String>, b: Buffer) {
+        var seen = Map<String, bool> {};
+        b.add("[");
+        // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+        for (_, item in items) {
+            if (seen.get(item) == null) {
+                if (seen.size() > 0) {
+                    b.add(",");
+                }
+                seen.set(item, true);
+                b.add(Json<String>::to_string(item));
+            }
+        }
+        b.add("]");
+    }
+
+    /// The refusal of a query nested too deeply. The message does not start with "execution: ": it is the query
+    /// that is refused, like a malformed query.
+    static fn too_deep(what: String, place: String) {
+        throw "query nested too deeply: ${what} exceeds ${SpParser::DEPTH_MAX} levels${place}. The engine refuses to go further so as not to exhaust the GreyCat stack.";
+    }
+
+    /// One more open construct, read by a nested call: a group, an expression, a path, a node between square
+    /// brackets or parentheses. To be closed by `this.depth = this.depth - 1`.
+    fn enter() {
+        this.depth = this.depth + 1;
+        if (this.depth > SpParser::DEPTH_MAX) {
+            SpParser::too_deep("the nesting of braces, parentheses, square brackets and prefix operators", ", at ${this.peek().pos}");
+        }
+    }
+
+    /// Adds an argument to an expression, and keeps track of its height.
+    static fn attach(e: SpExpr, arg: SpExpr) {
+        e.args.add(arg);
+        if (arg.depth + 1 > e.depth) {
+            e.depth = arg.depth + 1;
+            if (e.depth > SpParser::DEPTH_MAX) {
+                SpParser::too_deep("an expression (chained or nested operators, function calls)", "");
+            }
+        }
+    }
+
+    /// Adds a part to a path, and keeps track of its depth. A sequence `a/b/c` is followed by one call per step: it
+    /// counts as many as its steps, plus the deepest of its parts.
+    static fn link(path: SpPath, part: SpPath) {
+        if (path.kind == "seq") {
+            var deepest = path.depth - path.parts.size();
+            if (part.depth > deepest) {
+                deepest = part.depth;
+            }
+            path.parts.add(part);
+            path.depth = path.parts.size() + deepest;
+        } else {
+            path.parts.add(part);
+            if (part.depth + 1 > path.depth) {
+                path.depth = part.depth + 1;
+            }
+        }
+        if (path.depth > SpParser::DEPTH_MAX) {
+            SpParser::too_deep("a property path (steps chained by / or nested)", "");
+        }
+    }
+
+    /// The height of a subquery: its pattern, and the expressions of what it returns, groups, keeps and sorts.
+    static fn query_depth(q: SpQuery): int {
+        var most = q.pattern.depth;
+        var projection = q.projection;
+        if (projection != null) {
+            // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+            for (var i = 0; i < projection.size(); i++) {
+                most = SpParser::deeper(most, projection[i].expr);
+            }
+        }
+        // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+        for (var i = 0; i < q.group.size(); i++) {
+            most = SpParser::deeper(most, q.group[i].expr);
+        }
+        // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+        for (var i = 0; i < q.having.size(); i++) {
+            most = SpParser::deeper(most, q.having[i]);
+        }
+        // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+        for (var i = 0; i < q.order.size(); i++) {
+            most = SpParser::deeper(most, q.order[i].expr);
+        }
+        return most + 1;
+    }
+
+    static fn deeper(most: int, e: SpExpr?): int {
+        if (e != null && e.depth > most) {
+            return e.depth;
+        }
+        return most;
+    }
+
+    /// Measures a pattern from what it holds directly, already measured: no nested call. Refuses a pattern that is
+    /// too high.
+    static fn measure(p: SpPattern) {
+        var most = 0;
+        // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+        for (var i = 0; i < p.parts.size(); i++) {
+            if (p.parts[i].depth > most) {
+                most = p.parts[i].depth;
+            }
+        }
+        // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+        for (var i = 0; i < p.filters.size(); i++) {
+            most = SpParser::deeper(most, p.filters[i]);
+        }
+        most = SpParser::deeper(most, p.expr);
+        // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+        for (var i = 0; i < p.triples.size(); i++) {
+            var path = p.triples[i].path;
+            if (path != null && path.depth > most) {
+                most = path.depth;
+            }
+        }
+        var q = p.query;
+        if (q != null) {
+            var inside = SpParser::query_depth(q);
+            if (inside > most) {
+                most = inside;
+            }
+        }
+        p.depth = most + 1;
+        if (p.depth > SpParser::DEPTH_MAX) {
+            SpParser::too_deep("the nesting of groups, subqueries, expressions and paths", "");
+        }
+    }
+
+    fn peek(): SpToken {
+        // each look at the text is a step: every reading loop therefore reads the clock
+        this.limits.work(1);
+        return this.tokens[this.pos];
+    }
+
+    fn next(): SpToken {
+        var t = this.tokens[this.pos];
+        this.pos = this.pos + 1;
+        return t;
+    }
+
+    fn fail(expected: String) {
+        var t = this.peek();
+        throw "expected ${expected} at ${t.pos}, found ${t.kind} ${t.text}";
+    }
+
+    fn is_punct(text: String): bool {
+        var t = this.peek();
+        return t.kind == "punct" && t.text == text;
+    }
+
+    fn is_word(text: String): bool {
+        var t = this.peek();
+        return t.kind == "word" && t.text.uppercase() == text;
+    }
+
+    fn take_punct(text: String): bool {
+        if (this.is_punct(text)) {
+            this.pos = this.pos + 1;
+            return true;
+        }
+        return false;
+    }
+
+    fn take_word(text: String): bool {
+        if (this.is_word(text)) {
+            this.pos = this.pos + 1;
+            return true;
+        }
+        return false;
+    }
+
+    fn expect_punct(text: String) {
+        if (!this.take_punct(text)) {
+            this.fail("'${text}'");
+        }
+    }
+
+    /// An IRI written between brackets, resolved against BASE when it is relative.
+    fn resolve(iri: String): String {
+        return this.noted(SpParser::resolved(iri, this.base));
+    }
+
+    /// An IRI resolved against a base, as RFC 3986 says: `def`, `#ghi`, `./jkl`, `../mno`, `/pqr`.
+    static fn resolved(iri: String, base: String?): String {
+        if (base == null) {
+            return iri;
+        }
+        // absolute when it starts with a scheme: a colon before any `/`, `?` or `#`
+        var colon = iri.indexOf(':');
+        if (colon > 0) {
+            var head = iri.slice(0, colon);
+            if (head.indexOf('/') < 0 && head.indexOf('?') < 0 && head.indexOf('#') < 0) {
+                return iri;
+            }
+        }
+        var whole = base;
+        var hash = whole.indexOf('#');
+        if (hash >= 0) {
+            whole = whole.slice(0, hash);
+        }
+        if (iri.size() == 0 || iri.startsWith("#")) {
+            return "${whole}${iri}";
+        }
+        var question = whole.indexOf('?');
+        if (question >= 0) {
+            whole = whole.slice(0, question);
+        }
+        if (iri.startsWith("?")) {
+            return "${whole}${iri}";
+        }
+        // the root of the base, `scheme://authority` or `scheme:`, then its path
+        var root_end = whole.indexOf(':') + 1;
+        if (whole.indexOfString("://") == root_end - 1) {
+            root_end = whole.indexOfFrom('/', root_end + 2);
+            if (root_end < 0) {
+                root_end = whole.size();
+            }
+        }
+        var root = whole.slice(0, root_end);
+        var path = whole.slice(root_end, whole.size());
+        if (iri.startsWith("//")) {
+            return "${whole.slice(0, whole.indexOf(':') + 1)}${iri}";
+        }
+        // what follows the path of the reference is kept as it is
+        var tail_at = iri.size();
+        var q = iri.indexOf('?');
+        var f = iri.indexOf('#');
+        if (q >= 0) {
+            tail_at = q;
+        }
+        if (f >= 0 && f < tail_at) {
+            tail_at = f;
+        }
+        var merged = iri.slice(0, tail_at);
+        if (!merged.startsWith("/")) {
+            var folder = path.slice(0, path.lastIndexOf('/') + 1);
+            if (folder == "" && root.endsWith("/") == false && root.contains("://")) {
+                folder = "/";
+            }
+            merged = "${folder}${merged}";
+        }
+        // the segments `.` and `..` are taken away
+        var kept = Array<String> {};
+        var segments = merged.split('/');
+        // counted: the segments of an IRI; it is read from the query text, counted when it is split (`tokens`), or it is the operand of IRI(), counted before the computation (`toil`)
+        for (n, segment in segments) {
+            var last = n == segments.size() - 1;
+            if (segment == ".") {
+                if (last) {
+                    kept.add("");
+                }
+            } else if (segment == "..") {
+                if (kept.size() > 1) {
+                    kept.remove(kept.size() - 1);
+                }
+                if (last) {
+                    kept.add("");
+                }
+            } else {
+                kept.add(segment);
+            }
+        }
+        var out = Buffer {};
+        out.add(root);
+        // counted: the segments of an IRI; it is read from the query text, counted when it is split (`tokens`), or it is the operand of IRI(), counted before the computation (`toil`)
+        for (n, segment in kept) {
+            if (n > 0) {
+                out.add("/");
+            }
+            out.add(segment);
+        }
+        out.add(iri.slice(tail_at, iri.size()));
+        return out.toString();
+    }
+
+    fn prefixed(name: String): String {
+        var colon = name.indexOf(':');
+        var prefix = name.slice(0, colon);
+        var iri = this.prefixes.get(prefix);
+        if (iri == null) {
+            throw "unknown prefix ${prefix}:";
+        }
+        return this.noted("${iri}${name.slice(colon + 1, name.size())}");
+    }
+
+    fn constant(text: String): SpTerm {
+        return SpTerm { variable: false, value: NTriples::term(text) };
+    }
+
+    /// An IRI, written between brackets or with a prefix. Null when the next token is neither.
+    fn iri(): String? {
+        var t = this.peek();
+        if (t.kind == "iri") {
+            this.pos = this.pos + 1;
+            return this.resolve(t.text);
+        }
+        if (t.kind == "pname") {
+            this.pos = this.pos + 1;
+            return this.prefixed(t.text);
+        }
+        return null;
+    }
+
+    /// A term: a variable, an IRI, a literal, a blank node. Null when the next token starts none.
+    /// A blank node of a pattern stands for a variable nobody can ask for.
+    fn term(): SpTerm? {
+        var t = this.peek();
+        if (t.kind == "var") {
+            this.pos = this.pos + 1;
+            return SpTerm { variable: true, value: t.text };
+        }
+        var iri = this.iri();
+        if (iri != null) {
+            return this.constant("<${iri}>");
+        }
+        if (t.kind == "string") {
+            this.pos = this.pos + 1;
+            var after = this.peek();
+            if (after.kind == "lang") {
+                this.pos = this.pos + 1;
+                return this.constant("\"${t.text}\"@${after.text}");
+            }
+            if (this.take_punct("^^")) {
+                var datatype = this.iri();
+                if (datatype == null) {
+                    this.fail("a datatype");
+                }
+                return this.constant("\"${t.text}\"^^<${datatype!!}>");
+            }
+            return this.constant("\"${t.text}\"");
+        }
+        if (t.kind == "number") {
+            this.pos = this.pos + 1;
+            return this.constant(SpParser::number(t.text));
+        }
+        if (t.kind == "punct" && (t.text == "+" || t.text == "-") && this.tokens[this.pos + 1].kind == "number") {
+            this.pos = this.pos + 2;
+            return this.constant(SpParser::number("${t.text}${this.tokens[this.pos - 1].text}"));
+        }
+        if (t.kind == "word" && (t.text.lowercase() == "true" || t.text.lowercase() == "false")) {
+            // a keyword of SPARQL is read whatever its case
+            this.pos = this.pos + 1;
+            return this.constant("\"${t.text.lowercase()}\"^^<${SpParser::XSD}boolean>");
+        }
+        if (t.kind == "bnode") {
+            this.pos = this.pos + 1;
+            return SpTerm { variable: true, value: " ${t.text}" };
+        }
+        if (t.kind == "punct" && t.text == "[" && this.tokens[this.pos + 1].kind == "punct" && this.tokens[this.pos + 1].text == "]") {
+            this.pos = this.pos + 2;
+            this.anonymous = this.anonymous + 1;
+            return SpTerm { variable: true, value: " anon${this.anonymous}" };
+        }
+        return null;
+    }
+
+    /// A number of a query as a literal: integer, decimal with a dot, double with an exponent.
+    static fn number(text: String): String {
+        var kind = "integer";
+        if (text.contains("e") || text.contains("E")) {
+            kind = "double";
+        } else if (text.contains(".")) {
+            kind = "decimal";
+        }
+        return "\"${text}\"^^<${SpParser::XSD}${kind}>";
+    }
+
+    fn fresh(): SpTerm {
+        this.anonymous = this.anonymous + 1;
+        return SpTerm { variable: true, value: " anon${this.anonymous}" };
+    }
+
+    static fn new_query(form: String): SpQuery {
+        return SpQuery {
+            form: form, projection: null, distinct: false, template: Array<SpTriple> {}, described: Array<SpTerm> {},
+            from: Array<String> {}, from_named: Array<String> {}, pattern: SpParser::empty("group"),
+            group: Array<SpNamed> {}, grouped: false, having: Array<SpExpr> {}, order: Array<SpOrder> {}, limit: null, offset: 0, values: null,
+        };
+    }
+
+    /// A whole query: its prologue, then its form.
+    fn query(): SpQuery {
+        var more = true;
+        while (more) {
+            if (this.take_word("PREFIX")) {
+                var name = this.next();
+                var iri = this.next();
+                if (name.kind != "pname" || name.text.indexOf(':') != name.text.size() - 1 || iri.kind != "iri") {
+                    throw "malformed PREFIX at ${name.pos}";
+                }
+                this.prefixes.set(name.text.slice(0, name.text.size() - 1), SpParser::short_enough(this.resolve(iri.text), "PREFIX"));
+            } else if (this.take_word("BASE")) {
+                var iri = this.next();
+                if (iri.kind != "iri") {
+                    throw "malformed BASE at ${iri.pos}";
+                }
+                this.base = SpParser::short_enough(iri.text, "BASE");
+            } else {
+                more = false;
+            }
+        }
+        var q = SpParser::new_query("select");
+        if (this.is_word("SELECT")) {
+            q = this.select();
+        } else if (this.take_word("ASK")) {
+            q.form = "ask";
+            this.dataset(q);
+            this.take_word("WHERE");
+            q.pattern = this.group();
+            this.modifiers(q);
+        } else if (this.take_word("CONSTRUCT")) {
+            q.form = "construct";
+            if (this.is_punct("{")) {
+                this.expect_punct("{");
+                while (!this.is_punct("}")) {
+                    this.triples(q.template);
+                    this.take_punct(".");
+                }
+                this.expect_punct("}");
+                // the labels of the template are its own: the pattern may use the same ones
+                this.labels = Map<String, int> {};
+                SpParser::template(q.template);
+                this.dataset(q);
+                this.take_word("WHERE");
+                q.pattern = this.group();
+            } else {
+                // CONSTRUCT WHERE { triples }: the pattern is also the template
+                this.dataset(q);
+                if (!this.take_word("WHERE")) {
+                    this.fail("WHERE");
+                }
+                q.pattern = this.group();
+                // this short form takes triple patterns only
+                if (q.pattern.filters.size() > 0) {
+                    throw "CONSTRUCT WHERE takes triple patterns only";
+                }
+                // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+                for (_, part in q.pattern.parts) {
+                    if (part.kind != "bgp") {
+                        throw "CONSTRUCT WHERE takes triple patterns only";
+                    }
+                    // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+                    for (_, t in part.triples) {
+                        if (t.path != null) {
+                            throw "a property path is not allowed in a template";
+                        }
+                        q.template.add(t);
+                    }
+                }
+            }
+            this.modifiers(q);
+        } else if (this.take_word("DESCRIBE")) {
+            q.form = "describe";
+            if (!this.take_punct("*")) {
+                var t = this.term();
+                while (t != null) {
+                    q.described.add(t);
+                    t = this.term();
+                }
+                if (q.described.size() == 0) {
+                    this.fail("what to describe");
+                }
+            }
+            this.dataset(q);
+            if (this.take_word("WHERE") || this.is_punct("{")) {
+                q.pattern = this.group();
+            }
+            this.modifiers(q);
+        } else {
+            this.fail("SELECT, ASK, CONSTRUCT or DESCRIBE");
+        }
+        if (this.take_word("VALUES")) {
+            q.values = this.values();
+        }
+        if (q.form == "select") {
+            this.check(q);
+        }
+        return q;
+    }
+
+    /// Checks and prepares a template (CONSTRUCT, INSERT). A path has no place in it: it is a syntax error. Its blank
+    /// nodes are its own: the variable that holds each one is renamed (` t` before its name) so that it is never the
+    /// one of the node with the same label in the pattern. Without this, `_:b` of the template would take the value the
+    /// pattern gave its own `_:b`, and an INSERT would write false data.
+    static fn template(triples: Array<SpTriple>) {
+        // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+        for (var i = 0; i < triples.size(); i++) {
+            var t = triples[i];
+            if (t.path != null) {
+                throw "a property path is not allowed in a template";
+            }
+            if (t.s.variable && t.s.value.startsWith(" ")) {
+                t.s = SpTerm { variable: true, value: " t${t.s.value.slice(1, t.s.value.size())}" };
+            }
+            if (t.p.variable && t.p.value.startsWith(" ")) {
+                t.p = SpTerm { variable: true, value: " t${t.p.value.slice(1, t.p.value.size())}" };
+            }
+            if (t.o.variable && t.o.value.startsWith(" ")) {
+                t.o = SpTerm { variable: true, value: " t${t.o.value.slice(1, t.o.value.size())}" };
+            }
+        }
+    }
+
+    /// The same, for the triples of an INSERT.
+    static fn template_quads(quads: Array<SpQuad>): Array<SpQuad> {
+        var triples = Array<SpTriple> {};
+        // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+        for (var i = 0; i < quads.size(); i++) {
+            triples.add(quads[i].triple);
+        }
+        SpParser::template(triples);
+        return quads;
+    }
+
+    /// FROM and FROM NAMED.
+    fn dataset(q: SpQuery) {
+        while (this.take_word("FROM")) {
+            var named = this.take_word("NAMED");
+            var iri = this.iri();
+            if (iri == null) {
+                this.fail("a graph");
+            }
+            this.reads.add(iri!!);
+            if (named) {
+                q.from_named.add(NTriples::term("<${iri!!}>"));
+            } else {
+                q.from.add(NTriples::term("<${iri!!}>"));
+            }
+        }
+    }
+
+    /// A SELECT, as a query or as a sub-query: what it returns, its group, its modifiers.
+    fn select(): SpQuery {
+        var q = SpParser::new_query("select");
+        var outer = this.aggregated;
+        this.aggregated = false;
+        if (!this.take_word("SELECT")) {
+            this.fail("SELECT");
+        }
+        if (this.take_word("DISTINCT")) {
+            q.distinct = true;
+        } else {
+            this.take_word("REDUCED");
+        }
+        if (!this.take_punct("*")) {
+            var projection = Array<SpNamed> {};
+            var reading = true;
+            while (reading) {
+                if (this.peek().kind == "var") {
+                    projection.add(SpNamed { name: this.next().text, expr: null });
+                } else if (this.is_punct("(")) {
+                    projection.add(this.named());
+                } else {
+                    reading = false;
+                }
+            }
+            if (projection.size() == 0) {
+                this.fail("a variable or *");
+            }
+            q.projection = projection;
+        }
+        this.dataset(q);
+        this.take_word("WHERE");
+        q.pattern = this.group();
+        this.modifiers(q);
+        q.grouped = q.grouped || this.aggregated;
+        this.aggregated = outer;
+        return q;
+    }
+
+    /// The variables an expression reads outside any aggregate.
+    static fn free(e: SpExpr, into: Array<String>, limits: SpLimits) {
+        limits.work(1);
+        if (SpParser::is_aggregate(e.op)) {
+            return;
+        }
+        var t = e.term;
+        if (t != null && t.variable) {
+            into.add(t.value);
+        }
+        // An indexed loop: this function calls itself, and GreyCat keeps only a few `for … in` open at once. With
+        // `for … in`, an expression of sixteen operators would make the query fail.
+        var args = e.args;
+        // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+        for (var i = 0; i < args.size(); i++) {
+            SpParser::free(args[i], into, limits);
+        }
+    }
+
+    /// What SPARQL forbids in what a SELECT returns: a name given twice or already bound by the
+    /// pattern, `*` in a grouped query, and in a grouped query a variable that is neither a key
+    /// of the groups nor inside an aggregate.
+    fn check(q: SpQuery) {
+        var projection = q.projection;
+        if (projection == null) {
+            if (q.grouped) {
+                throw "SELECT * is not allowed in a grouped query";
+            }
+            return;
+        }
+        var bound = Array<String> {};
+        SpEngine::variables(q.pattern, bound, Map<String, bool> {}, this.limits);
+        var keys = Map<String, bool> {};
+        // the variables of a VALUES written after the query are bound, and readable in a grouped query
+        var values = q.values;
+        if (values != null) {
+            // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+            for (_, name in values.names!!) {
+                bound.add(name);
+                keys.set(name, true);
+            }
+        }
+        // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+        for (_, g in q.group) {
+            keys.set(g.name, true);
+            // GROUP BY (?x): the variable itself is the key
+            var expr = g.expr;
+            if (expr != null && expr.op == "term" && expr.term!!.variable) {
+                keys.set(expr.term!!.value, true);
+            }
+        }
+        var named = Map<String, bool> {};
+        // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+        for (_, n in projection) {
+            var expr = n.expr;
+            if (expr == null) {
+                if (q.grouped && keys.get(n.name) == null && named.get(n.name) == null) {
+                    throw "?${n.name} is neither a key of the groups nor an aggregate";
+                }
+            } else {
+                // looking for a name in the list of those the pattern binds walks the list: this work is counted
+                this.limits.work(bound.size());
+                if (named.get(n.name) != null || bound.index_of(n.name) >= 0) {
+                    throw "?${n.name} is already bound";
+                }
+                if (q.grouped) {
+                    var read = Array<String> {};
+                    SpParser::free(expr, read, this.limits);
+                    // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+                    for (_, v in read) {
+                        if (keys.get(v) == null && named.get(v) == null) {
+                            throw "?${v} is neither a key of the groups nor inside an aggregate";
+                        }
+                    }
+                }
+            }
+            named.set(n.name, true);
+        }
+    }
+
+    /// `(expr AS ?name)`
+    fn named(): SpNamed {
+        this.expect_punct("(");
+        var e = this.expression();
+        if (!this.take_word("AS")) {
+            this.fail("AS");
+        }
+        var v = this.next();
+        if (v.kind != "var") {
+            throw "expected a variable after AS at ${v.pos}";
+        }
+        this.expect_punct(")");
+        return SpNamed { name: v.text, expr: e };
+    }
+
+    /// GROUP BY, HAVING, ORDER BY, LIMIT and OFFSET.
+    fn modifiers(q: SpQuery) {
+        if (this.take_word("GROUP")) {
+            if (!this.take_word("BY")) {
+                this.fail("BY");
+            }
+            q.grouped = true;
+            var reading = true;
+            while (reading) {
+                if (this.peek().kind == "var") {
+                    q.group.add(SpNamed { name: this.next().text, expr: null });
+                } else if (this.is_punct("(")) {
+                    // (expr AS ?v), or an expression between brackets
+                    var start = this.pos;
+                    this.expect_punct("(");
+                    var e = this.expression();
+                    if (this.take_word("AS")) {
+                        var v = this.next();
+                        this.expect_punct(")");
+                        q.group.add(SpNamed { name: v.text, expr: e });
+                    } else {
+                        this.expect_punct(")");
+                        var grouped_term = e.term;
+                        if (e.op == "term" && grouped_term != null && grouped_term.variable) {
+                            // `GROUP BY (?x)` is `GROUP BY ?x`: the variable keeps its name, and stays bound
+                            q.group.add(SpNamed { name: grouped_term.value, expr: null });
+                        } else {
+                            q.group.add(SpNamed { name: " group${start}", expr: e });
+                        }
+                    }
+                } else if (this.peek().kind == "word" && !this.is_word("HAVING") && !this.is_word("ORDER") && !this.is_word("LIMIT") && !this.is_word("OFFSET") && !this.is_word("VALUES")) {
+                    q.group.add(SpNamed { name: " group${this.pos}", expr: this.primary() });
+                } else if (this.peek().kind == "iri" || this.peek().kind == "pname") {
+                    q.group.add(SpNamed { name: " group${this.pos}", expr: this.primary() });
+                } else {
+                    reading = false;
+                }
+            }
+            if (q.group.size() == 0) {
+                this.fail("what to group by");
+            }
+        }
+        if (this.take_word("HAVING")) {
+            q.grouped = true;
+            q.having.add(this.constraint());
+            while (this.is_punct("(")) {
+                q.having.add(this.constraint());
+            }
+        }
+        if (this.take_word("ORDER")) {
+            if (!this.take_word("BY")) {
+                this.fail("BY");
+            }
+            var reading = true;
+            while (reading) {
+                if (this.take_word("ASC")) {
+                    q.order.add(SpOrder { expr: this.bracketed(), descending: false });
+                } else if (this.take_word("DESC")) {
+                    q.order.add(SpOrder { expr: this.bracketed(), descending: true });
+                } else if (this.peek().kind == "var") {
+                    q.order.add(SpOrder { expr: SpParser::leaf(SpTerm { variable: true, value: this.next().text }), descending: false });
+                } else if (this.is_punct("(")) {
+                    q.order.add(SpOrder { expr: this.bracketed(), descending: false });
+                } else if ((this.peek().kind == "word" && !this.is_word("LIMIT") && !this.is_word("OFFSET") && !this.is_word("VALUES"))
+                    || this.peek().kind == "iri" || this.peek().kind == "pname") {
+                    q.order.add(SpOrder { expr: this.primary(), descending: false });
+                } else {
+                    reading = false;
+                }
+            }
+            if (q.order.size() == 0) {
+                this.fail("an ordering");
+            }
+        }
+        // LIMIT and OFFSET come in either order
+        var more = true;
+        var limit_seen = false;
+        var offset_seen = false;
+        while (more) {
+            if (this.is_word("LIMIT")) {
+                if (limit_seen) {
+                    this.fail("one LIMIT only");
+                }
+                limit_seen = true;
+                this.pos = this.pos + 1;
+                q.limit = this.integer();
+            } else if (this.is_word("OFFSET")) {
+                if (offset_seen) {
+                    this.fail("one OFFSET only");
+                }
+                offset_seen = true;
+                this.pos = this.pos + 1;
+                q.offset = this.integer();
+            } else {
+                more = false;
+            }
+        }
+    }
+
+    /// What follows VALUES: one variable and its values, or a list of variables and rows of values.
+    fn values(): SpPattern {
+        var v = SpParser::empty("values");
+        var names = Array<String> {};
+        var rows = Array<Array<String?>> {};
+        if (this.peek().kind == "var") {
+            names.add(this.next().text);
+            this.expect_punct("{");
+            while (!this.is_punct("}")) {
+                var row = Array<String?> {};
+                row.add(this.data());
+                rows.add(row);
+            }
+            this.expect_punct("}");
+        } else {
+            this.expect_punct("(");
+            while (this.peek().kind == "var") {
+                names.add(this.next().text);
+            }
+            this.expect_punct(")");
+            this.expect_punct("{");
+            while (this.take_punct("(")) {
+                var row = Array<String?> {};
+                while (!this.is_punct(")")) {
+                    row.add(this.data());
+                }
+                this.expect_punct(")");
+                if (row.size() != names.size()) {
+                    throw "a row of VALUES has ${row.size()} values for ${names.size()} variables";
+                }
+                rows.add(row);
+            }
+            this.expect_punct("}");
+        }
+        v.names = names;
+        v.rows = rows;
+        return v;
+    }
+
+    /// One value of VALUES: a constant, or UNDEF.
+    fn data(): String? {
+        if (this.take_word("UNDEF")) {
+            return null;
+        }
+        var t = this.term();
+        if (t == null || t.variable) {
+            this.fail("a value");
+        }
+        return t!!.value;
+    }
+
+    fn integer(): int {
+        var t = this.next();
+        if (t.kind != "number" || t.text.contains(".") || t.text.contains("e") || t.text.contains("E")) {
+            throw "expected an integer at ${t.pos}";
+        }
+        return int::parse(t.text);
+    }
+
+    static fn empty(kind: String): SpPattern {
+        return SpPattern {
+            kind: kind, triples: Array<SpTriple> {}, parts: Array<SpPattern> {}, filters: Array<SpExpr> {}, graph: null,
+            name: null, expr: null, names: null, rows: null, query: null, depth: 0,
+        };
+    }
+
+    static fn leaf(term: SpTerm): SpExpr {
+        return SpExpr { op: "term", args: Array<SpExpr> {}, term: term, pattern: null, distinct: false, separator: null, ops: null, depth: 1 };
+    }
+
+    static fn op(name: String): SpExpr {
+        return SpExpr { op: name, args: Array<SpExpr> {}, term: null, pattern: null, distinct: false, separator: null, ops: null, depth: 1 };
+    }
+
+    /// A group between braces: triples, FILTER, OPTIONAL, GRAPH, nested groups and UNION.
+    fn group(): SpPattern {
+        this.enter();
+        var group_at = this.pos;
+        this.expect_punct("{");
+        var g = SpParser::empty("group");
+        var bgp: SpPattern? = null;
+        if (this.is_word("SELECT")) {
+            // a sub-query as the whole content of the group
+            var sub = SpParser::empty("subquery");
+            sub.query = this.select();
+            if (this.take_word("VALUES")) {
+                sub.query!!.values = this.values();
+            }
+            this.check(sub.query!!);
+            g.parts.add(sub);
+        }
+        while (!this.is_punct("}")) {
+            var read_triples = false;
+            if (this.take_word("FILTER")) {
+                // a FILTER does not end a run of triple patterns
+                g.filters.add(this.constraint());
+            } else if (this.take_word("OPTIONAL")) {
+                var optional = SpParser::empty("optional");
+                optional.parts.add(this.group());
+                g.parts.add(optional);
+                bgp = null;
+            } else if (this.take_word("GRAPH")) {
+                var named = SpParser::empty("graph");
+                var name = this.term();
+                if (name == null || name.value.startsWith(" ") || name.value.startsWith("\"")) {
+                    this.fail("a graph name");
+                }
+                named.graph = name;
+                if (name!!.variable) {
+                    this.reads.add("?");
+                } else {
+                    this.reads.add(SpParser::bare(name!!.value));
+                }
+                named.parts.add(this.group());
+                g.parts.add(named);
+                bgp = null;
+            } else if (this.take_word("SERVICE")) {
+                // read, and refused when the query runs: GreyCat cannot ask another endpoint
+                var service = SpParser::empty("service");
+                if (this.take_word("SILENT")) {
+                    service.name = "silent";
+                }
+                var endpoint = this.term();
+                if (endpoint == null || endpoint.value.startsWith(" ") || endpoint.value.startsWith("\"")) {
+                    this.fail("an endpoint");
+                }
+                service.graph = endpoint;
+                service.parts.add(this.group());
+                g.parts.add(service);
+                bgp = null;
+            } else if (this.take_word("MINUS")) {
+                var minus = SpParser::empty("minus");
+                minus.parts.add(this.group());
+                g.parts.add(minus);
+                bgp = null;
+            } else if (this.take_word("BIND")) {
+                var bind = SpParser::empty("bind");
+                var named = this.named();
+                // BIND gives a value to a new variable: one the group has not bound yet
+                var bound = Array<String> {};
+                // reading the whole group again at each BIND is work in proportion to the group: it is counted
+                this.limits.work(this.pos - group_at);
+                SpEngine::variables(g, bound, Map<String, bool> {}, this.limits);
+                if (bound.index_of(named.name) >= 0) {
+                    throw "?${named.name} is already bound before BIND";
+                }
+                bind.name = named.name;
+                bind.expr = named.expr;
+                g.parts.add(bind);
+                bgp = null;
+            } else if (this.take_word("VALUES")) {
+                g.parts.add(this.values());
+                bgp = null;
+            } else if (this.is_punct("{")) {
+                var first = this.group();
+                if (this.is_word("UNION")) {
+                    var union = SpParser::empty("union");
+                    union.parts.add(first);
+                    while (this.take_word("UNION")) {
+                        union.parts.add(this.group());
+                    }
+                    g.parts.add(union);
+                } else {
+                    g.parts.add(first);
+                }
+                bgp = null;
+            } else if (this.peek().kind == "word" && this.peek().text != "a" && this.peek().text != "true" && this.peek().text != "false") {
+                throw "not supported by this engine: ${this.peek().text.uppercase()} at ${this.peek().pos}";
+            } else {
+                if (bgp == null) {
+                    bgp = SpParser::empty("bgp");
+                    g.parts.add(bgp);
+                    this.scope = this.scope + 1;
+                }
+                this.triples(bgp.triples);
+                read_triples = true;
+            }
+            // triples end with a dot, unless the group ends or something that is not a triple follows
+            if (!this.take_punct(".") && read_triples && !this.is_punct("}") && !this.is_punct("{") && this.peek().kind != "word") {
+                this.fail("'.'");
+            }
+        }
+        this.expect_punct("}");
+        // the parts made here (OPTIONAL, GRAPH, UNION, BIND, triples…) hold groups already measured
+        // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+        for (var i = 0; i < g.parts.size(); i++) {
+            if (g.parts[i].kind != "group") {
+                SpParser::measure(g.parts[i]);
+            }
+        }
+        SpParser::measure(g);
+        this.depth = this.depth - 1;
+        return g;
+    }
+
+    static RDF: String = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+
+    /// A node of a triple: a term, a collection `( … )` or a blank node with its properties `[ p o ]`.
+    /// The triples a collection or a property list stands for are added to `into`.
+    fn node(into: Array<SpTriple>): SpTerm? {
+        if (this.is_punct("(")) {
+            this.expect_punct("(");
+            var items = Array<SpTerm> {};
+            this.enter();
+            while (!this.is_punct(")")) {
+                var item = this.node(into);
+                if (item == null) {
+                    this.fail("an item of the collection");
+                }
+                items.add(item!!);
+            }
+            this.depth = this.depth - 1;
+            this.expect_punct(")");
+            var nil = SpTerm { variable: false, value: "<${SpParser::RDF}nil>" };
+            if (items.size() == 0) {
+                return nil;
+            }
+            // a chain of cells: first, rest, down to nil
+            var head = this.fresh();
+            var cell = head;
+            // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+            for (i, item in items) {
+                into.add(SpTriple { s: cell, p: SpTerm { variable: false, value: "<${SpParser::RDF}first>" }, o: item, path: null });
+                var rest = nil;
+                if (i + 1 < items.size()) {
+                    rest = this.fresh();
+                }
+                into.add(SpTriple { s: cell, p: SpTerm { variable: false, value: "<${SpParser::RDF}rest>" }, o: rest, path: null });
+                cell = rest;
+            }
+            return head;
+        }
+        if (this.is_punct("[") && !(this.tokens[this.pos + 1].kind == "punct" && this.tokens[this.pos + 1].text == "]")) {
+            this.expect_punct("[");
+            var subject = this.fresh();
+            this.enter();
+            this.properties(subject, into);
+            this.depth = this.depth - 1;
+            this.expect_punct("]");
+            return subject;
+        }
+        return this.term();
+    }
+
+    /// Notes the run of triple patterns a blank node label is used in, and refuses a label already
+    /// used in another run: it would stand for two different things.
+    fn label(t: SpTerm) {
+        if (!t.variable || !t.value.startsWith(" _:")) {
+            return;
+        }
+        var used = this.labels.get(t.value);
+        if (used == null) {
+            this.labels.set(t.value, this.scope);
+        } else if (used != this.scope) {
+            throw "blank node label ${t.value.slice(1, t.value.size())} used in two groups";
+        }
+    }
+
+    /// The predicates and objects of a subject: `p o ; p o , o`.
+    fn properties(s: SpTerm, into: Array<SpTriple>) {
+        var more_predicates = true;
+        while (more_predicates) {
+            // a variable, or a path; a path of one predicate is a plain triple pattern
+            var p: SpTerm? = null;
+            var path: SpPath? = null;
+            if (this.peek().kind == "var") {
+                p = this.term();
+            } else {
+                path = this.path();
+                if (path.kind == "iri") {
+                    p = SpTerm { variable: false, value: path.iri!! };
+                    path = null;
+                } else {
+                    p = SpTerm { variable: false, value: SpParser::RDF_TYPE };
+                }
+            }
+            var more_objects = true;
+            while (more_objects) {
+                var o = this.node(into);
+                if (o == null) {
+                    this.fail("an object");
+                }
+                this.label(o!!);
+                into.add(SpTriple { s: s, p: p!!, o: o!!, path: path });
+                more_objects = this.take_punct(",");
+            }
+            more_predicates = this.take_punct(";");
+            // several `;` in a row, and one before the end, are allowed
+            // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+            while (more_predicates && this.take_punct(";")) {
+            }
+            if (more_predicates && (this.is_punct(".") || this.is_punct("}") || this.is_punct("]")
+                || (this.peek().kind == "word" && this.peek().text != "a"))) {
+                more_predicates = false;
+            }
+        }
+    }
+
+    static fn step(kind: String, iri: String?): SpPath {
+        var depth = 0;
+        if (kind == "iri") {
+            depth = 1;
+        }
+        return SpPath { kind: kind, iri: iri, parts: Array<SpPath> {}, depth: depth };
+    }
+
+    /// A property path: alternatives separated by `|`.
+    fn path(): SpPath {
+        this.enter();
+        var first = this.path_sequence();
+        if (this.is_punct("|")) {
+            var alt = SpParser::step("alt", null);
+            SpParser::link(alt, first);
+            while (this.take_punct("|")) {
+                SpParser::link(alt, this.path_sequence());
+            }
+            first = alt;
+        }
+        this.depth = this.depth - 1;
+        return first;
+    }
+
+    /// Steps separated by `/`.
+    fn path_sequence(): SpPath {
+        var first = this.path_step();
+        if (!this.is_punct("/")) {
+            return first;
+        }
+        var seq = SpParser::step("seq", null);
+        SpParser::link(seq, first);
+        while (this.take_punct("/")) {
+            SpParser::link(seq, this.path_step());
+        }
+        return seq;
+    }
+
+    /// One step: `^` for backwards, a predicate or a path between brackets, then `?`, `*` or `+`.
+    fn path_step(): SpPath {
+        if (this.take_punct("^")) {
+            var inverse = SpParser::step("inv", null);
+            this.enter();
+            SpParser::link(inverse, this.path_step());
+            this.depth = this.depth - 1;
+            return inverse;
+        }
+        var step = this.path_primary();
+        var kind = "";
+        if (this.take_punct("?")) {
+            kind = "opt";
+        } else if (this.take_punct("*")) {
+            kind = "star";
+        } else if (this.is_punct("+") && !this.plus_of_a_number()) {
+            this.pos = this.pos + 1;
+            kind = "plus";
+        }
+        if (kind == "") {
+            return step;
+        }
+        var repeated = SpParser::step(kind, null);
+        SpParser::link(repeated, step);
+        return repeated;
+    }
+
+    /// True when the coming `+` is the sign of a number: the number follows it without a space.
+    /// For the SPARQL grammar, `+1` is a single token (INTEGER_POSITIVE, the longest token wins): `<s> <p> +1`
+    /// carries the object `+1`, and is not the path `<p>+` followed by `1`. With a space, `<p>+ 1` stays the path.
+    fn plus_of_a_number(): bool {
+        var sign = this.tokens[this.pos];
+        var next = this.tokens[this.pos + 1];
+        return next.kind == "number" && next.pos == sign.pos + 1;
+    }
+
+    /// One predicate of a path, or of a negated set: an IRI or `a`. Null when the next token is neither.
+    fn path_iri(): SpPath? {
+        if (this.peek().kind == "word" && this.peek().text == "a") {
+            this.pos = this.pos + 1;
+            return SpParser::step("iri", SpParser::RDF_TYPE);
+        }
+        var iri = this.iri();
+        if (iri == null) {
+            return null;
+        }
+        return SpParser::step("iri", NTriples::term("<${iri}>"));
+    }
+
+    fn path_primary(): SpPath {
+        if (this.take_punct("(")) {
+            var inner = this.path();
+            this.expect_punct(")");
+            return inner;
+        }
+        if (this.take_punct("!")) {
+            // any predicate but these: one, or several between brackets
+            var negated = SpParser::step("neg", null);
+            var bracketed = this.take_punct("(");
+            var reading = true;
+            while (reading && !(bracketed && this.is_punct(")"))) {
+                var backwards = this.take_punct("^");
+                var one = this.path_iri();
+                if (one == null) {
+                    this.fail("a predicate");
+                }
+                if (backwards) {
+                    var inverse = SpParser::step("inv", null);
+                    SpParser::link(inverse, one!!);
+                    SpParser::link(negated, inverse);
+                } else {
+                    SpParser::link(negated, one!!);
+                }
+                reading = bracketed && this.take_punct("|");
+            }
+            if (bracketed) {
+                this.expect_punct(")");
+            }
+            return negated;
+        }
+        var one = this.path_iri();
+        if (one == null) {
+            this.fail("a predicate");
+        }
+        return one!!;
+    }
+
+    /// Triples that share a subject: `s p o ; p o , o .`
+    fn triples(into: Array<SpTriple>) {
+        var blank_list = this.is_punct("[") && !(this.tokens[this.pos + 1].kind == "punct" && this.tokens[this.pos + 1].text == "]");
+        var collection = this.is_punct("(");
+        var s = this.node(into);
+        if (s == null) {
+            this.fail("a subject");
+        }
+        this.label(s!!);
+        // a collection or a property list may stand alone, without predicate; an empty collection may not
+        if ((blank_list || collection) && (this.is_punct(".") || this.is_punct("}"))) {
+            if (!s!!.variable) {
+                this.fail("a predicate");
+            }
+            return;
+        }
+        this.properties(s!!, into);
+    }
+
+    /// What follows FILTER: an expression between brackets, or a function call.
+    fn constraint(): SpExpr {
+        if (this.is_punct("(")) {
+            return this.bracketed();
+        }
+        // without brackets, only a function call
+        var t = this.peek();
+        var call = this.tokens[this.pos + 1].kind == "punct" && this.tokens[this.pos + 1].text == "(";
+        var exists = t.kind == "word" && (t.text.uppercase() == "EXISTS" || t.text.uppercase() == "NOT");
+        if (!exists && !((t.kind == "word" || t.kind == "iri" || t.kind == "pname") && call)) {
+            this.fail("'('");
+        }
+        return this.primary();
+    }
+
+    fn bracketed(): SpExpr {
+        this.expect_punct("(");
+        var e = this.expression();
+        this.expect_punct(")");
+        return e;
+    }
+
+    static fn binary(name: String, a: SpExpr, b: SpExpr?): SpExpr {
+        var e = SpParser::op(name);
+        SpParser::attach(e, a);
+        if (b != null) {
+            SpParser::attach(e, b);
+        }
+        return e;
+    }
+
+    /// A chain of `||`: a single node with several arguments, one level higher than its highest argument.
+    /// Read as `((a || b) || c)`, it would give a tree as high as it is long, and a filter of 150 alternatives would
+    /// be refused as too deep.
+    fn expression(): SpExpr {
+        this.enter();
+        var left = this.conjunction();
+        if (this.is_punct("||")) {
+            var any = SpParser::op("||");
+            SpParser::attach(any, left);
+            while (this.take_punct("||")) {
+                SpParser::attach(any, this.conjunction());
+            }
+            left = any;
+        }
+        this.depth = this.depth - 1;
+        return left;
+    }
+
+    /// A chain of `&&`: a single node, as for `||`.
+    fn conjunction(): SpExpr {
+        var left = this.relation();
+        if (this.is_punct("&&")) {
+            var all = SpParser::op("&&");
+            SpParser::attach(all, left);
+            while (this.take_punct("&&")) {
+                SpParser::attach(all, this.relation());
+            }
+            return all;
+        }
+        return left;
+    }
+
+    /// The node of a chain of terms separated by operators of the same level (`+ -`, or `* /`): the term alone, a
+    /// node with two arguments named after its operator, or a single node `name` for three terms or more.
+    static fn chain(name: String, terms: Array<SpExpr>, signs: String): SpExpr {
+        if (terms.size() == 1) {
+            return terms[0];
+        }
+        if (terms.size() == 2) {
+            return SpParser::binary(signs, terms[0], terms[1]);
+        }
+        var e = SpParser::op(name);
+        e.ops = signs;
+        // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+        for (var i = 0; i < terms.size(); i++) {
+            SpParser::attach(e, terms[i]);
+        }
+        return e;
+    }
+
+    fn relation(): SpExpr {
+        var left = this.sum();
+        var t = this.peek();
+        if (t.kind == "punct" && (t.text == "=" || t.text == "!=" || t.text == "<" || t.text == ">" || t.text == "<=" || t.text == ">=")) {
+            this.pos = this.pos + 1;
+            return SpParser::binary(t.text, left, this.sum());
+        }
+        // IN and NOT IN: the value, then the list
+        var negated = this.is_word("NOT") && this.tokens[this.pos + 1].kind == "word" && this.tokens[this.pos + 1].text.uppercase() == "IN";
+        if (negated || this.is_word("IN")) {
+            if (negated) {
+                this.pos = this.pos + 1;
+            }
+            this.pos = this.pos + 1;
+            var list = SpParser::op("IN");
+            if (negated) {
+                list.op = "NOTIN";
+            }
+            SpParser::attach(list, left);
+            this.expect_punct("(");
+            while (!this.is_punct(")")) {
+                SpParser::attach(list, this.expression());
+                if (!this.is_punct(")")) {
+                    this.expect_punct(",");
+                }
+            }
+            this.expect_punct(")");
+            return list;
+        }
+        return left;
+    }
+
+    fn sum(): SpExpr {
+        var terms = Array<SpExpr> {};
+        var signs = Buffer {};
+        terms.add(this.product());
+        var reading = true;
+        while (reading) {
+            if (this.take_punct("+")) {
+                signs.add("+");
+                terms.add(this.product());
+            } else if (this.take_punct("-")) {
+                signs.add("-");
+                terms.add(this.product());
+            } else {
+                reading = false;
+            }
+        }
+        return SpParser::chain("sum", terms, signs.toString());
+    }
+
+    fn product(): SpExpr {
+        var terms = Array<SpExpr> {};
+        var signs = Buffer {};
+        terms.add(this.unary());
+        var reading = true;
+        while (reading) {
+            if (this.take_punct("*")) {
+                signs.add("*");
+                terms.add(this.unary());
+            } else if (this.take_punct("/")) {
+                signs.add("/");
+                terms.add(this.unary());
+            } else {
+                reading = false;
+            }
+        }
+        return SpParser::chain("product", terms, signs.toString());
+    }
+
+    fn unary(): SpExpr {
+        // a prefix operator is read by one more call: `!!!!?x` nests like parentheses
+        if (this.take_punct("!")) {
+            this.enter();
+            var negated = SpParser::binary("!", this.unary(), null);
+            this.depth = this.depth - 1;
+            return negated;
+        }
+        // A sign attached to a number is the sign of the number, not an operation (SPARQL grammar,
+        // NumericLiteralNegative and NumericLiteralPositive). `-1.50` is the term `-1.50`: `STR(-1.50)` returns
+        // `-1.50`, and no digit is computed again.
+        var sign = this.peek();
+        if (sign.kind == "punct" && (sign.text == "-" || sign.text == "+")) {
+            var after = this.tokens[this.pos + 1];
+            if (after.kind == "number" && after.pos == sign.pos + 1) {
+                return this.primary();
+            }
+        }
+        if (this.take_punct("-")) {
+            this.enter();
+            var opposite = SpParser::binary("neg", this.unary(), null);
+            this.depth = this.depth - 1;
+            return opposite;
+        }
+        if (this.take_punct("+")) {
+            // `+A` is defined only for a number: it is an operation, not a sign to skip
+            this.enter();
+            var same = SpParser::binary("pos", this.unary(), null);
+            this.depth = this.depth - 1;
+            return same;
+        }
+        return this.primary();
+    }
+
+    static fn is_aggregate(name: String): bool {
+        return name == "COUNT" || name == "SUM" || name == "MIN" || name == "MAX" || name == "AVG" || name == "SAMPLE" || name == "GROUP_CONCAT";
+    }
+
+    /// The arguments of a call, after its name: `(a, b)`.
+    fn arguments(call: SpExpr) {
+        this.expect_punct("(");
+        while (!this.is_punct(")")) {
+            SpParser::attach(call, this.expression());
+            // two arguments are parted by a comma: `CONCAT("a" "b")` is not a call
+            if (!this.is_punct(")")) {
+                this.expect_punct(",");
+            }
+        }
+        this.expect_punct(")");
+        SpParser::arity(call.op, call.args.size());
+    }
+
+    /// Refuses a call that does not have the number of arguments its function takes, and a call to a function this
+    /// engine does not have. Every function is in this table, those with a variable number included: `RAND(1)` or
+    /// a fourth argument to `REGEX` are refused.
+    static fn arity(name: String, given: int) {
+        var least = 0;
+        var most = 0;
+        if (name.startsWith("<")) {
+            // a function named by an IRI: a cast to an XSD type, word search, or unknown
+            var casts = " string boolean integer decimal double float dateTime ";
+            if (name == Words::CONTAINS) {
+                least = 2;
+                most = 2;
+            } else if (name.startsWith("<${SpParser::XSD}") && casts.contains(" ${name.slice(SpParser::XSD.size() + 1, name.size() - 1)} ")) {
+                least = 1;
+                most = 1;
+            } else {
+                return;
+            }
+        } else if (" RAND NOW UUID STRUUID ".contains(" ${name} ")) {
+            most = 0;
+        } else if (name == "BNODE") {
+            most = 1;
+        } else if (" STR LANG DATATYPE BOUND IRI URI STRLEN UCASE LCASE ENCODE_FOR_URI ABS CEIL FLOOR ROUND YEAR MONTH DAY HOURS MINUTES SECONDS TIMEZONE TZ MD5 SHA1 SHA256 ISIRI ISURI ISBLANK ISLITERAL ISNUMERIC ".contains(" ${name} ")) {
+            least = 1;
+            most = 1;
+        } else if (" LANGMATCHES SAMETERM CONTAINS STRSTARTS STRENDS STRBEFORE STRAFTER STRDT STRLANG ".contains(" ${name} ")) {
+            least = 2;
+            most = 2;
+        } else if (name == "SUBSTR" || name == "REGEX") {
+            least = 2;
+            most = 3;
+        } else if (name == "REPLACE") {
+            least = 3;
+            most = 4;
+        } else if (name == "IF") {
+            least = 3;
+            most = 3;
+        } else if (name == "CONCAT" || name == "COALESCE") {
+            return;
+        } else if (name == "SHA384" || name == "SHA512") {
+            throw "function not supported by this engine: ${name}";
+        } else {
+            throw "unknown function: ${name}";
+        }
+        if (given < least || given > most) {
+            if (least == most) {
+                throw "${name} takes ${least} argument(s), ${given} given";
+            }
+            throw "${name} takes ${least} to ${most} arguments, ${given} given";
+        }
+    }
+
+    fn primary(): SpExpr {
+        if (this.is_punct("(")) {
+            return this.bracketed();
+        }
+        var t = this.peek();
+        if (t.kind == "word" && t.text.lowercase() != "true" && t.text.lowercase() != "false") {
+            this.pos = this.pos + 1;
+            var name = t.text.uppercase();
+            if (name == "EXISTS" || (name == "NOT" && this.take_word("EXISTS"))) {
+                var exists = SpParser::op("EXISTS");
+                if (name == "NOT") {
+                    exists.op = "NOTEXISTS";
+                }
+                var inside = this.group();
+                exists.pattern = inside;
+                exists.depth = inside.depth + 1;
+                if (exists.depth > SpParser::DEPTH_MAX) {
+                    SpParser::too_deep("the nesting of groups, subqueries, expressions and paths", "");
+                }
+                return exists;
+            }
+            var call = SpParser::op(name);
+            if (SpParser::is_aggregate(name)) {
+                this.aggregated = true;
+                this.expect_punct("(");
+                call.distinct = this.take_word("DISTINCT");
+                if (name == "COUNT" && this.take_punct("*")) {
+                    // COUNT(*): no argument
+                } else {
+                    SpParser::attach(call, this.expression());
+                }
+                if (name == "GROUP_CONCAT" && this.take_punct(";")) {
+                    if (!this.take_word("SEPARATOR")) {
+                        this.fail("SEPARATOR");
+                    }
+                    this.expect_punct("=");
+                    var separator = this.next();
+                    if (separator.kind != "string") {
+                        throw "expected the separator at ${separator.pos}";
+                    }
+                    // in canonical form, like any literal: `\u0041` and `A` are the same separator
+                    call.separator = NTriples::escape(NTriples::unescape(separator.text, true));
+                }
+                this.expect_punct(")");
+                return call;
+            }
+            // a function: its name, then its arguments between brackets
+            this.arguments(call);
+            if (name == "BOUND" && !(call.args[0].op == "term" && call.args[0].term!!.variable)) {
+                throw "BOUND takes a variable, at ${t.pos}";
+            }
+            var base = this.base;
+            if ((name == "IRI" || name == "URI") && base != null && call.args.size() == 1) {
+                // a relative IRI built by the query is resolved like one written in it: the base goes along
+                SpParser::attach(call, SpParser::leaf(this.constant("\"${base}\"")));
+            }
+            return call;
+        }
+        // a function named by an IRI: a cast, or an extension
+        if ((t.kind == "iri" || t.kind == "pname") && this.tokens[this.pos + 1].kind == "punct" && this.tokens[this.pos + 1].text == "(") {
+            var call = SpParser::op("<${this.iri()!!}>");
+            this.arguments(call);
+            return call;
+        }
+        var term = this.term();
+        if (term == null) {
+            this.fail("an expression");
+        }
+        if (term!!.value.startsWith(" ")) {
+            throw "a blank node cannot be used in an expression, at ${t.pos}";
+        }
+        return SpParser::leaf(term!!);
+    }
+
+    // ---------------------------------------------------------------- updates
+
+    /// Reads an update request: its operations, separated by `;`.
+    static fn parse_update(text: String): Array<SpOperation> {
+        return SpParser::parse_update_within(text, SpLimits::read());
+    }
+
+    /// The same, within the limits of a request.
+    static fn parse_update_within(text: String, limits: SpLimits): Array<SpOperation> {
+        return SpParser::start(text, limits).whole_update();
+    }
+
+    /// The whole update: its operations, separated by `;`.
+    fn whole_update(): Array<SpOperation> {
+        var p = this;
+        var out = Array<SpOperation> {};
+        var more = true;
+        while (more) {
+            p.prologue();
+            if (p.peek().kind == "end") {
+                more = false;
+            } else {
+                // each operation has its own blank node labels
+                p.labels = Map<String, int> {};
+                p.operations = p.operations + 1;
+                out.add(p.operation());
+                more = p.take_punct(";");
+            }
+        }
+        if (p.peek().kind != "end") {
+            p.fail("the end of the update");
+        }
+        return out;
+    }
+
+    /// PREFIX and BASE declarations.
+    fn prologue() {
+        var more = true;
+        while (more) {
+            if (this.take_word("PREFIX")) {
+                var name = this.next();
+                var iri = this.next();
+                if (name.kind != "pname" || name.text.indexOf(':') != name.text.size() - 1 || iri.kind != "iri") {
+                    throw "malformed PREFIX at ${name.pos}";
+                }
+                this.prefixes.set(name.text.slice(0, name.text.size() - 1), SpParser::short_enough(this.resolve(iri.text), "PREFIX"));
+            } else if (this.take_word("BASE")) {
+                var iri = this.next();
+                if (iri.kind != "iri") {
+                    throw "malformed BASE at ${iri.pos}";
+                }
+                this.base = SpParser::short_enough(iri.text, "BASE");
+            } else {
+                more = false;
+            }
+        }
+    }
+
+    static fn new_operation(kind: String): SpOperation {
+        return SpOperation {
+            kind: kind, silent: false, delete: Array<SpQuad> {}, insert: Array<SpQuad> {}, with: null,
+            using: Array<String> {}, using_named: Array<String> {}, pattern: null, target: null, destination: null,
+        };
+    }
+
+    /// A graph named by an IRI, in canonical form.
+    fn graph_iri(): String {
+        var iri = this.iri();
+        if (iri == null) {
+            this.fail("a graph");
+        }
+        return NTriples::term("<${iri!!}>");
+    }
+
+    /// `DEFAULT`, or a graph with or without the word GRAPH: the ends of ADD, MOVE and COPY.
+    fn graph_or_default(): String {
+        if (this.take_word("DEFAULT")) {
+            return "default";
+        }
+        this.take_word("GRAPH");
+        return this.graph_iri();
+    }
+
+    /// Triples between braces, some of them inside `GRAPH name { … }` blocks.
+    /// `variables`: false for INSERT DATA and DELETE DATA, where only constants are allowed.
+    /// `blank`: false where a blank node is not allowed (what is deleted).
+    fn quads(variables: bool, blank: bool): Array<SpQuad> {
+        var out = Array<SpQuad> {};
+        this.expect_punct("{");
+        while (!this.is_punct("}")) {
+            var graph: SpTerm? = null;
+            var triples = Array<SpTriple> {};
+            if (this.take_word("GRAPH")) {
+                graph = this.term();
+                if (graph == null || graph.value.startsWith(" ") || graph.value.startsWith("\"")) {
+                    this.fail("a graph name");
+                }
+                this.expect_punct("{");
+                while (!this.is_punct("}")) {
+                    this.triples(triples);
+                    this.take_punct(".");
+                }
+                this.expect_punct("}");
+            } else {
+                this.triples(triples);
+            }
+            this.take_punct(".");
+            // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+            for (_, t in triples) {
+                var terms = [t.s, t.p, t.o];
+                // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+                for (_, term in terms) {
+                    if (term.variable && term.value.startsWith(" ")) {
+                        if (!blank) {
+                            throw "a blank node is not allowed in what is deleted";
+                        }
+                        // in INSERT DATA, a label belongs to one operation of the request
+                        if (!variables && term.value.startsWith(" _:")) {
+                            var used = this.data_labels.get(term.value);
+                            if (used != null && used != this.operations) {
+                                throw "blank node label ${term.value.slice(1, term.value.size())} used in two operations";
+                            }
+                            this.data_labels.set(term.value, this.operations);
+                        }
+                    } else if (term.variable && !variables) {
+                        throw "a variable is not allowed in INSERT DATA or DELETE DATA";
+                    }
+                }
+                if (t.path != null) {
+                    throw "a property path is not allowed in a template";
+                }
+                out.add(SpQuad { graph: graph, triple: t });
+            }
+        }
+        this.expect_punct("}");
+        if (graph_variable(out) && !variables) {
+            throw "a variable is not allowed in INSERT DATA or DELETE DATA";
+        }
+        return out;
+    }
+
+    /// One operation of an update request.
+    fn operation(): SpOperation {
+        if (this.take_word("LOAD")) {
+            var op = SpParser::new_operation("load");
+            op.silent = this.take_word("SILENT");
+            op.destination = this.graph_iri();
+            op.target = "default";
+            if (this.take_word("INTO")) {
+                if (!this.take_word("GRAPH")) {
+                    this.fail("GRAPH");
+                }
+                op.target = this.graph_iri();
+            }
+            return op;
+        }
+        if (this.is_word("CLEAR") || this.is_word("DROP")) {
+            var op = SpParser::new_operation(this.next().text.lowercase());
+            op.silent = this.take_word("SILENT");
+            if (this.take_word("DEFAULT")) {
+                op.target = "default";
+            } else if (this.take_word("NAMED")) {
+                op.target = "named";
+            } else if (this.take_word("ALL")) {
+                op.target = "all";
+            } else if (this.take_word("GRAPH")) {
+                op.target = this.graph_iri();
+            } else {
+                this.fail("GRAPH, DEFAULT, NAMED or ALL");
+            }
+            return op;
+        }
+        if (this.take_word("CREATE")) {
+            var op = SpParser::new_operation("create");
+            op.silent = this.take_word("SILENT");
+            if (!this.take_word("GRAPH")) {
+                this.fail("GRAPH");
+            }
+            op.target = this.graph_iri();
+            return op;
+        }
+        if (this.is_word("ADD") || this.is_word("MOVE") || this.is_word("COPY")) {
+            var op = SpParser::new_operation(this.next().text.lowercase());
+            op.silent = this.take_word("SILENT");
+            op.target = this.graph_or_default();
+            if (!this.take_word("TO")) {
+                this.fail("TO");
+            }
+            op.destination = this.graph_or_default();
+            return op;
+        }
+        var op = SpParser::new_operation("modify");
+        if (this.take_word("WITH")) {
+            op.with = this.graph_iri();
+        }
+        if (this.take_word("INSERT")) {
+            if (this.take_word("DATA")) {
+                if (op.with != null) {
+                    this.fail("DELETE or INSERT after WITH");
+                }
+                op.kind = "insert_data";
+                op.insert = SpParser::template_quads(this.quads(false, true));
+                return op;
+            }
+            op.insert = SpParser::template_quads(this.quads(true, true));
+        } else if (this.take_word("DELETE")) {
+            if (this.take_word("DATA")) {
+                if (op.with != null) {
+                    this.fail("DELETE or INSERT after WITH");
+                }
+                op.kind = "delete_data";
+                op.delete = this.quads(false, false);
+                return op;
+            }
+            if (this.take_word("WHERE")) {
+                // DELETE WHERE { quads }: the quads are both the pattern and what is deleted
+                op.delete = this.quads(true, false);
+                var group = SpParser::empty("group");
+                var bgp = SpParser::empty("bgp");
+                // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+                for (_, q in op.delete) {
+                    var name = q.graph;
+                    if (name == null) {
+                        bgp.triples.add(q.triple);
+                    } else {
+                        var named = SpParser::empty("graph");
+                        named.graph = name;
+                        var inner = SpParser::empty("bgp");
+                        inner.triples.add(q.triple);
+                        named.parts.add(inner);
+                        group.parts.add(named);
+                    }
+                }
+                if (bgp.triples.size() > 0) {
+                    group.parts.add(bgp);
+                }
+                op.pattern = group;
+                return op;
+            }
+            op.delete = this.quads(true, false);
+            if (this.take_word("INSERT")) {
+                op.insert = SpParser::template_quads(this.quads(true, true));
+            }
+        } else {
+            this.fail("an update operation");
+        }
+        while (this.take_word("USING")) {
+            if (this.take_word("NAMED")) {
+                op.using_named.add(this.graph_iri());
+            } else {
+                op.using.add(this.graph_iri());
+            }
+        }
+        if (!this.take_word("WHERE")) {
+            this.fail("WHERE");
+        }
+        // the pattern has its own blank node labels, apart from those of the templates
+        this.labels = Map<String, int> {};
+        op.pattern = this.group();
+        return op;
+    }
+}
+
+/// True when one of the quads names its graph by a variable.
+fn graph_variable(quads: Array<SpQuad>): bool {
+    // counted: elements read from the query text, each counted when it was read (`peek`), walked once per reading
+    for (_, q in quads) {
+        var g = q.graph;
+        if (g != null && g.variable) {
+            return true;
+        }
+    }
+    return false;
+}

@@ -1,0 +1,127 @@
+// The forgotten queue. A write notes its graph in a table of the background work (`settle_work`, `file_work`,
+// `words_work`) only when it is not there; a background turn takes out a graph it finds without work. A turn that sees
+// the graph without work, then a write at the same moment that gives it work and still sees it in the table, then the
+// turn's removal: the queue stays out of the table, and would wait for the next write of the same kind in that graph.
+// The slow sweep (`Graph::sweep_work`, at every tidying turn) puts it back in its table within one pass at most.
+// The tests replay the order of the race step by step, with the deadline passed as an argument: they measure no
+// duration. Each test prints what it observes first.
+
+/// The race, in its order: the turn finds the graph without work, the write adds a text and sees the graph in the
+/// table, the turn takes it out. The indexing turns do not serve the queue; a tidying turn, with its sweep, puts it
+/// back in the table, and the next indexing turn empties it.
+@test
+fn test_a_queue_a_write_left_out_of_its_table_is_swept_back_in_one_tidying_turn() {
+    drop_graph("fo_words");
+    Assert::isTrue(ingest("fo_words", ["<e:fo1> <e:p> \"glacier boreal\" ."]).added <= 1);
+    var n = Graph::by_name("fo_words")!!;
+    var g = n.resolve();
+    var until = time::now() + 600s;
+    // the background turn lists the text; the graph served stays in the table
+    work_turn(WorkKind::words, null, until);
+    Assert::equals(g.words_waiting(), 0);
+    Assert::isNotNull(words_work.get(n));
+    // 1. a turn finds the graph without work
+    var gone = Array<node<Graph>> {};
+    work_scan(WorkKind::words, null, until, gone);
+    var found = false;
+    for (_, m in gone) {
+        found = found || m == n;
+    }
+    Assert::isTrue(found);
+    // 2. a write at the same moment adds a text, sees the graph in the table, and does not write it there
+    Assert::isTrue(ingest("fo_words", ["<e:fo2> <e:p> \"toundra\" ."]).added <= 1);
+    Assert::equals(g.words_waiting(), 1);
+    // 3. the turn takes out what it found without work
+    work_drop(WorkKind::words, gone);
+    var left_out = words_work.get(n) == null;
+    // the background indexing does not serve the queue
+    // bounded: three turns
+    for (var k = 0; k < 3; k++) {
+        index_words_counted(600000);
+    }
+    var stuck = g.words_waiting();
+    // a tidying turn sweeps the graphs and puts this one back in the table
+    tidy_step();
+    var back = words_work.get(n) != null;
+    index_words_counted(600000);
+    println("forgotten queue: out of the table ${left_out}, queue after three turns ${stuck}, put back by the sweep ${back}, queue after one turn ${g.words_waiting()}");
+    Assert::isTrue(left_out);
+    Assert::equals(stuck, 1);
+    Assert::isTrue(back);
+    Assert::equals(g.words_waiting(), 0);
+    drop_graph("fo_words");
+}
+
+/// The same race for the two other tables: a graph whose waiting terms and queued links are out of their table comes
+/// back into it through the sweep.
+@test
+fn test_waiting_terms_and_queued_links_left_out_of_their_tables_are_swept_back() {
+    drop_graph("fo_all");
+    Assert::isTrue(ingest("fo_all", ["<e:fa> <e:link> <e:fb> .", "<e:fa> <e:p> \"steppe\" ."]).added <= 2);
+    var n = Graph::by_name("fo_all")!!;
+    var g = n.resolve();
+    var recent = g.recent_count();
+    var queued = g.waiting();
+    var words = g.words_waiting();
+    settle_work.remove(n);
+    file_work.remove(n);
+    words_work.remove(n);
+    var read = Graph::sweep_work(Graph::SWEEP_PAGE);
+    println("sweep: ${read} graphs read; waiting terms ${recent}, queued links ${queued}, texts ${words}; put back: ${settle_work.get(n) != null}, ${file_work.get(n) != null}, ${words_work.get(n) != null}");
+    Assert::isTrue(recent > 0 && queued > 0 && words > 0);
+    Assert::isNotNull(settle_work.get(n));
+    Assert::isNotNull(file_work.get(n));
+    Assert::isNotNull(words_work.get(n));
+    drop_graph("fo_all");
+}
+
+/// The sweep reads one page of graphs per turn, by their key, whatever their number: among 2,000 graphs, a graph out
+/// of its table, and another stored among the twins (`graph_twins`), come back into it within one pass, each turn
+/// reading `SWEEP_PAGE` graphs at most. A graph without work is not written into the tables.
+@test
+fn test_the_sweep_reads_a_page_a_turn_and_comes_back_to_every_graph_within_a_pass() {
+    gn_make_crowd();
+    var pair = gn_pairs()[2];
+    var a = gn_name(pair[0]);
+    var b = gn_name(pair[1]);
+    drop_graph(a);
+    drop_graph(b);
+    update("INSERT DATA { GRAPH ${a} { <e:s> <e:p> \"a\" } }", false, "fo", null, null);
+    update("INSERT DATA { GRAPH ${b} { <e:s> <e:p> \"distant twin\" } }", false, "fo", null, null);
+    var twin = Graph::held(b)!!;
+    Assert::equals(graph_twins.get(Graph::name_check(b)), twin);
+    drop_graph("fo_page");
+    Assert::isTrue(ingest("fo_page", ["<e:fp> <e:p> \"banquise\" ."]).added <= 1);
+    var n = Graph::by_name("fo_page")!!;
+    words_work.remove(n);
+    words_work.remove(twin);
+    var idle = Graph::by_name("gn_crowd_7")!!;
+    var graphs = Graph::count();
+    var turns = graphs / Graph::SWEEP_PAGE + 2;
+    var most = 0;
+    var total = 0;
+    var taken = 0;
+    // bounded: one full pass, `turns` turns
+    for (var k = 0; k < turns; k++) {
+        var read = Graph::sweep_work(Graph::SWEEP_PAGE);
+        if (read > most) {
+            most = read;
+        }
+        total = total + read;
+        taken = k + 1;
+        if (words_work.get(n) != null && words_work.get(twin) != null && total >= graphs) {
+            break;
+        }
+    }
+    println("sweep by pages: ${graphs} graphs, ${taken} turns, ${total} read, ${most} at most per turn; put back: ${words_work.get(n) != null}, twin ${words_work.get(twin) != null}");
+    Assert::isTrue(graphs >= gn_crowd());
+    Assert::isTrue(most <= Graph::SWEEP_PAGE);
+    Assert::isNotNull(words_work.get(n));
+    Assert::isNotNull(words_work.get(twin));
+    Assert::isNull(words_work.get(idle));
+    Assert::isNull(settle_work.get(idle));
+    Assert::isNull(file_work.get(idle));
+    drop_graph(a);
+    drop_graph(b);
+    drop_graph("fo_page");
+}

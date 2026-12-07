@@ -1,0 +1,422 @@
+/// Tests of the regular expressions written in GCL.
+
+fn rx(pattern: String, text: String): bool {
+    return Regex::compile(pattern, "").found(text);
+}
+
+@test
+fn test_characters_classes_and_anchors() {
+    Assert::isTrue(rx("ant", "Nantes"));
+    Assert::isFalse(rx("anx", "Nantes"));
+    Assert::isTrue(rx("^Nan", "Nantes"));
+    Assert::isFalse(rx("^ant", "Nantes"));
+    Assert::isTrue(rx("tes$", "Nantes"));
+    Assert::isFalse(rx("Nan$", "Nantes"));
+    Assert::isTrue(rx("N.n", "Nantes"));
+    Assert::isTrue(rx("[a-c]n", "Nantes"));
+    Assert::isFalse(rx("[^a-c]n", "Nantes"));
+    Assert::isTrue(rx("\\d\\d", "44000 Nantes"));
+    Assert::isFalse(rx("^\\d+$", "44000 Nantes"));
+    Assert::isTrue(rx("\\w+\\s\\w+", "44000 Nantes"));
+    Assert::isTrue(rx("a\\.b", "a.b"));
+    Assert::isFalse(rx("a\\.b", "axb"));
+    Assert::isTrue(rx("é+t", "été"));
+    Assert::isTrue(rx("", "anything"));
+}
+
+@test
+fn test_repetitions_groups_and_alternatives() {
+    Assert::isTrue(rx("^a*b$", "aaab"));
+    Assert::isTrue(rx("^a*b$", "b"));
+    Assert::isFalse(rx("^a+b$", "b"));
+    Assert::isTrue(rx("^colou?r$", "color"));
+    Assert::isTrue(rx("^colou?r$", "colour"));
+    Assert::isTrue(rx("^a{2,3}$", "aaa"));
+    Assert::isFalse(rx("^a{2,3}$", "aaaa"));
+    Assert::isTrue(rx("^a{2}$", "aa"));
+    Assert::isTrue(rx("^a{2,}$", "aaaaa"));
+    Assert::isTrue(rx("^(ab)+$", "ababab"));
+    Assert::isFalse(rx("^(ab)+$", "ababa"));
+    Assert::isTrue(rx("^(Nantes|Paris)$", "Paris"));
+    Assert::isFalse(rx("^(Nantes|Paris)$", "Lyon"));
+    Assert::isTrue(rx("^(a|b)*c$", "abbac"));
+    // the search goes back on its choices
+    Assert::isTrue(rx("^a.*b$", "a b b"));
+    Assert::isTrue(rx("^(a*)*b$", "aab"));
+    Assert::isTrue(rx("^(?:x|y)z$", "yz"));
+}
+
+@test
+fn test_flags() {
+    Assert::isTrue(Regex::compile("nantes", "i").found("NANTES"));
+    Assert::isFalse(Regex::compile("nantes", "").found("NANTES"));
+    Assert::isTrue(Regex::compile("[a-z]+$", "i").found("ABC"));
+    Assert::isFalse(Regex::compile("a.b", "").found("a\nb"));
+    Assert::isTrue(Regex::compile("a.b", "s").found("a\nb"));
+    Assert::isTrue(Regex::compile("^b", "m").found("a\nb"));
+    Assert::isFalse(Regex::compile("^b", "").found("a\nb"));
+    Assert::isTrue(Regex::compile("a b c", "x").found("abc"));
+    Assert::isTrue(Regex::compile("a.b", "q").found("xa.by"));
+    Assert::isFalse(Regex::compile("a.b", "q").found("axb"));
+}
+
+fn rx_refused(pattern: String): bool {
+    try {
+        Regex::compile(pattern, "");
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+@test
+fn test_replacement_and_malformed_patterns() {
+    Assert::equals(Regex::compile("a+", "").replaced("baaad", "X"), "bXd");
+    Assert::equals(Regex::compile("[aeiou]", "").replaced("Nantes", "*"), "N*nt*s");
+    Assert::equals(Regex::compile("x", "").replaced("Nantes", "*"), "Nantes");
+    Assert::equals(Regex::compile("é", "").replaced("été", "e"), "ete");
+    Assert::isTrue(rx_refused("(ab"));
+    Assert::isTrue(rx_refused("[ab"));
+    Assert::isTrue(rx_refused("*a"));
+    Assert::isTrue(rx_refused("a{x}"));
+    Assert::isTrue(rx_refused("ab)"));
+}
+
+@test
+fn test_a_replacement_names_what_the_groups_took() {
+    Assert::equals(Regex::compile("(ab)|(a)", "").replaced("abcd", "[1=$1][2=$2]"), "[1=ab][2=]cd");
+    Assert::equals(Regex::compile("(ab)|(a)", "").replaced("acd", "[1=$1][2=$2]"), "[1=][2=a]cd");
+    // the groups are numbered by their opening bracket; `(?:` does not capture
+    Assert::equals(Regex::compile("(\\d+)-(?:x)?(\\d+)", "").replaced("10-x20 3-4", "$2/$1"), "20/10 4/3");
+    Assert::equals(Regex::compile("((a)b)+", "").replaced("ababc", "<$1,$2>"), "<ab,a>c");
+    // the whole match, and a dollar written as itself
+    Assert::equals(Regex::compile("b+", "").replaced("abbc", "[$0]\\$"), "a[bb]$c");
+    // a group the match did not go through is empty; one tried then abandoned is not kept
+    Assert::equals(Regex::compile("(a)?b", "").replaced("b", "[$1]"), "[]");
+    Assert::equals(Regex::compile("(ab)?a(c)", "").replaced("ac", "[$1$2]"), "[c]");
+}
+
+@test
+fn test_a_pattern_that_costs_too_much_is_stopped() {
+    // with a plain backtracking search, twenty characters hold a worker for seconds, a few more for hours.
+    // This pattern answers. Backtracking hands over after 16 steps per character, and the search without
+    // backtracking does not depend on the shape of the pattern.
+    var nested = Regex::compile("(a+)+b", "");
+    Assert::isFalse(nested.found("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!"));
+    Assert::isTrue(nested.steps < 5000);
+    // The step ceiling remains: it stops a search whose text multiplied by the pattern is too large.
+    var stopped = false;
+    var wide = Regex::compile("(a?){400}b", "");
+    wide.steps_max = 300000;
+    try {
+        wide.found(rx_repeated("a", 3000));
+    } catch (e) {
+        stopped = "${e}".contains("execution: regular expression too costly");
+    }
+    Assert::isTrue(stopped);
+    // the same pattern on a text it matches, and an ordinary pattern on a long text, still answer
+    Assert::isTrue(Regex::compile("(a+)+b", "").found("aaaaaaaaaaaaaaaaaaaaab"));
+    var long = Buffer {};
+    for (var i = 0; i < 5000; i++) {
+        long.add("nantes ");
+    }
+    Assert::isTrue(Regex::compile("nan[a-z]+ $", "").found(long.toString()));
+    Assert::isFalse(Regex::compile("brest", "").found(long.toString()));
+}
+
+@test
+fn test_a_group_repeated_many_times_matches() {
+    // a group repeated more than a dozen times matches, without "too many nested iterators"
+    var text = Buffer {};
+    for (var i = 0; i < 200; i++) {
+        text.add("ab");
+    }
+    Assert::isTrue(Regex::compile("^(ab)+$", "").found(text.toString()));
+    Assert::isTrue(Regex::compile("^(a|b)*$", "").found(text.toString()));
+    Assert::isFalse(Regex::compile("^(ab)+c$", "").found(text.toString()));
+    Assert::equals(Regex::compile("(ab)+", "").replaced(text.toString(), "x"), "x");
+}
+
+@test
+fn test_a_long_text_is_matched_by_a_loop() {
+    // a text of 100 000 characters does not overflow the stack
+    var long = rx_repeated("ab", 50000);
+    // a repeated character or class is matched by a loop, whatever the length
+    Assert::isTrue(Regex::compile("^[ab]*$", "").found(long));
+    Assert::isTrue(Regex::compile("b[ab]*a[ab]*b$", "").found(long));
+    Assert::isFalse(Regex::compile("^[ab]*c$", "").found(long));
+    Assert::equals(Regex::compile("[ab]+", "").replaced(long, "x"), "x");
+    // a long pattern without alternatives (plain text, anchors) advances through a loop: no depth
+    var plain = rx_repeated("a", 20000);
+    Assert::equals(rx_told(plain, "", "x${plain}y"), "true");
+    Assert::equals(rx_told(plain, "q", "x${plain}y"), "true");
+    Assert::equals(rx_told("^${plain}$", "", "${plain}b"), "false");
+}
+
+/// `text` written `times` times.
+fn rx_repeated(text: String, times: int): String {
+    var b = Buffer {};
+    for (var i = 0; i < times; i++) {
+        b.add(text);
+    }
+    return b.toString();
+}
+
+/// What a search gives: "true", "false", or the message of its refusal.
+fn rx_told(pattern: String, flags: String, text: String): String {
+    try {
+        return "${Regex::compile(pattern, flags).found(text)}";
+    } catch (e) {
+        return e.message ?? "no message";
+    }
+}
+
+/// The smallest `n`, looked for around `near`, for which the pattern of `kind` at `n` is refused.
+/// Checks that everything below answers "true", and returns the refusal message in `told`.
+fn rx_first_refused(kind: String, near: int, told: Array<String>): int {
+    for (var n = near - 8; n < near + 8; n++) {
+        var answer = "";
+        if (kind == "turns") {
+            answer = rx_told("^(ab)+$", "", rx_repeated("ab", n));
+        } else if (kind == "optionals") {
+            answer = rx_told("^${rx_repeated("a?", n)}$", "", rx_repeated("a", n));
+        } else if (kind == "groups") {
+            answer = rx_told("^${rx_repeated("(", n)}a${rx_repeated(")", n)}$", "", "a");
+        } else {
+            // n classes subtracted from one another: [a-z-[0-9-[0-9-[…[5]…]]]]
+            answer = rx_told("^[a-z-${rx_repeated("[0-9-", n - 1)}[5]${rx_repeated("]", n)}$", "", "a");
+        }
+        if (answer != "true") {
+            told.add(answer);
+            return n;
+        }
+    }
+    return -1;
+}
+
+@test
+fn test_a_search_too_deep_for_the_stack_is_answered_without_it() {
+    // GreyCat's "stack overflow" error is not reliable (close to its limit, the process sometimes falls over before
+    // raising it): backtracking has its own ceiling of calls, far from the limit.
+    // At this ceiling, the query is not refused. The search without backtracking, which calls nothing in depth, takes
+    // over at the same place. A group repeated 1,000 times is an ordinary text (a sentence of a thousand words).
+    var around = Regex::DEPTH_MAX / 2;
+    for (var turns = around - 8; turns < around + 8; turns++) {
+        var text = rx_repeated("ab", turns);
+        Assert::equals(rx_told("^(ab)+$", "", text), "true");
+        Assert::equals(rx_told("^(ab)+c$", "", text), "false");
+        Assert::equals(Regex::compile("(ab)+", "").replaced(text, "x"), "x");
+        Assert::equals(Regex::compile("(a)(b)", "").replaced(text, "$2$1"), rx_repeated("ba", turns));
+        Assert::equals(rx_told("^${rx_repeated("a?", turns)}$", "", rx_repeated("a", turns)), "true");
+    }
+    // far above: the same answer, in a search as in a replacement
+    var far = rx_repeated("ab", 50000);
+    Assert::equals(rx_told("^(ab)+$", "", far), "true");
+    Assert::equals(rx_told("^(a|b)*$", "", far), "true");
+    Assert::equals(rx_told("^(a|b)*c$", "", far), "false");
+    Assert::equals(Regex::compile("(ab)+", "").replaced(far, "x"), "x");
+    Assert::equals(Regex::compile("(ab)+", "").replaced("c${far}c${far}", "x"), "cxcx");
+    Assert::equals(rx_told("^${rx_repeated("a?", 30000)}$", "", "a"), "true");
+}
+
+@test
+fn test_a_pattern_nested_too_deep_is_refused_when_it_is_read() {
+    // The GreyCat stack: parsing a pattern calls itself at every parenthesis and at every subtracted class
+    var told = Array<String> {};
+    Assert::equals(rx_first_refused("groups", Regex::NESTING_MAX + 1, told), Regex::NESTING_MAX + 1);
+    Assert::isTrue(told[0].startsWith("regular expression: pattern nested too deeply: more than ${Regex::NESTING_MAX} groups or classes"));
+    Assert::equals(rx_first_refused("classes", Regex::NESTING_MAX + 1, told), Regex::NESTING_MAX + 1);
+    Assert::isTrue(told[1].startsWith("regular expression: pattern nested too deeply"));
+    // far above: the same refusal
+    Assert::isTrue(rx_told("${rx_repeated("(", 100000)}a${rx_repeated(")", 100000)}", "", "a").startsWith("regular expression: pattern nested too deeply"));
+    Assert::isTrue(rx_told("${rx_repeated("[a-z-", 100000)}[b]${rx_repeated("]", 100000)}", "", "a").startsWith("regular expression: pattern nested too deeply"));
+    // groups that follow one another do not nest in the pattern: this ceiling does not count them
+    Assert::equals(rx_told("^${rx_repeated("(a)", 300)}$", "", rx_repeated("a", 300)), "true");
+}
+
+@test
+fn test_what_the_engine_does_not_read_is_refused_not_misread() {
+    // \\b, a back reference, \\p{L} or an unknown flag are refused, never read as something else
+    Assert::isTrue(rx_refused("\\bmot\\b"));
+    Assert::isTrue(rx_refused("(a)\\1"));
+    Assert::isTrue(rx_refused("\\p{L}+"));
+    Assert::isFalse(rx_refused("a\\.b\\d\\s\\w\\n\\t\\[x\\]"));
+    var flag = false;
+    try {
+        Regex::compile("a", "iz");
+    } catch {
+        flag = true;
+    }
+    Assert::isTrue(flag);
+    // a shortest repetition: the same answer for a match, refused for a replacement
+    Assert::isTrue(Regex::compile("a.*?c", "").found("abcabc"));
+    var lazy = false;
+    try {
+        Regex::compile("a.*?c", "").replaced("abcabc", "x");
+    } catch {
+        lazy = true;
+    }
+    Assert::isTrue(lazy);
+    // case beyond Latin-1
+    Assert::isTrue(Regex::compile("αθήνα", "i").found("ΑΘΉΝΑ"));
+    Assert::isTrue(Regex::compile("москва", "i").found("МОСКВА"));
+    Assert::isFalse(Regex::compile("москва", "").found("МОСКВА"));
+}
+
+@test
+fn test_a_class_is_read_as_written_or_refused() {
+    // nothing in a class is misread without an error
+    Assert::isTrue(rx("^[a-z-[aeiou]]+$", "bcd"));
+    Assert::isFalse(rx("^[a-z-[aeiou]]$", "e"));
+    Assert::isFalse(rx("^[a-z-[aeiou]]$", "b]"));
+    Assert::isFalse(rx("^[a-z-[aeiou]]$", "-"));
+    // negation first, subtraction next
+    Assert::isTrue(rx("^[^a-z-[AEIOU]]$", "B"));
+    Assert::isFalse(rx("^[^a-z-[AEIOU]]$", "E"));
+    Assert::isFalse(rx("^[^a-z-[AEIOU]]$", "b"));
+    // a subtraction inside a subtraction, and a subtracted class written with \\d
+    Assert::isTrue(rx("^[a-z-[a-m-[c]]]$", "c"));
+    Assert::isFalse(rx("^[a-z-[a-m-[c]]]$", "d"));
+    Assert::isTrue(rx("^[\\w-[\\d]]+$", "abc"));
+    Assert::isFalse(rx("^[\\w-[\\d]]+$", "ab1"));
+    Assert::isTrue(Regex::compile("^[a-z-[aeiou]]+$", "i").found("BCD"));
+    Assert::isFalse(Regex::compile("^[a-z-[aeiou]]+$", "i").found("BAD"));
+    // a range bounded by escapes is a range, not three characters
+    Assert::isTrue(rx("^[\\t-\\r]$", "\n"));
+    Assert::isFalse(rx("^[\\t-\\r]$", "-"));
+    Assert::isTrue(rx("^[\\[-\\]]$", "\\"));
+    Assert::isTrue(rx("^[a\\-z]$", "-"));
+    Assert::isFalse(rx("^[a\\-z]$", "b"));
+    // what held still holds
+    Assert::isTrue(rx("^[]a]+$", "]a"));
+    Assert::isTrue(rx("^[a-]+$", "a-"));
+    Assert::isTrue(rx("^[-a]+$", "-a"));
+    Assert::isTrue(rx("^[\\d.]+$", "3.14"));
+    Assert::isTrue(rx("^[a\\[]+$", "[a"));
+    // what cannot be parsed is refused
+    Assert::isTrue(rx_refused("[a-z-[aeiou]"));
+    Assert::isTrue(rx_refused("[a-z-[aeiou]x]"));
+    Assert::isTrue(rx_refused("[[a]"));
+    Assert::isTrue(rx_refused("[a[b]]"));
+    Assert::isTrue(rx_refused("[z-a]"));
+    Assert::isTrue(rx_refused("[a-\\d]"));
+    Assert::isTrue(rx_refused("[a\\D]"));
+    Assert::isTrue(rx_refused("[a-\\p]"));
+}
+
+@test
+fn test_an_error_of_the_engine_keeps_its_message_first() {
+    // the message of a stop starts with "execution: ", with a single envelope
+    var costly = "";
+    try {
+        var wide = Regex::compile("(a?){400}b", "");
+        wide.steps_max = 300000;
+        wide.found(rx_repeated("a", 3000));
+    } catch (e) {
+        costly = e.message ?? "";
+    }
+    Assert::isTrue(costly.startsWith("execution: regular expression too costly"));
+    var in_replace = "";
+    try {
+        var wide = Regex::compile("(a?){400}b", "");
+        wide.steps_max = 300000;
+        wide.replaced(rx_repeated("a", 3000), "x");
+    } catch (e) {
+        in_replace = e.message ?? "";
+    }
+    Assert::isTrue(in_replace.startsWith("execution: regular expression too costly"));
+    // the refusal of a malformed term gives its reason without the call stack
+    var refused = "";
+    try {
+        Pattern::term("subject", "<e:a b>");
+    } catch (e) {
+        refused = e.message ?? "";
+    }
+    Assert::isTrue(refused.startsWith("invalid subject <e:a b>: ") && !refused.contains("stack"));
+}
+
+/// The two searches, on the same pattern and the same text: `back` lets backtracking try first (the ordinary path),
+/// otherwise the search without backtracking answers alone.
+fn rx_found(pattern: String, flags: String, text: String, back: bool): String {
+    try {
+        var r = Regex::compile(pattern, flags);
+        var points = r.read(text);
+        r.begin(points.size());
+        if (!back) {
+            r.budget = 0;
+        }
+        return "${r.first(points, 0, false) >= 0}";
+    } catch (e) {
+        return e.message ?? "no message";
+    }
+}
+
+/// A replacement that shows everything the search took: the whole match and the first three groups.
+fn rx_shown(pattern: String, flags: String, text: String, back: bool): String {
+    try {
+        var r = Regex::compile(pattern, flags);
+        return r.replaced_by(text, "<$0|$1|$2|$3>", back);
+    } catch (e) {
+        return e.message ?? "no message";
+    }
+}
+
+@test
+fn test_the_two_searches_agree() {
+    // The engine has two searches. They must return the same answer, the same match and the same groups, whatever the
+    // pattern. Each pattern is tried on each text, by both, in search and in replacement.
+    var patterns = ["a", "a*b", "a+", "(a|ab)(c|bcd)(d*)", "(a*)*b", "(a+)+b", "(a|aa)+c", "^(a|b)*$", "a?b?c?d", "(a)|(b)|(c)", "x*", "(ab)+",
+        "a{2,3}", "(a{2}){1,2}b", "[a-c]+d", "[^a]+", ".*d", ".+b", "^a", "a$", "^$", "(^a|b$)", "(a|b)*?c", "(?:a|b)+(c)", "\\d+", "(\\w+) (\\w+)",
+        "(a?){3}b", "((a)|(b))+", "(a*)(a*)(a*)", "(a|ab)(bc|c)?", "b|ab|abc", "(|a)+", "()", "a**", "(b*a)*", "c(a|b)*c", "[ab]*x", "\\s+", "a.c", "(.)(.)(.)",
+        "(a*){0,2}b", "(|a){2}b", "(a|)+", "(a*|b)*c", "((a*)*)*", "(a?)*b", "(a*)+", "(a*){2,}b", "(a|b|)*c", "(a?b?)*c", "((a)|b)*", "(a(b)?)+", "(a*)*", "(a|ab)*c",
+        "(a+|b+)*c", "(()|a)+b", "(a{0,2})*b", "((a?)(b?))*c", "^(a*)*$", "(^)*a", "($|a)+", "(a|^)*b"];
+    var texts = ["", "a", "b", "ab", "abc", "abcd", "aab", "aaa", "aaab", "abab", "abcbcd", "ababc", "dcba", "xaax", "a\nb", "12 abc 345", "lorem ipsum dolor",
+        "aaaaaaaaaaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaaaaaaaaac", "cabbac", "A", "aAbB", " a  b "];
+    var flags = ["", "i", "s", "m"];
+    var compared = 0;
+    var differing = Array<String> {};
+    for (var p = 0; p < patterns.size(); p++) {
+        var pattern = patterns[p];
+        for (var t = 0; t < texts.size(); t++) {
+            var text = texts[t];
+            for (var f = 0; f < flags.size(); f++) {
+                var back = rx_found(pattern, flags[f], text, true);
+                var forward = rx_found(pattern, flags[f], text, false);
+                var shown_back = rx_shown(pattern, flags[f], text, true);
+                var shown_forward = rx_shown(pattern, flags[f], text, false);
+                compared = compared + 2;
+                if (back != forward) {
+                    differing.add("REGEX(\"${text}\", \"${pattern}\", \"${flags[f]}\"): ${back} and ${forward}");
+                }
+                if (shown_back != shown_forward) {
+                    differing.add("REPLACE(\"${text}\", \"${pattern}\", \"${flags[f]}\"): ${shown_back} and ${shown_forward}");
+                }
+            }
+        }
+    }
+    println("the two searches: ${compared} comparisons, ${differing.size()} differences");
+    for (var d = 0; d < differing.size() && d < 60; d = d + 4) {
+        println("  ${differing[d]}");
+    }
+    Assert::equals(differing.size(), 0);
+    Assert::isTrue(compared > 11000);
+}
+
+@test
+fn test_an_ordinary_pattern_on_a_long_text_is_answered() {
+    // an ordinary pattern on an ordinary text (an abstract of 4 KB, a page of 500 KB) answers. The work of the search
+    // is bounded by the text multiplied by the pattern, whatever the shape of the pattern.
+    var page = rx_repeated("lorem ipsum dolor sit amet ", 160);
+    var forms = [".*berlin", "berlin.*", "(lorem|ipsum|dolor|sit|amet| )*berlin", "^([a-z]+ )+berlin", "([a-z]+ ?)+!", "(.*)(.*)(.*)berlin", "(a|l)+o(.+)+!", "^(\\w+\\s?)*$x"];
+    for (var i = 0; i < forms.size(); i++) {
+        var r = Regex::compile(forms[i], "");
+        Assert::isFalse(r.found(page));
+        // the steps counted stay proportional to the text: 16 steps per character for the attempt, then the pattern
+        Assert::isTrue(r.steps < page.size() * 16 + page.size() * 2 * r.prog_op.size() + 1000);
+    }
+    Assert::isTrue(Regex::compile("^([a-z]+ )+$", "").found(page));
+    Assert::equals(Regex::compile("(\\w+) (\\w+) ", "").replaced(page, "$2 $1 ").size(), page.size());
+    var large = rx_repeated("lorem ipsum dolor sit amet ", 19000);
+    Assert::isFalse(Regex::compile(".*berlin", "").found(large));
+    Assert::isTrue(Regex::compile("amet $", "").found(large));
+}

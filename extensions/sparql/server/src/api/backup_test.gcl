@@ -1,0 +1,17 @@
+/// What GreyCat offers for backups: a full backup (`runtime::Runtime::backup_full`), nothing incremental. See
+/// docs/operations.md, "Backup and restore".
+
+/// GreyCat 8.4.666 has no incremental backup: `backup_delta` throws "not implemented yet". When this test fails,
+/// GreyCat offers one: check that restoring a full backup followed by its deltas is safe before documenting it in the
+/// operations documentation.
+@test
+fn test_backup_delta_does_not_exist() {
+    var said = "";
+    try {
+        Runtime::backup_delta();
+        said = "done";
+    } catch (ex) {
+        said = ex.message ?? "error";
+    }
+    Assert::equals(said, "not implemented yet");
+}

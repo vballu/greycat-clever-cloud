@@ -1,0 +1,166 @@
+/// GreyCat never stores a term that the embedded Oxigraph architecture cannot read back.
+/// Language tags, computed IRIs, blank node labels: Oxigraph's rule, applied on input.
+
+fn term_input_line_refused(line: String): bool {
+    try {
+        NTriples::parse_line(line);
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+fn term_input_term_refused(text: String): bool {
+    try {
+        NTriples::term(text);
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+fn term_input_update_refused(text: String): bool {
+    try {
+        SpUpdater::run(text, false, "t", null, null);
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+fn term_input_message(text: String): String {
+    try {
+        SpUpdater::run(text, false, "t", null, null);
+    } catch (e) {
+        return "${e}";
+    }
+    return "";
+}
+
+fn term_input_rows(graph: String): int {
+    if (Graph::by_name(graph) == null) {
+        return 0;
+    }
+    return sparql_api::match(graph, null, null, null, 0, 100).rows.size();
+}
+
+/// A character written by its code point, read by the JSON reader.
+fn term_input_char(code: String): String {
+    return Json<String>::parse("\"\\u${code}\"");
+}
+
+/// Malformed language tags are refused by the loader, by the SPARQL parser and by `STRLANG`.
+@test
+fn test_a_malformed_language_tag_is_refused() {
+    var graph = "<urn:graph:terms-lang>";
+    load_api::drop_graph(graph);
+    var bad = ["abcdefghij", "en-abcdefghi", "en-us-us", "x", "en-x", "en-a", "a-b", "qaa-aaa-aaa-aaa-aaa", "x-", "en-a-x-b", "en-x-abcdefghi"];
+    var lines = Array<String> {};
+    for (_, tag in bad) {
+        Assert::isTrue(term_input_line_refused("<http://example.org/s> <http://example.org/p> \"v\"@${tag} ."));
+        Assert::isTrue(term_input_term_refused("\"v\"@${tag}"));
+        Assert::isTrue(term_input_update_refused("INSERT DATA { GRAPH ${graph} { <http://example.org/s> <http://example.org/p> \"v\"@${tag} } }"));
+        Assert::equals(conf_value("STRLANG(\"v\", \"${tag}\")"), "UNBOUND");
+        // a computed write stores nothing: the variable stays unbound
+        Assert::isFalse(term_input_update_refused("INSERT { GRAPH ${graph} { <http://example.org/s> <http://example.org/p> ?o } } WHERE { BIND(STRLANG(\"v\", \"${tag}\") AS ?o) }"));
+        lines.add("<http://example.org/s> <http://example.org/p> \"v\"@${tag} .");
+    }
+    var r = load_api::ingest(graph, lines);
+    Assert::equals(r.added, 0);
+    Assert::equals(r.errors, bad.size());
+    Assert::equals(term_input_rows(graph), 0);
+    load_api::drop_graph(graph);
+}
+
+/// What Oxigraph accepts stays accepted, put in lower case as Oxigraph does when loading.
+@test
+fn test_a_well_formed_language_tag_stays_accepted() {
+    var good = ["en", "EN-us", "fr-BE", "x-a", "X-abc-12345678", "i-ami", "I-KLINGON", "en-GB-oed", "zh-min-nan", "en-x-a", "en-a-bb-x-c",
+        "en-123", "en-1234", "en-12345", "de-CH-1901", "zh-Hant-TW", "es-419", "sl-rozaj-biske", "en-a-bbb-b-ccc", "zh-yue-HK", "abcdefgh",
+        "aaa-bbb-ccc-ddd", "sgn-BE-FR"];
+    for (_, tag in good) {
+        Assert::equals(NTriples::term("\"v\"@${tag}"), "\"v\"@${tag.lowercase()}");
+        Assert::equals(conf_value("STR(LANG(STRLANG(\"v\", \"${tag}\")))"), tag.lowercase());
+    }
+}
+
+/// An IRI computed by `IRI()` or `URI()` goes through `check_iri`: an invalid IRI binds nothing, and nothing is
+/// written.
+@test
+fn test_an_invalid_computed_iri_binds_nothing() {
+    var graph = "<urn:graph:terms-iri>";
+    load_api::drop_graph(graph);
+    for (_, iri in ["http://example.org/%zz", "http://[zz/x", "http://example.org/a#b#c", "http://example.org/%4", "http://example.org:8a/x", "http://a@b@c/"]) {
+        Assert::equals(conf_value("IRI(\"${iri}\")"), "UNBOUND");
+        Assert::equals(conf_value("URI(\"${iri}\")"), "UNBOUND");
+        for (_, place in ["?x <http://example.org/p> \"v\"", "<http://example.org/s> ?x \"v\"", "<http://example.org/s> <http://example.org/p> ?x"]) {
+            Assert::isFalse(term_input_update_refused("INSERT { GRAPH ${graph} { ${place} } } WHERE { BIND(IRI(\"${iri}\") AS ?x) }"));
+        }
+    }
+    // relative to a base: the resolved IRI is checked the same way
+    Assert::equals(conf_answer("BASE <http://example.org/> SELECT (IRI(\"a%zz\") AS ?x) {}", false).contains("\"x\":{"), false);
+    Assert::equals(term_input_rows(graph), 0);
+    // a valid IRI is still computed
+    Assert::equals(conf_value("IRI(\"http://example.org/a%20b#c\")"), "http://example.org/a%20b#c");
+    Assert::equals(conf_value("URI(\"urn:x:y\")"), "urn:x:y");
+    Assert::isTrue(conf_answer("BASE <http://example.org/d/> SELECT (IRI(\"a\") AS ?x) {}", false).contains("http://example.org/d/a"));
+    load_api::drop_graph(graph);
+}
+
+/// Blank node labels that Oxigraph refuses (or cannot read back) are refused by the loader and by the SPARQL parser.
+@test
+fn test_a_blank_node_label_outside_the_grammar_is_refused() {
+    var graph = "<urn:graph:terms-blank>";
+    load_api::drop_graph(graph);
+    var bad = ["a${term_input_char("00D7")}", "a${term_input_char("00F7")}b", "a${term_input_char("2028")}b", "a${term_input_char("00A0")}b", "a..b", "a${term_input_char("1680")}b",
+        "-a", ".a", "${term_input_char("00B7")}a", "${term_input_char("0300")}a", "a${term_input_char("037E")}", "a${term_input_char("2000")}b", "a${term_input_char("FFFE")}"];
+    var lines = Array<String> {};
+    for (_, label in bad) {
+        Assert::isTrue(term_input_line_refused("_:${label} <http://example.org/p> \"v\" ."));
+        Assert::isTrue(term_input_line_refused("<http://example.org/s> <http://example.org/p> _:${label} ."));
+        Assert::isTrue(term_input_term_refused("_:${label}"));
+        Assert::isTrue(term_input_update_refused("INSERT DATA { GRAPH ${graph} { _:${label} <http://example.org/p> \"v\" } }"));
+        Assert::isTrue(term_input_update_refused("INSERT { GRAPH ${graph} { <http://example.org/s> <http://example.org/p> _:${label} } } WHERE {}"));
+        lines.add("_:${label} <http://example.org/p> \"v\" .");
+    }
+    var r = load_api::ingest(graph, lines);
+    Assert::equals(r.added, 0);
+    Assert::equals(r.errors, bad.size());
+    Assert::equals(term_input_rows(graph), 0);
+    load_api::drop_graph(graph);
+}
+
+/// What the grammar permits stays permitted: accented letters, a leading digit, dots and hyphens in the middle,
+/// combining marks after the first character.
+@test
+fn test_a_label_of_the_grammar_stays_accepted() {
+    var graph = "<urn:graph:terms-blank-good>";
+    load_api::drop_graph(graph);
+    var good = ["${term_input_char("00E9")}", "1a", "a.b", "a-", "_a", "a${term_input_char("00B7")}", "a${term_input_char("0300")}", "a${term_input_char("203F")}b",
+        "${term_input_char("4E2D")}${term_input_char("6587")}", "${term_input_char("D83D\\uDE00")}", "a_b.c-d.1"];
+    for (_, label in good) {
+        Assert::equals(NTriples::parse_line("_:${label} <http://example.org/p> \"v\" .")!!.subject, "_:${label}");
+        Assert::isFalse(term_input_update_refused("INSERT DATA { GRAPH ${graph} { _:${label} <http://example.org/p> \"v\" } }"));
+    }
+    Assert::equals(term_input_rows(graph), good.size());
+    load_api::drop_graph(graph);
+}
+
+/// DROP, COPY or MOVE of a missing graph is a fault of the request (400 from the bridge), not a failure (500,
+/// "execution:"). The message does not say whether the graph is missing or closed by the token.
+@test
+fn test_a_missing_graph_is_a_fault_of_the_request() {
+    load_api::drop_graph("<urn:graph:terms-missing>");
+    for (_, text in ["DROP GRAPH <urn:graph:terms-missing>", "CLEAR GRAPH <urn:graph:terms-missing>", "COPY <urn:graph:terms-missing> TO <urn:graph:terms-other>",
+        "MOVE <urn:graph:terms-missing> TO <urn:graph:terms-other>", "ADD <urn:graph:terms-missing> TO <urn:graph:terms-other>"]) {
+        var told = term_input_message(text);
+        Assert::isTrue(told.contains("graph <urn:graph:terms-missing> does not exist"));
+        Assert::isFalse(told.contains("execution:"));
+    }
+    load_api::ingest("<urn:graph:terms-missing>", ["<http://example.org/s> <http://example.org/p> \"v\" ."]);
+    var told = term_input_message("CREATE GRAPH <urn:graph:terms-missing>");
+    Assert::isTrue(told.contains("already exists"));
+    Assert::isFalse(told.contains("execution:"));
+    load_api::drop_graph("<urn:graph:terms-missing>");
+    load_api::drop_graph("<urn:graph:terms-other>");
+}

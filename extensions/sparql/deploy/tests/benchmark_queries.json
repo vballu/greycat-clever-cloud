@@ -1,0 +1,3 @@
+[
+  {"id": "test-subject", "family": "subject lookup", "text": "SELECT ?p ?o WHERE { <urn:test:subject> ?p ?o }"}
+]

@@ -1,0 +1,89 @@
+@library("std", "8.4.666-stable");
+@library("explorer", "8.4.133-stable");
+
+/// Every exposed function of the project carries a written permission (`@permission`).
+/// None is open to `api`. The bridge accounts (`reader`, `writer`) and the loaders' account (`automate`)
+/// do not hold `api`: they cannot call the GreyCat functions that are open to `api`.
+/// Among those, runtime::Identity::token on oneself returns a session of the requested length (ten years), which
+/// survives a password change and a restart, and runtime::Identity::set_password on oneself accepts a one-character
+/// password. GreyCat cannot close them to a role that keeps `api`: `@function_permission` adds a permission to a
+/// GreyCat function, it does not take `api` away.
+
+/// Permission to read the graphs: look up triples, read the counters, read the list of revoked tokens.
+@permission("read", "read the graphs");
+/// Permission to write data: the write functions of the SPARQL bridge (sparql_api::update_counted,
+/// sparql_api::update_within_counted, load_api::apply_within). Each one counts the bytes it writes against the
+/// client's quota, which the bridge passes to it. A SPARQL write that clears or drops a graph goes through them, and
+/// respects a graph held by a loader. The uncounted writes (sparql_api::update, sparql_api::update_within,
+/// load_api::apply) sit under `load`, which the bridge accounts do not hold.
+@permission("write", "write data through the SPARQL bridge");
+/// Permission to load and administer graphs: create a graph and choose its key, import it, clear it, drop it even
+/// when held, rename it, bulk load it (bulk_api), write outside the quota (sparql_api::update, update_within,
+/// load_api::apply). This is the loaders' job (the automate account).
+@permission("load", "load, create, drop and rename graphs");
+/// Permission to start a compaction of the storage (diagnostic::compact), to wait (diagnostic::wait), and to measure
+/// what a query reads (diagnostic::reads, which also asks for `read`).
+@permission("maintenance", "compact the storage, wait, measure the reads of a query");
+/// Permission to revoke a token or reinstate it (revocation_api::take_back, give_back). It is separate from
+/// `maintenance` and reserved for administration: someone who stole an account holding `maintenance` could not
+/// reinstate a revoked token.
+@permission("revoke", "revoke a token or reinstate it");
+
+/// Role of the admin account, the human administrator's: the Explorer pages, which require `api` and `debug`, and
+/// reading. No writing, no loading, no account administration, no revoking tokens: to revoke a token, set
+/// GC_ADMIN_ROLE=full_admin (extensions/sparql/docs/security.md).
+/// The Explorer does not open without `api` (its pages call runtime::Identity::current, runtime::Task::running and
+/// the functions of the explorer library, all under `api`).
+/// With `api`, this account can give itself a ten-year session (runtime::Identity::token) and a short password
+/// (runtime::Identity::set_password). The risk is accepted and written down in extensions/sparql/docs/security.md, together with
+/// the steps to take after a session is stolen.
+@role("viewer", "public", "api", "debug", "read");
+/// Role of the automate application: read, write, load, read the size of the storage (runtime::Runtime::info,
+/// `debug`), and compact during a load (`maintenance`). It neither revokes nor reinstates any token (`revoke`).
+/// No `api`. The loaders follow their background tasks through load_api::task_states (`load`), not through
+/// runtime::Task::tasks. Starting a background task (`task` header) and reading its result (files/automate/tasks/)
+/// only require the function's permission and the account's folder.
+@role("automate", "public", "debug", "maintenance", "read", "write", "load");
+/// Role of the write account of the SPARQL bridge (GREYCAT_WRITE_USER): read and write, nothing else. All its writes
+/// are counted (sparql_api::update_counted, update_within_counted, load_api::apply_within), but the ceiling `most` of
+/// each call is given by the caller: the write quota is the bridge's, not GreyCat's. Whoever holds this account's
+/// password and reaches GreyCat on the private network writes without a quota.
+/// No `api` (with it, the account could change its own password, drop a
+/// held graph, create a graph with a loose key), no loading, no compaction, no diagnostic pages, no power over
+/// revoked tokens.
+@role("writer", "public", "read", "write");
+/// Role of the human administrator while administering: everything the GreyCat `admin` role allows, plus the
+/// project's permissions. The GreyCat `admin` role does not hold the permissions declared here.
+@role("full_admin", "public", "admin", "api", "debug", "world", "read", "write", "load", "maintenance", "revoke");
+/// Role of the read account of the SPARQL bridge: read, and nothing else.
+@role("reader", "public", "read");
+/// The GreyCat `admin` role, that of the root account and its token (`bin/greycat call` on the instance): the same
+/// permissions as in lib/std/runtime.gcl, plus `maintenance`. diagnostic::compact sits under `maintenance` alone,
+/// not under `api`; without this line, `bin/greycat call diagnostic::compact` would be refused (403). GreyCat takes
+/// this declaration in place of its own: check it again with every new version of GreyCat, to carry over any permission that
+/// GreyCat adds to its `admin` role.
+@role("admin", "public", "admin", "api", "debug", "world", "maintenance");
+@include("src");
+
+/// At server start-up: registers the check on uploaded files and the sweep of files/, the background turns (tidying
+/// of incoming links, word index), then the Explorer monitoring (Performance page). The scheduler and the functions
+/// GreyCat calls back live in memory only: they must be registered again at every start-up.
+/// GreyCat 8.4.666 does not stop when `main` throws: it rolls back what `main` wrote, says nothing, and serves
+/// without what follows. What protects the service is therefore registered first, every later call that can throw is
+/// guarded by `try` with an error line in the log, and `scripts/run.sh` stops the start-up when a registration is
+/// missing (`load_api::missing_registrations`).
+fn main() {
+    // a file uploaded outside files/automate/ is deleted (load_api::on_file_put)
+    Runtime::on_files_put(on_file_put);
+    // the results of background tasks and interrupted uploads do not go through on_file_put; a sweep of files/
+    // every 10 s removes them (load_api, Uploads::sweep)
+    start_sweeping();
+    // the background turns
+    start_tidying();
+    // the Explorer library follows its own versioning: its failure prevents nothing else, and it is reported
+    try {
+        explorer::Monitor::start();
+    } catch (ex) {
+        error("start-up: Explorer monitoring (explorer::Monitor::start) failed, the Performance page has no data: ${ex.message}");
+    }
+}

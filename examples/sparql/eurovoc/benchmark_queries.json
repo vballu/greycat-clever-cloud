@@ -1,0 +1,59 @@
+[
+ {
+  "id": "subject-eurovoc",
+  "family": "subject lookup",
+  "text": "SELECT ?p ?o { <{x}> ?p ?o } LIMIT 10000",
+  "values": [
+   "http://eurovoc.europa.eu/1000",
+   "http://eurovoc.europa.eu/1004",
+   "http://eurovoc.europa.eu/1005",
+   "http://eurovoc.europa.eu/1012",
+   "http://eurovoc.europa.eu/1016",
+   "http://eurovoc.europa.eu/1018",
+   "http://eurovoc.europa.eu/1021",
+   "http://eurovoc.europa.eu/1039",
+   "http://eurovoc.europa.eu/1063",
+   "http://eurovoc.europa.eu/1074",
+   "http://eurovoc.europa.eu/1086",
+   "http://eurovoc.europa.eu/1087"
+  ]
+ },
+ {
+  "id": "children-eurovoc",
+  "family": "join",
+  "text": "SELECT ?c ?l { ?c <http://www.w3.org/2004/02/skos/core#broader> <{x}> . ?c <http://www.w3.org/2004/02/skos/core#prefLabel> ?l FILTER(LANG(?l) = \"fr\") } LIMIT 5000",
+  "values": [
+   "http://eurovoc.europa.eu/1000",
+   "http://eurovoc.europa.eu/1004",
+   "http://eurovoc.europa.eu/1005",
+   "http://eurovoc.europa.eu/1012",
+   "http://eurovoc.europa.eu/1016",
+   "http://eurovoc.europa.eu/1018",
+   "http://eurovoc.europa.eu/1021",
+   "http://eurovoc.europa.eu/1039",
+   "http://eurovoc.europa.eu/1063",
+   "http://eurovoc.europa.eu/1074",
+   "http://eurovoc.europa.eu/1086",
+   "http://eurovoc.europa.eu/1087"
+  ]
+ },
+ {
+  "id": "path-eurovoc",
+  "family": "path",
+  "text": "SELECT (COUNT(DISTINCT ?c) AS ?n) { ?c <http://www.w3.org/2004/02/skos/core#broader>+ <{x}> }",
+  "values": [
+   "http://eurovoc.europa.eu/1000",
+   "http://eurovoc.europa.eu/1004",
+   "http://eurovoc.europa.eu/1005",
+   "http://eurovoc.europa.eu/1012",
+   "http://eurovoc.europa.eu/1016",
+   "http://eurovoc.europa.eu/1018",
+   "http://eurovoc.europa.eu/1021",
+   "http://eurovoc.europa.eu/1039",
+   "http://eurovoc.europa.eu/1063",
+   "http://eurovoc.europa.eu/1074",
+   "http://eurovoc.europa.eu/1086",
+   "http://eurovoc.europa.eu/1087"
+  ]
+ }
+]

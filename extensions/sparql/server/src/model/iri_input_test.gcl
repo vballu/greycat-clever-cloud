@@ -1,0 +1,147 @@
+/// The parsing of IRIs that come from outside: it follows Oxigraph's, refuses every control character, and never
+/// decodes a received graph name a second time.
+
+fn iri_input_refused(iri: String): bool {
+    try {
+        NTriples::check_iri(iri);
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+fn iri_input_line_refused(line: String): bool {
+    try {
+        NTriples::parse_line(line);
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+fn iri_input_update_refused(text: String): bool {
+    try {
+        SpUpdater::run(text, false, "t", null, null);
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+fn iri_input_name_refused(name: String): bool {
+    try {
+        Graph::canonical_name(name);
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+/// GreyCat stores no IRI that Oxigraph refuses: otherwise the embedded Oxigraph architecture could not read the union.
+/// The IRI parsing follows Oxigraph's (`oxiri`): every IRI tried here is refused.
+@test
+fn test_an_iri_oxigraph_refuses_is_refused() {
+    var u0085 = Json<String>::parse("\"http://example.org/a\\u0085b\"");
+    var ufffe = Json<String>::parse("\"http://example.org/\\uFFFE\"");
+    for (_, iri in ["http://example.org/%zz", u0085, "http://example.org/a#b#c", ufffe, "http://[zz/x", "e:%", "http://example.org/%4", "http://example.org/a[b", "http://example.org:8a/x",
+        "http://[::1::2]/", "http://[1:2:3:4:5:6:7:8:9]/", "http://[::256.1.1.1]/", "http://[::01.1.1.1]/", "http://[v.x]/", "http://[::1]x/",
+        "http://a@b@c/", "1http://example.org/", "http//e", "http://example.org/a\\b", "http://example.org/a b"]) {
+        Assert::isTrue(iri_input_refused(iri));
+        Assert::isTrue(iri_input_line_refused("<${iri}> <http://example.org/p> \"v\" ."));
+    }
+    // by the SPARQL parser too, written as they are or through an escape
+    for (_, iri in ["http://example.org/%zz", "http://example.org/a\\u0085b", "http://example.org/a#b#c", "http://example.org/\\uFFFE", "http://[zz/x", "e:%"]) {
+        Assert::isTrue(iri_input_update_refused("INSERT DATA { GRAPH <http://example.org/poison> { <${iri}> <http://example.org/p> \"v\" } }"));
+        Assert::isTrue(iri_input_update_refused("INSERT DATA { GRAPH <${iri}> { <http://example.org/s> <http://example.org/p> \"v\" } }"));
+    }
+    Assert::isTrue(iri_input_update_refused("PREFIX e: <http://example.org/> INSERT DATA { e:a%zz e:p 1 }"));
+    Assert::isNull(Graph::by_name("<http://example.org/poison>"));
+}
+
+/// What Oxigraph accepts stays accepted: the rule rejects nothing that Oxigraph has already parsed and prepared.
+@test
+fn test_an_iri_oxigraph_accepts_stays_accepted() {
+    var nbsp = Json<String>::parse("\"http://example.org/a\\u00A0b\"");
+    var private_use = Json<String>::parse("\"http://example.org/?q=\\uE000\"");
+    var astral = Json<String>::parse("\"http://example.org/\\uD83D\\uDE00\"");
+    for (_, iri in ["http://example.org/x", "http://example.org:99999999/x", "http://example.org:/x", "file:///tmp/x", "urn:graph:example", "mailto:a@b.c", nbsp, private_use, astral,
+        "http://example.org/resource/L'Oréal_(entreprise)", "http://example.org/a%20b?c=d&e=%C3%A9#frag/?:@", "http://user:pass@host.example.org:8080/a;b=c",
+        "http://[::1]/", "http://[2001:db8::1]:80/", "http://[::ffff:192.168.0.1]/", "http://[2001:db8:3:4:5:6:7:8]/", "http://[2001:db8:3:4:5:6:7::]/",
+        "http://[v1.fe80::a+en1]/", "http://127.0.0.1/", "e:%41", "tag:x,2026:a", "http:", "http:a:b"]) {
+        NTriples::check_iri(iri);
+        Assert::equals(NTriples::parse_line("<${iri}> <http://example.org/p> \"v\" .")!!.subject, "<${iri}>");
+    }
+    // a private use character is permitted in the query part only
+    Assert::isTrue(iri_input_refused(Json<String>::parse("\"http://example.org/\\uE000\"")));
+}
+
+/// No character with a code from 0 to 32 is permitted in an IRI, written raw or through an escape: a raw control
+/// character stored by the loader would make the JSON responses unreadable.
+@test
+fn test_no_control_character_in_an_iri() {
+    for (_, code in [0, 1, 2, 9, 10, 11, 13, 31, 32]) {
+        var raw = Json<String>::parse("\"\\u00${NTriples::hex4(code).slice(2, 4)}\"");
+        Assert::isTrue(iri_input_refused("http://example.org/a${raw}b"));
+        Assert::isTrue(iri_input_line_refused("<http://example.org/a${raw}b> <http://example.org/p> \"one\" ."));
+        Assert::isTrue(iri_input_line_refused("<http://example.org/s> <http://example.org/p> \"v\"^^<http://example.org/t${raw}> ."));
+        Assert::isTrue(iri_input_line_refused("<http://example.org/a\\u00${NTriples::hex4(code).slice(2, 4)}b> <http://example.org/p> \"one\" ."));
+    }
+    // the lines tried, sent to the loader as load_triples.py sends them: none is stored
+    var lines = Array<String> {};
+    for (_, line in [
+        Json<String>::parse("\"<http://example.org/a\\u0001b> <http://example.org/p> \\\"one\\\" .\""),
+        Json<String>::parse("\"<http://example.org/c\\rd> <http://example.org/p> \\\"two\\\" .\""),
+        Json<String>::parse("\"<http://example.org/x\\u0000y> <http://example.org/p> \\\"three\\\" .\""),
+        Json<String>::parse("\"<http://example.org/s> <http://example.org/p> <http://example.org/o\\u000b\\u001f> .\""),
+        Json<String>::parse("\"<http://example.org/s> <http://example.org/q> \\\"v\\\"^^<http://example.org/t\\u0002> .\""),
+    ]) {
+        lines.add(line as String);
+    }
+    var r = load_api::ingest("<urn:graph:raw-iri>", lines);
+    Assert::equals(r.added, 0);
+    Assert::equals(r.errors, 5);
+    load_api::drop_graph("<urn:graph:raw-iri>");
+}
+
+/// A received graph name (from the bridge, a token right, a call) is checked, never decoded: a backslash is refused.
+/// Read by `term`, its `\u` escapes would be decoded a second time: `<…/secre\u0074>` would become `<…/secret>`, a
+/// graph that a token closes.
+@test
+fn test_a_received_graph_name_is_not_decoded_a_second_time() {
+    Assert::equals(Graph::canonical_name("<http://h/store/secret>"), "<http://h/store/secret>");
+    Assert::equals(Graph::canonical_name("example"), "<urn:graph:example>");
+    for (_, name in ["<http://h/store/secre\\u0074>", "<http://h/store/secre\\U00000074>", "secre\\u0074", "<http://h/a%zz>", "<http://h/a>b>", "<http://h/a"]) {
+        Assert::isTrue(iri_input_name_refused(name));
+    }
+    var refused = false;
+    try {
+        SpRights::graph("http://h/store/secre\\u0074");
+    } catch {
+        refused = true;
+    }
+    Assert::isTrue(refused);
+    Assert::equals(SpRights::graph("http://h/store/secret"), "<http://h/store/secret>");
+    // a bridge write (`load_api::apply`) to such a name writes nothing
+    var wrote = true;
+    try {
+        load_api::apply(["create", "clear", "add"], ["<http://h/store/secre\\u0074>", "<http://h/store/secre\\u0074>", "<http://h/store/secre\\u0074>"], ["", "", "<http://example.org/x> <http://example.org/y> \"z\" ."]);
+    } catch {
+        wrote = false;
+    }
+    Assert::isFalse(wrote);
+    Assert::isNull(Graph::by_name("<http://h/store/secret>"));
+    // an IRI written in the text of a request is read once, as Oxigraph does
+    Assert::isFalse(iri_input_update_refused("INSERT DATA { GRAPH <http://h/store/address\\u0074> { <http://example.org/s> <http://example.org/p> \"v\" } }"));
+    Assert::isTrue(Graph::by_name("<http://h/store/addresst>") != null);
+    load_api::drop_graph("<http://h/store/addresst>");
+}
+
+/// The parts of a date are stored as floating-point numbers: YEAR would return -1000000000000000000 for the year
+/// -999999999999999999. A year these numbers cannot hold exactly is not read.
+@test
+fn test_an_extreme_year_is_read_exactly_or_not_at_all() {
+    var T = "^^<http://www.w3.org/2001/XMLSchema#dateTime>";
+    Assert::equals(conf_value("YEAR(\"-999999999999999999-01-01T00:00:00Z\"${T})"), "UNBOUND");
+    Assert::equals(conf_value("YEAR(\"999999999999999999-01-01T00:00:00Z\"${T})"), "UNBOUND");
+    Assert::equals(conf_value("YEAR(\"-9007199254740992-01-01T00:00:00Z\"${T})"), "-9007199254740992");
+}

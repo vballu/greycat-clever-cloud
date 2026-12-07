@@ -1,0 +1,17 @@
+# Template of the local file organisations.toml, read by inventory.py, active.py and export.py.
+# Copy this file to organisations.toml in the same folder, then put your organisations in it.
+# organisations.toml belongs to the workstation and is never versioned (see .gitignore).
+
+# Organisations to read: Clever Cloud identifier = name shown in the results.
+# A personal account is written with its user_ identifier.
+[organisations]
+"orga_00000000-0000-0000-0000-000000000001" = "Example organisation"
+"user_00000000-0000-0000-0000-000000000003" = "Example personal account"
+
+# Optional: only these applications of an organisation. Without an entry, the organisation is read whole.
+[applications]
+"orga_00000000-0000-0000-0000-000000000001" = ["app_00000000-0000-0000-0000-000000000004", "app_00000000-0000-0000-0000-000000000005"]
+
+# Optional: class prefixes not to query, by organisation, with the reason copied into the results.
+[ignore."orga_00000000-0000-0000-0000-000000000001"]
+p = "more than 1 million series, list of the classes too slow"

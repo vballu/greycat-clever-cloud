@@ -1,0 +1,26 @@
+@library("std", "8.4.666-stable");
+@library("explorer", "8.4.133-stable");
+
+/// Time series in GreyCat: series sent in batches by `ingest`, read by key, by class or by application.
+/// The configuration gives its accounts these roles: accounts = { loader = "loader" }, with automate = "automate" for
+/// the loader application, admin_role = "operator".
+
+/// Role of the admin account, the operator's: the exposed functions and the Explorer pages that need `debug`,
+/// without the administration of accounts.
+@role("operator", "public", "api", "debug");
+/// Role of the accounts that send series (data/load.py) and read them.
+@role("loader", "public", "api");
+/// Role of the account of the loader application (loader/): it imports the series, and reads the size of the store
+/// (runtime::Runtime::info, which needs `debug`) to stop at MAX_STORE_GB.
+@role("automate", "public", "api", "debug");
+
+@include("src");
+
+/// At start: registers the task that puts the series in the indexes by class and by application, the scheduled full
+/// backup (METRICS_BACKUP_HOURS, off by default, src/backup.gcl; backup::backup_registrations is the start check), and
+/// the Explorer monitor (Performance page).
+fn main() {
+    start_tidying();
+    backup_start();
+    explorer::Monitor::start();
+}

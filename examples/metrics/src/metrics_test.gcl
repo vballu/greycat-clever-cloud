@@ -1,0 +1,193 @@
+/// Tests of the metrics model.
+
+@test
+fn test_key_is_independent_of_label_order() {
+    var a = Map<String, String> {};
+    a.set("b", "2");
+    a.set("a", "1");
+    var b = Map<String, String> {};
+    b.set("a", "1");
+    b.set("b", "2");
+    Assert::equals(Metrics::key("cpu", a), "cpu{a=1,b=2}");
+    Assert::equals(Metrics::key("cpu", a), Metrics::key("cpu", b));
+}
+
+@test
+fn test_import_file_stores_every_value_type() {
+    var r = Metrics::import_file("test/sample.ndjson");
+    Assert::equals(r.series, 3);
+    Assert::equals(r.points, 5);
+    Assert::equals(r.skipped, 1);
+    var k = "cpu.idle{app_id=app_1,host=h1,owner_id=orga_1}";
+    var n = series.get(k);
+    Assert::isNotNull(n);
+    Assert::equals(n->values.size(), 2);
+    Assert::equals(n->org, "orga_1");
+    var t = time::new(1793372347000000, DurationUnit::microseconds);
+    Assert::equals(n->values.getAt(t), 51.5);
+    var es = series.get("es.status{owner_id=orga_1}");
+    Assert::equals(es->texts.size(), 1);
+    Assert::equals(es->values.size(), 1);
+    Assert::isNull(es->app);
+}
+
+@test
+fn test_reimport_does_not_duplicate() {
+    Metrics::import_file("test/sample.ndjson");
+    var before = series.size();
+    Metrics::import_file("test/sample.ndjson");
+    Assert::equals(series.size(), before);
+    Assert::equals(series.get("cpu.idle{app_id=app_2,owner_id=orga_1}")->values.size(), 1);
+}
+
+@test
+fn test_queries() {
+    Metrics::import_file("test/sample.ndjson");
+    Metrics::tidy_all();
+    var from = 1793372287000000;
+    var to = 1793372347000000;
+    var pts = window("cpu.idle{app_id=app_1,host=h1,owner_id=orga_1}", from, to);
+    Assert::equals(pts.size(), 2);
+    Assert::equals(window("missing", from, to).size(), 0);
+    Assert::equals(app_series("app_2").size(), 1);
+    Assert::equals(app_series("unknown").size(), 0);
+    // cpu.idle at t=to: 51.5 (app_1) and 10 (app_2); at t=from: 50 (app_1)
+    Assert::equals(class_mean("cpu.idle", to, to), 30.75);
+    Assert::equals(class_mean("cpu.idle", from, to), (51.5 + 50.0 + 10.0) / 3.0);
+    Assert::isNull(class_mean("unknown", from, to));
+}
+
+@test
+fn test_samples() {
+    Metrics::import_file("test/sample.ndjson");
+    Metrics::tidy_all();
+    Assert::equals(sample_keys(1, 10).size(), 3);
+    Assert::equals(sample_keys(2, 10).size(), 2);
+    Assert::equals(sample_keys(1, 1).size(), 1);
+    Assert::equals(sample_apps(10).size(), 2);
+    Assert::equals(sample_classes(10).size(), 2);
+}
+
+@test
+fn test_count_points_matches_import() {
+    var r = Metrics::import_file("test/sample.ndjson");
+    var c = count_points();
+    Assert::equals(c.series, series.size());
+    Assert::equals(c.values + c.texts, r.points);
+}
+
+fn one(cls: String, app: String, t: int): GtsLine {
+    var l = Map<String, String> {};
+    l.set("app_id", app);
+    var v = Array<Array<any?>> {};
+    var p = Array<any?> {};
+    p.add(t);
+    p.add(1.5);
+    v.add(p);
+    return GtsLine { c: cls, l: l, v: v };
+}
+
+fn recv(cls: String, app: String, t: int): IngestResult {
+    var batch = Array<GtsLine> {};
+    batch.add(one(cls, app, t));
+    return ingest(batch);
+}
+
+@test
+fn test_receiving_stores_the_series_and_queues_it_for_the_secondary_indexes() {
+    Metrics::tidy_all();
+    var before = stats();
+    var r = recv("t.recv", "app_recv", 1793372347000000);
+    Assert::equals(r.series, 1);
+    Assert::equals(r.points, 1);
+    var after = stats();
+    Assert::equals(after.series, before.series + 1);
+    Assert::equals(after.pending, 1);
+    Assert::equals(after.tidied, before.tidied);
+    // the series is read by its key at once
+    Assert::equals(window("t.recv{app_id=app_recv}", 1793372347000000, 1793372347000000).size(), 1);
+    // not yet by its class nor by its application
+    Assert::equals(app_series("app_recv").size(), 0);
+    Assert::isNull(class_mean("t.recv", 1793372347000000, 1793372347000000));
+    Assert::equals(tidy(), 1);
+    Assert::equals(app_series("app_recv").size(), 1);
+    Assert::equals(class_mean("t.recv", 1793372347000000, 1793372347000000), 1.5);
+    Assert::equals(stats().pending, 0);
+    Assert::equals(stats().tidied, after.series);
+    Assert::equals(tidy(), 0);
+}
+
+@test
+fn test_a_series_received_twice_is_queued_once() {
+    Metrics::tidy_all();
+    recv("t.twice", "app_twice", 1793372347000000);
+    recv("t.twice", "app_twice", 1793372407000000);
+    Assert::equals(stats().pending, 1);
+    Metrics::tidy_all();
+    Assert::equals(app_series("app_twice").size(), 1);
+    Assert::equals(window("t.twice{app_id=app_twice}", 1793372347000000, 1793372407000000).size(), 2);
+}
+
+@test
+fn test_tidying_goes_slice_by_slice() {
+    Metrics::tidy_all();
+    for (var i = 0; i < 5; i++) {
+        recv("t.slice", "app_slice_${i}", 1793372347000000);
+    }
+    Assert::equals(stats().pending, 5);
+    Assert::equals(Metrics::tidy_slice(2), 2);
+    Assert::equals(stats().pending, 3);
+    Assert::equals(Metrics::tidy_slice(2), 2);
+    Assert::equals(Metrics::tidy_slice(2), 1);
+    Assert::equals(Metrics::tidy_slice(2), 0);
+    Assert::equals(app_series("app_slice_4").size(), 1);
+}
+
+@test
+fn test_the_tidying_task_waits_for_the_end_of_an_initial_load() {
+    Metrics::tidy_all();
+    Assert::isTrue(begin_load().loading);
+    recv("t.load", "app_load", 1793372347000000);
+    tidy_step();
+    tidy_step();
+    Assert::equals(stats().pending, 1);
+    Assert::equals(app_series("app_load").size(), 0);
+    Assert::isFalse(end_load().loading);
+    tidy_step();
+    Assert::equals(stats().pending, 0);
+    Assert::equals(app_series("app_load").size(), 1);
+}
+
+fn refused(path: String): bool {
+    try {
+        import_file(path);
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+@test
+fn test_import_file_reads_an_uploaded_file_and_refuses_a_path_outside_files() {
+    File::mkdir("files/t_metrics");
+    File::copy("test/sample.ndjson", "files/t_metrics/sample.ndjson");
+    var r = import_file("t_metrics/sample.ndjson");
+    Assert::equals(r.series, 3);
+    Assert::equals(r.points, 5);
+    Assert::isTrue(refused("../test/sample.ndjson"));
+    Assert::isTrue(refused("/etc/hosts"));
+}
+
+@test
+fn test_import_file_leaves_the_attributes_of_a_series_out() {
+    // the loader application imports the objects of the bucket as they are: their series carry attributes ("a")
+    var r = Metrics::import_file("test/attributes.ndjson");
+    Assert::equals(r.series, 2);
+    Assert::equals(r.points, 3);
+    Assert::equals(r.skipped, 0);
+    var n = series.get("attr.cpu{app_id=app_attr,owner_id=orga_attr}")!!;
+    Assert::equals(n->values.size(), 2);
+    Assert::equals(n->labels.size(), 2);
+    Assert::equals(n->app, "app_attr");
+    Assert::isNotNull(series.get("attr.mem{app_id=app_attr}"));
+}

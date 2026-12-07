@@ -1,0 +1,65 @@
+/// Tests of `triples_held`: the existence of a batch of triples, asked by the bridge before it adds them.
+
+fn held_triples_load() {
+    ingest("held_a", [
+        "<e:Nantes> <e:label> \"Nantes\"@fr .", "<e:Nantes> <e:type> <e:City> .", "<e:Paris> <e:pop> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+    ]);
+    ingest("default", ["<e:Brest> <e:type> <e:City> ."]);
+}
+
+/// The response for each triple is what `scan` asked for one row says: a triple held or not, terms put in canonical form
+/// the same way ("Nantes"@FR is "Nantes"@fr), in its graph only, an absent graph holding nothing.
+@test
+fn test_triples_held_says_what_scan_says_for_each_triple() {
+    held_triples_load();
+    var graphs = ["<urn:graph:held_a>", "<urn:graph:held_a>", "<urn:graph:held_a>", "<urn:graph:held_a>", "default", "default", "<urn:graph:held_absent>", "<urn:graph:held_a>"];
+    var s = ["<e:Nantes>", "<e:Nantes>", "<e:Nantes>", "<e:Nantes>", "<e:Brest>", "<e:Nantes>", "<e:Nantes>", "<e:Paris>"];
+    var p = ["<e:label>", "<e:label>", "<e:label>", "<e:type>", "<e:type>", "<e:type>", "<e:type>", "<e:pop>"];
+    var o = ["\"Nantes\"@fr", "\"Nantes\"@FR", "\"Naoned\"@br", "<e:City>", "<e:City>", "<e:City>", "<e:City>", "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"];
+    var held = triples_held(graphs, s, p, o);
+    Assert::equals(held, [true, true, false, true, true, false, false, true]);
+    // bounded: eight triples
+    for (var i = 0; i < graphs.size(); i++) {
+        Assert::equals(held[i], scan(graphs[i], s[i], p[i], o[i], null, 1).rows.size() > 0);
+    }
+    var none = Array<String> {};
+    Assert::equals(triples_held(none, none, none, none).size(), 0);
+}
+
+/// Four lists of the same size, `Pattern::HELD_MAX` triples at most: any other call is refused whole.
+@test
+fn test_triples_held_refuses_lists_of_different_sizes_and_too_many_triples() {
+    var said = "";
+    try {
+        triples_held(["default"], ["<e:a>"], ["<e:p>"], Array<String> {});
+    } catch (ex) {
+        said = ex.message ?? "";
+    }
+    Assert::isTrue(said.contains("the four lists must have the same size: 1 graphs, 1 subjects, 1 predicates, 0 objects"));
+    var many = Array<String> {};
+    // bounded: HELD_MAX + 1 names
+    for (var i = 0; i <= Pattern::HELD_MAX; i++) {
+        many.add("<e:s${i}>");
+    }
+    var graphs = Array<String> {};
+    var p = Array<String> {};
+    var o = Array<String> {};
+    // bounded: HELD_MAX + 1 names
+    for (var i = 0; i <= Pattern::HELD_MAX; i++) {
+        graphs.add("default");
+        p.add("<e:p>");
+        o.add("<e:o>");
+    }
+    said = "";
+    try {
+        triples_held(graphs, many, p, o);
+    } catch (ex) {
+        said = ex.message ?? "";
+    }
+    Assert::isTrue(said.contains("10001 triples asked in one call, the ceiling is 10000"));
+    graphs.remove(0);
+    many.remove(0);
+    p.remove(0);
+    o.remove(0);
+    Assert::equals(triples_held(graphs, many, p, o).size(), Pattern::HELD_MAX);
+}

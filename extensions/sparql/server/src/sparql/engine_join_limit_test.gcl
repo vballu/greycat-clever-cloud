@@ -1,0 +1,192 @@
+// A join under a LIMIT reads the first pattern the engine chooses only as far as it needs to, and gives the first
+// solutions of the whole join.
+// On French DBpedia, `?film a <Film> . ?film rdfs:label ?t` LIMIT 20 read whole would read every film of a large graph,
+// then the literals and the links of each, and the worker of GreyCat would run out of cache instead of answering.
+
+/// `n` films in `graph`: `<e:{prefix}{i}> a <e:Film>`, a label for those whose rank is a multiple of `every`, and
+/// `links` links each, the list a read of the subject walks to find no label in it. Tidied: the incoming links are
+/// written on their objects, as after a bulk load; otherwise they wait in the queues of their districts.
+fn joined_films(graph: String, prefix: String, n: int, every: int, links: int, tidied: bool) {
+    var lines = Array<String> {};
+    for (var i = 0; i < n; i++) {
+        lines.add("<e:${prefix}${i}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <e:Film> .");
+        if (i % every == 0) {
+            lines.add("<e:${prefix}${i}> <e:label> \"${prefix} ${i}\"@fr .");
+        }
+        for (var k = 0; k < links; k++) {
+            lines.add("<e:${prefix}${i}> <e:cast> <e:p${k}> .");
+        }
+    }
+    ingest(graph, lines);
+    if (tidied) {
+        // bounded: one district tidied at each turn, until none waits
+        var written = tidy(graph);
+        while (written > 0) {
+            written = tidy(graph);
+        }
+    }
+}
+
+fn joined_json(query: String, union: bool, limits: SpLimits): String {
+    try {
+        return SpEngine::json_within(query, union, null, null, limits);
+    } catch (e) {
+        return "ERR ${e.message}";
+    }
+}
+
+/// The values of one variable in an answer, in order, each as it is written in JSON.
+fn joined_values(json: String, variable: String): Array<String> {
+    var out = Array<String> {};
+    var key = "\"${variable}\":{";
+    var i = json.indexOfStringFrom(key, json.indexOfString("\"bindings\""));
+    while (i >= 0) {
+        var value = json.indexOfStringFrom("\"value\":\"", i) + 9;
+        out.add(json.slice(value, json.indexOfFrom('"', value)));
+        i = json.indexOfStringFrom(key, value);
+    }
+    return out;
+}
+
+fn joined_column(query: String, variable: String, union: bool): Array<String> {
+    return joined_values(SpEngine::json(query, union, null, null), variable);
+}
+
+/// `count` values of `all` from `from` on, fewer at its end.
+fn joined_slice(all: Array<String>, from: int, count: int): Array<String> {
+    var out = Array<String> {};
+    for (var i = from; i < all.size() && i < from + count; i++) {
+        out.add(all[i]);
+    }
+    return out;
+}
+
+@test
+fn test_a_join_under_a_limit_reads_no_more_than_it_needs() {
+    engine_data();
+    // a step may hold one solution only: reading both cities of France would be refused
+    Assert::isTrue(SpEngine::json_within("SELECT ?c ?n { ?c <e:country> <e:France> . ?c <e:pop> ?n } LIMIT 1", false, null, null, SpLimits::of(60, 1)).contains("\"c\":{"));
+    Assert::isTrue(SpEngine::json_within("SELECT ?c ?n { ?c <e:country> <e:France> . ?c <e:pop> ?n FILTER(?n > 0) } LIMIT 1", false, null, null, SpLimits::of(60, 1)).contains("\"c\":{"));
+    ingest("<e:two>", ["<e:Nantes> <e:country> <e:France> .", "<e:Paris> <e:country> <e:France> .", "<e:Nantes> <e:pop> \"325000\" .", "<e:Paris> <e:pop> \"2100000\" ."]);
+    Assert::isTrue(SpEngine::json_within("SELECT ?c ?n { GRAPH <e:two> { ?c <e:country> <e:France> . ?c <e:pop> ?n } } LIMIT 1", true, null, null, SpLimits::of(60, 1)).contains("\"c\":{"));
+    Assert::isTrue(joined_json("SELECT ?c ?n { GRAPH <e:two> { ?c <e:country> <e:France> . ?c <e:pop> ?n } }", true, SpLimits::of(60, 1)).startsWith("ERR execution: limit exceeded"));
+    // the answers are those of the whole join, cut
+    var all = joined_column("SELECT ?c ?l { ?c <e:country> <e:France> . ?c <e:label> ?l }", "l", false);
+    Assert::equals(all.size(), 3);
+    Assert::equals(joined_column("SELECT ?c ?l { ?c <e:country> <e:France> . ?c <e:label> ?l } LIMIT 2", "l", false), joined_slice(all, 0, 2));
+    Assert::equals(joined_column("SELECT ?c ?l { ?c <e:country> <e:France> . ?c <e:label> ?l } OFFSET 1 LIMIT 2", "l", false), joined_slice(all, 1, 2));
+    // first matches without a partner do not end the reading: it goes on, twice as far each time
+    ingest("<e:j>", ["<e:a> <e:kind> <e:K> .", "<e:b> <e:kind> <e:K> .", "<e:c> <e:kind> <e:K> .", "<e:c> <e:name> \"c\" ."]);
+    Assert::equals(joined_column("SELECT ?x { GRAPH <e:j> { ?x <e:kind> <e:K> . ?x <e:name> ?n } } LIMIT 1", "x", true), ["e:c"]);
+    // the limit cuts the first pattern only: the next ones are read whole for each subject (a cut left on them would
+    // stop the reading of Nantes at its first literal, and never reach France)
+    Assert::equals(joined_column("SELECT ?k { ?c <e:country> <e:France> . ?c ?p ?v . ?v <e:capital> ?k } LIMIT 1", "k", false), ["e:Paris"]);
+    drop_graph("<e:j>");
+    drop_graph("<e:two>");
+    drop_graph("default");
+    drop_graph("<e:g>");
+}
+
+@test
+fn test_a_join_under_a_limit_reads_a_few_of_many_first_matches() {
+    // 2,000 films, each with a label and 20 links: the whole join reads every film, its literals and its links
+    for (_, tidied in [true, false]) {
+        joined_films("<e:many>", "f", 2000, 1, 20, tidied);
+        var query = "SELECT ?f ?t { GRAPH <e:many> { ?f a <e:Film> . ?f <e:label> ?t } }";
+        var all = joined_column(query, "t", true);
+        Assert::equals(all.size(), 2000);
+        Assert::equals(joined_column("${query} LIMIT 5", "t", true), joined_slice(all, 0, 5));
+        // a step that may hold 20 solutions or triples answers: the first pattern is read 20 triples at most, of 2,000
+        Assert::isTrue(joined_json("${query} LIMIT 20", true, SpLimits::of(60, 20)).contains("\"t\":{"));
+        Assert::isTrue(joined_json(query, true, SpLimits::of(60, 20)).startsWith("ERR execution: limit exceeded"));
+        Assert::isTrue(joined_json("${query} LIMIT 5", true, SpLimits::of(60, 5)).contains("\"t\":{"));
+        drop_graph("<e:many>");
+    }
+}
+
+@test
+fn test_a_join_under_a_limit_gives_the_first_solutions_of_the_whole_join() {
+    // one film in seven has a label: a cut at the limit gives fewer solutions, and the reading goes further
+    joined_films("<e:films>", "f", 300, 7, 3, true);
+    joined_films("<e:queued>", "q", 300, 7, 3, false);
+    var queries = [
+        "SELECT ?f ?t { GRAPH <e:films> { ?f a <e:Film> . ?f <e:label> ?t } }",
+        "SELECT ?f ?t { GRAPH <e:queued> { ?f a <e:Film> . ?f <e:label> ?t } }",
+        "SELECT ?f ?t { GRAPH <e:films> { ?f a <e:Film> . ?f <e:label> ?t FILTER(STRENDS(?t, \"1\")) } }",
+        "SELECT ?f ?t ?p { GRAPH <e:films> { ?f a <e:Film> . ?f <e:label> ?t . ?f <e:cast> ?p } }",
+        "SELECT ?f ?t FROM <e:films> { ?f a <e:Film> . ?f <e:label> ?t }",
+        "SELECT ?f ?t FROM <e:queued> FROM <e:films> { ?f a <e:Film> . ?f <e:label> ?t }",
+        "SELECT ?f ?t { ?f a <e:Film> . ?f <e:label> ?t }",
+    ];
+    // as many solutions as asked and more, exactly as many, fewer, none after the offset
+    var offsets = [0, 0, 3, 0, 40, 0, 500];
+    var limits = [1, 5, 10, 43, 10, 1000, 1];
+    for (_, query in queries) {
+        var all = joined_column(query, "t", true);
+        Assert::isTrue(all.size() > 0);
+        for (i, offset in offsets) {
+            Assert::equals(joined_column("${query} OFFSET ${offset} LIMIT ${limits[i]}", "t", true), joined_slice(all, offset, limits[i]));
+        }
+    }
+    // the rounds given up are released: LIMIT 44, past the 43 solutions, reads four rounds and holds no more at its
+    // highest than LIMIT 1000, which reads the whole join in one round (the same query apart from its LIMIT: the
+    // text of a query counts in what it holds, and "44" is the shorter one)
+    var labelled = queries[0];
+    var whole = SpLimits::of(60, 0);
+    Assert::equals(joined_values(joined_json("${labelled} LIMIT 1000", true, whole), "t").size(), 43);
+    var rounds = SpLimits::of(60, 0);
+    Assert::equals(joined_values(joined_json("${labelled} LIMIT 44", true, rounds), "t").size(), 43);
+    Assert::isTrue(rounds.peak <= whole.peak);
+    // Several graphs read together. The first two subjects of each graph: one with a name, one without. A cut at two
+    // triples in each graph would give the first of each graph; the whole join gives the first and the third of the
+    // graph read first. The graph cut is the last one read.
+    ingest("<e:j1>", ["<e:x1> <e:kind> <e:K> .", "<e:x2> <e:kind> <e:K> .", "<e:x3> <e:kind> <e:K> .", "<e:x1> <e:name> \"x1\" .", "<e:x3> <e:name> \"x3\" ."]);
+    ingest("<e:j2>", ["<e:y1> <e:kind> <e:K> .", "<e:y2> <e:kind> <e:K> .", "<e:y3> <e:kind> <e:K> .", "<e:y1> <e:name> \"y1\" .", "<e:y3> <e:name> \"y3\" ."]);
+    for (_, query in ["SELECT ?n { ?x <e:kind> <e:K> . ?x <e:name> ?n }", "SELECT ?n FROM <e:j1> FROM <e:j2> { ?x <e:kind> <e:K> . ?x <e:name> ?n }",
+        "SELECT ?n FROM <e:j2> FROM <e:j1> { ?x <e:kind> <e:K> . ?x <e:name> ?n }"]) {
+        var all = joined_column(query, "n", true);
+        Assert::equals(all.size(), 4);
+        Assert::equals(joined_column("${query} LIMIT 2", "n", true), joined_slice(all, 0, 2));
+        Assert::equals(joined_column("${query} OFFSET 1 LIMIT 2", "n", true), joined_slice(all, 1, 2));
+    }
+    Assert::equals(joined_column("SELECT ?n FROM <e:j1> FROM <e:j2> { ?x <e:kind> <e:K> . ?x <e:name> ?n } LIMIT 2", "n", true), ["x1", "x3"]);
+    drop_graph("<e:j1>");
+    drop_graph("<e:j2>");
+    drop_graph("<e:films>");
+    drop_graph("<e:queued>");
+}
+
+@test
+fn test_what_needs_every_solution_reads_them_all() {
+    joined_films("<e:sorted>", "f", 300, 3, 4, true);
+    // aggregates, sorts, groups, DISTINCT and VALUES after the pattern: the answers of the whole join
+    Assert::equals(joined_column("SELECT (COUNT(*) AS ?k) { GRAPH <e:sorted> { ?f a <e:Film> . ?f <e:label> ?t } } LIMIT 1", "k", true), ["100"]);
+    Assert::equals(joined_column("SELECT ?t { GRAPH <e:sorted> { ?f a <e:Film> . ?f <e:label> ?t } } ORDER BY DESC(?t) LIMIT 3", "t", true), ["f 99", "f 96", "f 93"]);
+    Assert::equals(joined_column("SELECT ?p (COUNT(*) AS ?k) { GRAPH <e:sorted> { ?f a <e:Film> . ?f <e:cast> ?p } } GROUP BY ?p ORDER BY ?p LIMIT 2", "k", true), ["300", "300"]);
+    // each film has four links, read first: a cut at two triples would give one film twice, and one film after DISTINCT
+    Assert::equals(joined_column("SELECT DISTINCT ?f { GRAPH <e:sorted> { ?f <e:cast> ?p . ?f <e:label> ?t } } LIMIT 2", "f", true), ["e:f0", "e:f3"]);
+    // the VALUES keep one link in four: a cut at two triples would give one row, or ignore them
+    Assert::equals(joined_column("SELECT ?f ?p { GRAPH <e:sorted> { ?f a <e:Film> . ?f <e:cast> ?p } } LIMIT 2 VALUES ?p { <e:p3> }", "f", true), ["e:f0", "e:f1"]);
+    Assert::equals(joined_column("SELECT ?f ?p { GRAPH <e:sorted> { ?f a <e:Film> . ?f <e:cast> ?p } } LIMIT 2 VALUES ?p { <e:p3> }", "p", true), ["e:p3", "e:p3"]);
+    // a subquery takes the cut of its own LIMIT, with the same answers: a step may then hold two solutions
+    var all = joined_column("SELECT ?t { GRAPH <e:sorted> { ?f a <e:Film> . ?f <e:label> ?t } }", "t", true);
+    Assert::equals(joined_column("SELECT ?t { { SELECT ?t { GRAPH <e:sorted> { ?f a <e:Film> . ?f <e:label> ?t } } LIMIT 2 } }", "t", true), joined_slice(all, 0, 2));
+    joined_films("<e:each>", "e", 50, 1, 0, true);
+    Assert::isTrue(joined_json("SELECT ?t { { SELECT ?t { GRAPH <e:each> { ?f a <e:Film> . ?f <e:label> ?t } } LIMIT 2 } }", true, SpLimits::of(60, 2)).contains("\"t\":{"));
+    Assert::isTrue(joined_json("SELECT ?t { { SELECT ?t { GRAPH <e:each> { ?f a <e:Film> . ?f <e:label> ?t } } } }", true, SpLimits::of(60, 2)).startsWith("ERR execution: limit exceeded"));
+    drop_graph("<e:each>");
+    drop_graph("<e:sorted>");
+}
+
+@test
+fn test_a_join_under_a_limit_after_a_cut_read_ends() {
+    // A read that returns before reading anything (a literal as subject) does not keep the cut of the read before it:
+    // the join answers nothing, without reading again until the deadline.
+    engine_data();
+    var query = "SELECT * { { SELECT ?a { ?a <e:pop> ?n } LIMIT 1 } { SELECT ?x { \"v\" <e:p> ?x . ?x <e:q> ?y } LIMIT 1 } }";
+    var answer = joined_json(query, false, SpLimits::of(10, 0));
+    Assert::isFalse(answer.startsWith("ERR"));
+    Assert::isFalse(answer.contains("\"a\":{"));
+    drop_graph("default");
+    drop_graph("<e:g>");
+}

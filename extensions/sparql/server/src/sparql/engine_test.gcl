@@ -1,0 +1,818 @@
+/// Tests of the evaluation of a SPARQL query by the engine written in GCL.
+
+fn engine_data() {
+    ingest("default", [
+        "<e:Nantes> <e:label> \"Nantes\"@fr .", "<e:Nantes> <e:label> \"Naoned\"@br .", "<e:Nantes> <e:pop> \"325000\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+        "<e:Nantes> <e:country> <e:France> .", "<e:Paris> <e:label> \"Paris\"@fr .", "<e:Paris> <e:pop> \"2100000\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+        "<e:Paris> <e:country> <e:France> .", "<e:France> <e:capital> <e:Paris> .", "<e:Brest> <e:pop> \"140000\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+    ]);
+    ingest("<e:g>", ["<e:Lyon> <e:country> <e:France> .", "<e:Lyon> <e:label> \"Lyon\"@fr ."]);
+}
+
+/// The values of one variable in the answer, in order, each as it is written in JSON.
+fn column(query: String, variable: String, union: bool): Array<String> {
+    var json = SpEngine::json(query, union, null, null);
+    var out = Array<String> {};
+    var key = "\"${variable}\":{";
+    var from = json.indexOfString("\"bindings\"");
+    var i = json.indexOfStringFrom(key, from);
+    while (i >= 0) {
+        var value = json.indexOfStringFrom("\"value\":\"", i) + 9;
+        out.add(json.slice(value, json.indexOfFrom('"', value)));
+        i = json.indexOfStringFrom(key, value);
+    }
+    return out;
+}
+
+@test
+fn test_a_triple_pattern_and_a_join() {
+    engine_data();
+    Assert::equals(column("SELECT ?s WHERE { ?s <e:country> <e:France> } ORDER BY ?s", "s", false), ["e:Nantes", "e:Paris"]);
+    // a join: the cities of the country whose capital is Paris
+    Assert::equals(column("SELECT ?c { ?country <e:capital> <e:Paris> . ?c <e:country> ?country . ?c <e:label> ?l } ORDER BY ?c ?l", "c", false),
+        ["e:Nantes", "e:Nantes", "e:Paris"]);
+    Assert::equals(SpEngine::json("SELECT ?s { ?s <e:absent> ?o }", false, null, null), "{\"head\":{\"vars\":[\"s\"]},\"results\":{\"bindings\":[]}}");
+    drop_graph("default");
+    drop_graph("<e:g>");
+}
+
+@test
+fn test_the_answer_is_written_as_sparql_json() {
+    engine_data();
+    Assert::equals(SpEngine::json("SELECT ?l ?p { <e:Paris> <e:label> ?l ; <e:pop> ?p ; <e:country> ?c }", false, null, null),
+        "{\"head\":{\"vars\":[\"l\",\"p\"]},\"results\":{\"bindings\":[{\"l\":{\"type\":\"literal\",\"value\":\"Paris\",\"xml:lang\":\"fr\"},\"p\":{\"type\":\"literal\",\"value\":\"2100000\",\"datatype\":\"http://www.w3.org/2001/XMLSchema#integer\"}}]}}");
+    Assert::equals(SpEngine::json("ASK { <e:Paris> <e:country> <e:France> }", false, null, null), "{\"head\":{},\"boolean\":true}");
+    Assert::equals(SpEngine::json("ASK { <e:Paris> <e:country> <e:Spain> }", false, null, null), "{\"head\":{},\"boolean\":false}");
+    // SELECT * gives the variables in the order they appear
+    Assert::isTrue(SpEngine::json("SELECT * { ?s <e:capital> ?o }", false, null, null).startsWith("{\"head\":{\"vars\":[\"s\",\"o\"]}"));
+    drop_graph("default");
+    drop_graph("<e:g>");
+}
+
+@test
+fn test_filters_compare_numbers_strings_and_languages() {
+    engine_data();
+    Assert::equals(column("SELECT ?s { ?s <e:pop> ?p FILTER(?p > 200000) } ORDER BY ?s", "s", false), ["e:Nantes", "e:Paris"]);
+    Assert::equals(column("SELECT ?s { ?s <e:pop> ?p FILTER(?p * 2 <= 650000 && ?p != 140000) }", "s", false), ["e:Nantes"]);
+    Assert::equals(column("SELECT ?l { <e:Nantes> <e:label> ?l FILTER(lang(?l) = \"br\") }", "l", false), ["Naoned"]);
+    Assert::equals(column("SELECT ?l { ?s <e:label> ?l FILTER(langMatches(lang(?l), \"FR\") && strstarts(str(?l), \"P\")) }", "l", false), ["Paris"]);
+    Assert::equals(column("SELECT ?s { ?s <e:pop> ?p FILTER(!(?p < 2000000) || ?s = <e:Brest>) } ORDER BY ?s", "s", false), ["e:Brest", "e:Paris"]);
+    // a type error rejects the solution: a label is not a number
+    Assert::equals(column("SELECT ?s { ?s <e:label> ?l FILTER(?l > 3) }", "s", false).size(), 0);
+    Assert::equals(column("SELECT ?s { ?s ?p ?o FILTER(isLiteral(?o) && datatype(?o) = <http://www.w3.org/2001/XMLSchema#integer> && ?o < 200000) }", "s", false), ["e:Brest"]);
+    drop_graph("default");
+    drop_graph("<e:g>");
+}
+
+@test
+fn test_optional_union_distinct_order_limit_and_offset() {
+    engine_data();
+    // every city with a population, and its French label when it has one
+    Assert::equals(SpEngine::json("SELECT ?s ?l { ?s <e:pop> ?p OPTIONAL { ?s <e:label> ?l FILTER(lang(?l) = \"fr\") } } ORDER BY DESC(?p)", false, null, null),
+        "{\"head\":{\"vars\":[\"s\",\"l\"]},\"results\":{\"bindings\":[{\"s\":{\"type\":\"uri\",\"value\":\"e:Paris\"},\"l\":{\"type\":\"literal\",\"value\":\"Paris\",\"xml:lang\":\"fr\"}},{\"s\":{\"type\":\"uri\",\"value\":\"e:Nantes\"},\"l\":{\"type\":\"literal\",\"value\":\"Nantes\",\"xml:lang\":\"fr\"}},{\"s\":{\"type\":\"uri\",\"value\":\"e:Brest\"}}]}}");
+    Assert::equals(column("SELECT ?s { ?s <e:pop> ?p FILTER(!bound(?l)) OPTIONAL { ?s <e:label> ?l } }", "s", false), ["e:Brest"]);
+    Assert::equals(column("SELECT ?x { { ?x <e:capital> ?y } UNION { ?y <e:capital> ?x } } ORDER BY ?x", "x", false), ["e:France", "e:Paris"]);
+    Assert::equals(column("SELECT DISTINCT ?s { ?s <e:label> ?l } ORDER BY ?s", "s", false), ["e:Nantes", "e:Paris"]);
+    Assert::equals(column("SELECT ?s { ?s <e:pop> ?p } ORDER BY ?p LIMIT 2", "s", false), ["e:Brest", "e:Nantes"]);
+    Assert::equals(column("SELECT ?s { ?s <e:pop> ?p } ORDER BY ?p LIMIT 2 OFFSET 2", "s", false), ["e:Paris"]);
+    Assert::equals(column("SELECT ?l { ?s <e:label> ?l } ORDER BY DESC(?l)", "l", false), ["Paris", "Naoned", "Nantes"]);
+    drop_graph("default");
+    drop_graph("<e:g>");
+}
+
+@test
+fn test_named_graphs_are_read_with_graph_and_the_default_graph_can_be_their_union() {
+    engine_data();
+    Assert::equals(column("SELECT ?s { ?s <e:country> <e:France> } ORDER BY ?s", "s", false).size(), 2);
+    Assert::equals(column("SELECT ?s { ?s <e:country> <e:France> } ORDER BY ?s", "s", true), ["e:Lyon", "e:Nantes", "e:Paris"]);
+    Assert::equals(column("SELECT ?g ?s { GRAPH ?g { ?s <e:country> ?c } }", "g", false), ["e:g"]);
+    Assert::equals(column("SELECT ?s { GRAPH <e:g> { ?s <e:label> ?l } }", "s", false), ["e:Lyon"]);
+    Assert::equals(column("SELECT ?s { GRAPH <e:absent> { ?s ?p ?o } }", "s", false).size(), 0);
+    // a join across the default graph and a named one
+    Assert::equals(column("SELECT ?s { ?c <e:capital> <e:Paris> GRAPH ?g { ?s <e:country> ?c } }", "s", false), ["e:Lyon"]);
+    drop_graph("default");
+    drop_graph("<e:g>");
+}
+
+fn engine_refused(query: String): bool {
+    try {
+        SpEngine::json(query, false, null, null);
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+@test
+fn test_what_the_engine_does_not_have_is_refused_by_name() {
+    Assert::isTrue(engine_refused("SELECT * { ?s ?p ?o SERVICE <e:x> { ?s ?p ?o } }"));
+    ingest("default", ["<e:a> <e:p> \"x\" ."]);
+    // SERVICE SILENT ignores the failure, as SPARQL asks
+    Assert::isFalse(engine_refused("SELECT * { ?s ?p ?o SERVICE SILENT <e:x> { ?s ?p ?o } }"));
+    // GreyCat's library has MD5, SHA1 and SHA256, not the two others
+    Assert::isTrue(engine_refused("SELECT * { ?s ?p ?o FILTER(sha512(?o) = \"x\") }"));
+    drop_graph("default");
+}
+
+@test
+fn test_bind_values_minus_exists_and_in() {
+    engine_data();
+    Assert::equals(column("SELECT ?d { <e:Brest> <e:pop> ?p BIND(?p * 2 AS ?d) }", "d", false), ["280000"]);
+    Assert::equals(column("SELECT ?s { VALUES ?s { <e:Paris> <e:Brest> <e:Rome> } ?s <e:pop> ?p } ORDER BY ?s", "s", false), ["e:Brest", "e:Paris"]);
+    Assert::equals(column("SELECT ?s ?p { ?s <e:pop> ?p } VALUES (?s ?p) { (<e:Paris> UNDEF) (<e:Brest> 1) }", "s", false), ["e:Paris"]);
+    Assert::equals(column("SELECT ?s { ?s <e:pop> ?p MINUS { ?s <e:country> <e:France> } }", "s", false), ["e:Brest"]);
+    Assert::equals(column("SELECT ?s { ?s <e:pop> ?p FILTER NOT EXISTS { ?s <e:label> ?l } }", "s", false), ["e:Brest"]);
+    Assert::equals(column("SELECT ?s { ?s <e:pop> ?p FILTER EXISTS { ?s <e:label> ?l FILTER(lang(?l) = \"br\") } }", "s", false), ["e:Nantes"]);
+    Assert::equals(column("SELECT ?s { ?s <e:pop> ?p FILTER(?s IN (<e:Paris>, <e:Brest>)) } ORDER BY ?s", "s", false), ["e:Brest", "e:Paris"]);
+    Assert::equals(column("SELECT ?s { ?s <e:pop> ?p FILTER(?p NOT IN (140000, 325000)) }", "s", false), ["e:Paris"]);
+    drop_graph("default");
+    drop_graph("<e:g>");
+}
+
+@test
+fn test_aggregates_groups_having_and_sub_queries() {
+    engine_data();
+    Assert::equals(column("SELECT (COUNT(*) AS ?n) { ?s <e:pop> ?p }", "n", false), ["3"]);
+    Assert::equals(column("SELECT (COUNT(DISTINCT ?s) AS ?n) { ?s <e:label> ?l }", "n", false), ["2"]);
+    Assert::equals(column("SELECT (SUM(?p) AS ?t) (MIN(?p) AS ?lo) (MAX(?p) AS ?hi) { ?s <e:pop> ?p }", "t", false), ["2565000"]);
+    Assert::equals(column("SELECT (MAX(?p) AS ?hi) { ?s <e:pop> ?p }", "hi", false), ["2100000"]);
+    Assert::equals(column("SELECT (AVG(?p) AS ?a) { ?s <e:pop> ?p }", "a", false), ["855000.0"]);
+    // an empty group still counts: zero
+    Assert::equals(column("SELECT (COUNT(*) AS ?n) { ?s <e:absent> ?p }", "n", false), ["0"]);
+    Assert::equals(column("SELECT ?s (COUNT(?l) AS ?n) { ?s <e:label> ?l } GROUP BY ?s ORDER BY ?s", "n", false), ["2", "1"]);
+    Assert::equals(column("SELECT ?s { ?s <e:label> ?l } GROUP BY ?s HAVING (COUNT(?l) > 1)", "s", false), ["e:Nantes"]);
+    Assert::equals(column("SELECT (GROUP_CONCAT(?l; SEPARATOR=\"|\") AS ?all) { <e:Nantes> <e:label> ?l }", "all", false).size(), 1);
+    // the biggest city, found by a sub-query
+    Assert::equals(column("SELECT ?s { { SELECT (MAX(?p) AS ?m) { ?x <e:pop> ?p } } ?s <e:pop> ?m }", "s", false), ["e:Paris"]);
+    Assert::equals(column("SELECT ?s { { SELECT ?s { ?s <e:pop> ?p } ORDER BY ?p LIMIT 1 } }", "s", false), ["e:Brest"]);
+    drop_graph("default");
+    drop_graph("<e:g>");
+}
+
+@test
+fn test_functions_and_conversions() {
+    engine_data();
+    Assert::equals(column("SELECT ?v { <e:Paris> <e:label> ?l BIND(concat(ucase(str(?l)), \"-\", substr(str(?l), 1, 2)) AS ?v) }", "v", false), ["PARIS-Pa"]);
+    Assert::equals(column("SELECT ?v { BIND(<http://www.w3.org/2001/XMLSchema#integer>(\"12\") + 1 AS ?v) }", "v", false), ["13"]);
+    Assert::equals(column("SELECT ?v { BIND(<http://www.w3.org/2001/XMLSchema#integer>(\"abc\") AS ?v) }", "v", false).size(), 0);
+    Assert::equals(column("SELECT ?v { BIND(if(2 > 1, \"yes\", \"no\") AS ?v) }", "v", false), ["yes"]);
+    Assert::equals(column("SELECT ?v { BIND(coalesce(?unbound, strafter(\"a:b\", \":\")) AS ?v) }", "v", false), ["b"]);
+    Assert::equals(column("SELECT ?v { BIND(abs(-2.5) AS ?v) }", "v", false), ["2.5"]);
+    Assert::equals(column("SELECT ?v { BIND(strlen(\"été\") AS ?v) }", "v", false), ["3"]);
+    drop_graph("default");
+    drop_graph("<e:g>");
+}
+
+@test
+fn test_construct_describe_and_from() {
+    engine_data();
+    Assert::equals(SpEngine::json("CONSTRUCT { ?s <e:in> ?c } WHERE { ?s <e:country> ?c } ORDER BY ?s", false, null, null).split('\n').size(), 3);
+    Assert::isTrue(SpEngine::json("CONSTRUCT { ?s <e:in> ?c } WHERE { ?s <e:country> ?c }", false, null, null).contains("<e:Nantes> <e:in> <e:France> ."));
+    // a blank node of the template is new for each solution
+    var made = SpEngine::json("CONSTRUCT { [] <e:about> ?s } WHERE { ?s <e:country> ?c }", false, null, null);
+    Assert::equals(made.split('\n').size(), 3);
+    Assert::isTrue(made.startsWith("_:g") && made.split('\n')[0].split(' ')[0] != made.split('\n')[1].split(' ')[0]);
+    Assert::equals(SpEngine::json("DESCRIBE <e:France>", false, null, null), "<e:France> <e:capital> <e:Paris> .\n");
+    // FROM makes a named graph the default graph of the query
+    Assert::equals(column("SELECT ?s FROM <e:g> { ?s <e:country> <e:France> }", "s", false), ["e:Lyon"]);
+    Assert::equals(column("SELECT ?g FROM NAMED <e:g> { GRAPH ?g { ?s ?p ?o } }", "g", false).size(), 2);
+    Assert::equals(column("SELECT ?s FROM NAMED <e:g> { ?s ?p ?o }", "s", false).size(), 0);
+    drop_graph("default");
+    drop_graph("<e:g>");
+}
+
+@test
+fn test_collections_and_blank_node_property_lists_are_patterns() {
+    ingest("default", [
+        "<e:x> <e:list> _:l1 .", "_:l1 <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> \"a\" .",
+        "_:l1 <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> _:l2 .", "_:l2 <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> \"b\" .",
+        "_:l2 <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> .",
+        "<e:y> <e:knows> _:p .", "_:p <e:name> \"Bob\" .",
+    ]);
+    Assert::equals(column("SELECT ?s ?b { ?s <e:list> (\"a\" ?b) }", "b", false), ["b"]);
+    Assert::equals(column("SELECT ?s { ?s <e:knows> [ <e:name> \"Bob\" ] }", "s", false), ["e:y"]);
+    Assert::equals(column("SELECT ?n { [] <e:name> ?n }", "n", false), ["Bob"]);
+    drop_graph("default");
+}
+
+@test
+fn test_property_paths_are_walked() {
+    ingest("default", [
+        "<e:a> <e:next> <e:b> .", "<e:b> <e:next> <e:c> .", "<e:c> <e:next> <e:d> .", "<e:a> <e:name> \"A\" .",
+        "<e:d> <e:name> \"D\" .", "<e:b> <e:other> <e:x> .", "<e:d> <e:next> <e:b> .",
+    ]);
+    Assert::equals(column("SELECT ?o { <e:a> <e:next>/<e:next> ?o }", "o", false), ["e:c"]);
+    Assert::equals(column("SELECT ?n { <e:a> <e:next>/<e:next>/<e:next>/<e:name> ?n }", "n", false), ["D"]);
+    Assert::equals(column("SELECT ?s { ?s ^<e:next> <e:a> }", "s", false), ["e:b"]);
+    Assert::equals(column("SELECT ?o { <e:b> <e:next>|<e:other> ?o } ORDER BY ?o", "o", false), ["e:c", "e:x"]);
+    // one or more: the loop b, c, d is walked once
+    Assert::equals(column("SELECT ?o { <e:a> <e:next>+ ?o } ORDER BY ?o", "o", false), ["e:b", "e:c", "e:d"]);
+    Assert::equals(column("SELECT ?o { <e:a> <e:next>* ?o } ORDER BY ?o", "o", false), ["e:a", "e:b", "e:c", "e:d"]);
+    Assert::equals(column("SELECT ?s { ?s <e:next>+ <e:c> } ORDER BY ?s", "s", false), ["e:a", "e:b", "e:c", "e:d"]);
+    Assert::equals(column("SELECT ?o { <e:a> <e:next>? ?o } ORDER BY ?o", "o", false), ["e:a", "e:b"]);
+    Assert::equals(column("SELECT ?o { <e:b> !<e:next> ?o }", "o", false), ["e:x"]);
+    Assert::equals(SpEngine::json("ASK { <e:a> <e:next>+ <e:d> }", false, null, null), "{\"head\":{},\"boolean\":true}");
+    Assert::equals(SpEngine::json("ASK { <e:x> <e:next>+ <e:a> }", false, null, null), "{\"head\":{},\"boolean\":false}");
+    drop_graph("default");
+}
+
+@test
+fn test_regex_and_replace() {
+    engine_data();
+    Assert::equals(column("SELECT ?l { ?s <e:label> ?l FILTER regex(?l, \"^na\", \"i\") } ORDER BY ?l", "l", false), ["Nantes", "Naoned"]);
+    Assert::equals(column("SELECT ?l { ?s <e:label> ?l FILTER regex(str(?l), \"s$\") } ORDER BY ?l", "l", false), ["Nantes", "Paris"]);
+    Assert::equals(column("SELECT ?s { ?s <e:pop> ?p FILTER regex(str(?p), \"^\\\\d{6}$\") } ORDER BY ?s", "s", false), ["e:Brest", "e:Nantes"]);
+    Assert::equals(column("SELECT ?v { <e:Paris> <e:label> ?l BIND(replace(?l, \"[aeiou]\", \"*\") AS ?v) }", "v", false), ["P*r*s"]);
+    // a number is not a string: the filter rejects it
+    Assert::equals(column("SELECT ?s { ?s <e:pop> ?p FILTER regex(?p, \"1\") }", "s", false).size(), 0);
+    drop_graph("default");
+    drop_graph("<e:g>");
+}
+
+@test
+fn test_dates_hashes_and_what_changes_at_each_call() {
+    engine_data();
+    var date = "\"2011-01-10T14:45:13.815-05:00\"^^<http://www.w3.org/2001/XMLSchema#dateTime>";
+    Assert::equals(column("SELECT (YEAR(${date}) AS ?y) (MONTH(${date}) AS ?m) (DAY(${date}) AS ?d) (HOURS(${date}) AS ?h) (MINUTES(${date}) AS ?i) (TZ(${date}) AS ?z) {}", "y", false), ["2011"]);
+    Assert::equals(column("SELECT (HOURS(${date}) AS ?h) {}", "h", false), ["14"]);
+    Assert::equals(column("SELECT (TZ(${date}) AS ?z) {}", "z", false), ["-05:00"]);
+    Assert::equals(column("SELECT (TIMEZONE(${date}) AS ?z) {}", "z", false), ["-PT5H"]);
+    // two dates are compared as moments, their time zones taken into account
+    var later = "\"2011-01-10T20:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>";
+    Assert::equals(column("SELECT (${date} < ${later} AS ?b) {}", "b", false), ["true"]);
+    Assert::equals(column("SELECT (\"2011-01-10T19:45:13.815Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> = ${date} AS ?b) {}", "b", false), ["true"]);
+    // only one time zone: the order is known when the dates are more than 14 hours apart
+    var bare = "\"2011-01-13T00:00:00\"^^<http://www.w3.org/2001/XMLSchema#dateTime>";
+    Assert::equals(column("SELECT (${later} < ${bare} AS ?b) {}", "b", false), ["true"]);
+    Assert::equals(column("SELECT (COALESCE(${later} < \"2011-01-10T21:00:00\"^^<http://www.w3.org/2001/XMLSchema#dateTime>, \"unknown\") AS ?b) {}", "b", false), ["unknown"]);
+    // 24:00:00 is midnight of the next day
+    Assert::equals(column("SELECT (\"1999-12-31T24:00:00\"^^<http://www.w3.org/2001/XMLSchema#dateTime> = \"2000-01-01T00:00:00\"^^<http://www.w3.org/2001/XMLSchema#dateTime> AS ?b) {}", "b", false), ["true"]);
+    // conversions: a text must be written as the type asked for, a number is converted whatever its form
+    var xsd = "http://www.w3.org/2001/XMLSchema#";
+    Assert::equals(column("SELECT (<${xsd}integer>(\"13\") AS ?v) {}", "v", false), ["13"]);
+    Assert::equals(column("SELECT (COALESCE(<${xsd}integer>(\"+33.3300\"), \"refused\") AS ?v) {}", "v", false), ["refused"]);
+    Assert::equals(column("SELECT (<${xsd}integer>(2.2) AS ?v) {}", "v", false), ["2"]);
+    Assert::equals(column("SELECT (<${xsd}integer>(3.0E4) AS ?v) {}", "v", false), ["30000"]);
+    Assert::equals(column("SELECT (DATATYPE(<${xsd}dateTime>(\"2002-10-10T17:00:00Z\")) AS ?v) {}", "v", false), ["${xsd}dateTime"]);
+    Assert::equals(column("SELECT (COALESCE(<${xsd}dateTime>(\"string\"), \"refused\") AS ?v) {}", "v", false), ["refused"]);
+    // the hashes of GreyCat's library
+    Assert::equals(column("SELECT (MD5(\"abc\") AS ?h) {}", "h", false), ["900150983cd24fb0d6963f7d28e17f72"]);
+    Assert::equals(column("SELECT (SHA1(\"abc\") AS ?h) {}", "h", false), ["a9993e364706816aba3e25717850c26c9cd0d89d"]);
+    Assert::equals(column("SELECT (SHA256(\"abc\") AS ?h) {}", "h", false), ["ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"]);
+    Assert::equals(column("SELECT (ENCODE_FOR_URI(\"Los Angeles\") AS ?u) {}", "u", false), ["Los%20Angeles"]);
+    // what changes at each call
+    Assert::equals(column("SELECT (RAND() >= 0 && RAND() < 1 AS ?b) {}", "b", false), ["true"]);
+    Assert::equals(column("SELECT (STRLEN(STRUUID()) AS ?n) {}", "n", false), ["36"]);
+    Assert::isTrue(column("SELECT (UUID() AS ?u) {}", "u", false)[0].startsWith("urn:uuid:"));
+    Assert::equals(column("SELECT (DATATYPE(NOW()) AS ?t) {}", "t", false), ["http://www.w3.org/2001/XMLSchema#dateTime"]);
+    // BNODE: the same text gives the same node in a solution, another node in another solution
+    Assert::equals(column("SELECT (BNODE(\"a\") = BNODE(\"a\") AS ?b) { ?s <e:capital> ?o }", "b", false), ["true"]);
+    var nodes = column("SELECT (BNODE(\"a\") AS ?n) { ?s <e:pop> ?o }", "n", false);
+    Assert::isTrue(nodes[0] != nodes[1]);
+    Assert::isTrue(column("SELECT (ISBLANK(BNODE()) AS ?b) {}", "b", false) == ["true"]);
+}
+
+/// Every call of RAND, UUID, STRUUID and BNODE draws a value of its own, in one solution and from one solution to the
+/// next. `Random {}` without a seed is seeded by the clock: with it, values drawn in the same microsecond repeat,
+/// and two BNODE() of an update would give the same blank node, two subjects merged
+/// into one. Each RAND stays in [0, 1) and the 500 values spread over it.
+@test
+fn test_rand_uuid_struuid_and_bnode_never_repeat_within_a_query() {
+    var values = "";
+    for (var i = 0; i < 500; i++) {
+        values = "${values} ${i}";
+    }
+    var query = "SELECT (RAND() AS ?r) (UUID() AS ?u) (STRUUID() AS ?s) (BNODE() AS ?b) (STRUUID() AS ?t) (BNODE() AS ?c) { VALUES ?i { ${values} } }";
+    var json = SpEngine::json(query, false, null, null);
+    var seen = Map<String, bool> {};
+    var count = 0;
+    for (_, variable in ["r", "u", "s", "b", "t", "c"]) {
+        var key = "\"${variable}\":{";
+        var i = json.indexOfStringFrom(key, json.indexOfString("\"bindings\""));
+        while (i >= 0) {
+            var value = json.indexOfStringFrom("\"value\":\"", i) + 9;
+            seen.set(json.slice(value, json.indexOfFrom('"', value)), true);
+            count = count + 1;
+            i = json.indexOfStringFrom(key, value);
+        }
+    }
+    Assert::equals(count, 3000);
+    Assert::equals(seen.size(), 3000);
+    // one solution: two calls differ
+    Assert::equals(column("SELECT (UUID() = UUID() || STRUUID() = STRUUID() || RAND() = RAND() AS ?same) {}", "same", false), ["false"]);
+    Assert::equals(column("SELECT (BNODE() = BNODE() AS ?same) {}", "same", false), ["false"]);
+    var low = 1.0;
+    var high = 0.0;
+    for (_, text in column("SELECT (RAND() AS ?r) { VALUES ?i { ${values} } }", "r", false)) {
+        var r = float::parse(text);
+        Assert::isTrue(r >= 0.0 && r < 1.0);
+        if (r < low) {
+            low = r;
+        }
+        if (r > high) {
+            high = r;
+        }
+    }
+    Assert::isTrue(low < 0.1 && high > 0.9);
+    // the seeds at the ends of `Graph::drawn`: RAND never reaches 1, not even for a seed of 2^48
+    for (_, seed in [1, 281474976710655, 281474976710656]) {
+        var r = Random { seed: seed }.uniformf(0.0, 1.0);
+        Assert::isTrue(r >= 0.0 && r < 1.0);
+    }
+}
+
+@test
+fn test_an_empty_group_in_each_graph_and_a_zero_path_on_a_term_outside_the_graph() {
+    engine_data();
+    ingest("<e:h>", ["<e:Brest> <e:country> <e:France> ."]);
+    // one solution per named graph
+    Assert::equals(column("SELECT ?g { GRAPH ?g {} } ORDER BY ?g", "g", false), ["e:g", "e:h"]);
+    // a value of the query that is not in the graph has no path of length zero to itself
+    Assert::equals(column("SELECT ?v { VALUES ?v { 1 } ?v <e:country>? ?v }", "v", false).size(), 0);
+    Assert::equals(column("SELECT ?v { VALUES ?v { <e:France> } ?v <e:country>? ?v }", "v", false), ["e:France"]);
+    drop_graph("<e:h>");
+}
+
+@test
+fn test_the_dataset_chosen_by_the_protocol_replaces_the_one_of_the_query() {
+    engine_data();
+    // the graph named by the protocol is read as the default graph
+    Assert::isTrue(SpEngine::json("ASK { <e:Lyon> <e:country> <e:France> }", false, ["e:g"], Array<String> {}).contains("true"));
+    Assert::isTrue(SpEngine::json("ASK { <e:Lyon> <e:country> <e:France> }", false, null, null).contains("false"));
+    // it replaces the FROM of the query
+    Assert::isTrue(SpEngine::json("ASK FROM <e:absent> { <e:Lyon> <e:country> <e:France> }", false, ["e:g"], Array<String> {}).contains("true"));
+    // the named graphs of the protocol are the only ones GRAPH reads
+    Assert::isTrue(SpEngine::json("ASK { GRAPH ?g { <e:Lyon> ?p ?o } }", false, Array<String> {}, ["e:g"]).contains("true"));
+    Assert::isTrue(SpEngine::json("ASK { GRAPH ?g { <e:Lyon> ?p ?o } }", false, Array<String> {}, ["e:other"]).contains("false"));
+}
+
+@test
+fn test_what_cannot_be_done_is_told_apart_from_what_cannot_be_read() {
+    // the facade answers 500 to "execution:", 400 to the rest
+    try {
+        SpEngine::json("SELECT * { SERVICE <e:x> { ?s ?p ?o } }", false, null, null);
+        Assert::isTrue(false);
+    } catch (e) {
+        Assert::isTrue("${e}".contains("execution: SERVICE"));
+    }
+    try {
+        SpEngine::json("SELECT * { ?s ?p }", false, null, null);
+        Assert::isTrue(false);
+    } catch (e) {
+        Assert::isFalse("${e}".contains("execution:"));
+    }
+}
+
+@test
+fn test_the_word_search_is_asked_from_a_query() {
+    drop_graph("<w:q>");
+    ingest("<w:q>", [
+        "<w:1> <w:label> \"Le secteur agricole\"@fr .", "<w:1> <w:alt> \"agriculture\"@fr .", "<w:1> <w:label> \"farming sector\"@en .",
+        "<w:2> <w:note> \"aides au secteur agricole\"@fr .", "<w:2> <w:label> \"Subventions\"@fr .",
+    ]);
+    // the index gives the subjects
+    Assert::equals(column("SELECT ?s { GRAPH <w:q> { ?s <urn:greycat:words> \"secteur agricole\" } } ORDER BY ?s", "s", false), ["w:1", "w:2"]);
+    Assert::equals(column("SELECT ?s { ?s <urn:greycat:words> \"sector\"@en }", "s", true), ["w:1"]);
+    // limited to a predicate, by joining with it and checking the value read
+    var limited = "SELECT ?s ?l { ?s <urn:greycat:words> \"secteur agricole\"@fr . ?s <w:label> ?l FILTER(<urn:greycat:contains>(?l, \"secteur agricole\"@fr)) }";
+    Assert::equals(column(limited, "s", true), ["w:1"]);
+    Assert::equals(column(limited, "l", true), ["Le secteur agricole"]);
+    // the function alone, on values already found
+    Assert::equals(column("SELECT ?s { ?s <w:alt> ?v FILTER(<urn:greycat:contains>(?v, \"AGRICULTURE\")) }", "s", true), ["w:1"]);
+    // a subject already known is checked
+    Assert::isTrue(SpEngine::json("ASK { <w:2> <urn:greycat:words> \"aides\" }", true, null, null).contains("true"));
+    Assert::isTrue(SpEngine::json("ASK { <w:1> <urn:greycat:words> \"aides\" }", true, null, null).contains("false"));
+    // the words must be given
+    Assert::isTrue(engine_refused("SELECT * { ?s <urn:greycat:words> ?o }"));
+    drop_graph("<w:q>");
+}
+
+@test
+fn test_a_query_stops_at_its_limits() {
+    engine_data();
+    var query = "SELECT * { ?s ?p ?o . ?s ?q ?r }";
+    // within generous limits, the query answers
+    Assert::isTrue(SpEngine::json_within(query, true, null, null, SpLimits::of(60, 1000000)).contains("bindings"));
+    // no limit at all
+    Assert::isTrue(SpEngine::json_within(query, true, null, null, SpLimits::of(0, 0)).contains("bindings"));
+    // a step that holds too many solutions
+    try {
+        SpEngine::json_within(query, true, null, null, SpLimits::of(60, 3));
+        Assert::isTrue(false);
+    } catch (e) {
+        Assert::isTrue("${e}".contains("execution: limit exceeded"));
+        Assert::isTrue("${e}".contains("TRIPLESTORE_SOLUTIONS_MAX"));
+    }
+    // a query whose time is over
+    var late = SpLimits { deadline: time::now() - duration::new(1, DurationUnit::seconds), rows_max: 0, ticks: 0, wanted: 0, cut: false, first: null, rights: null, value_max: 0, blank: 0, mark: "", made_max: 0, made: 0, live: 0, read_share: 0, read_made: 0, peak: 0, now: null, nonce: null, text_max: 0, answer_max: 0, clock: Clock::until(null) };
+    try {
+        SpEngine::json_within(query, true, null, null, late);
+        Assert::isTrue(false);
+    } catch (e) {
+        Assert::isTrue("${e}".contains("execution: deadline exceeded"));
+    }
+    // the settings have defaults when the environment says nothing
+    Assert::equals(SpLimits::setting("TRIPLESTORE_MISSING", 42), 42);
+    Assert::equals(SpLimits::words_max(), 100000);
+    Assert::isTrue(SpLimits::read().rows_max == 5000000);
+}
+
+/// The whole numbers from 1 to `n`, as the rows of a VALUES.
+fn engine_numbers(n: int): String {
+    var b = Buffer {};
+    for (var i = 1; i <= n; i++) {
+        b.add(" ${i}");
+    }
+    return b.toString();
+}
+
+/// True when the query is stopped for `reason`, in less than `seconds`.
+fn engine_stopped(query: String, limits: SpLimits, reason: String, seconds: int): bool {
+    var started = time::now();
+    try {
+        SpEngine::json_within(query, true, null, null, limits);
+    } catch (e) {
+        return "${e}".contains(reason) && (time::now() - started).to(DurationUnit::seconds) < seconds;
+    }
+    return false;
+}
+
+@test
+fn test_the_ceiling_on_solutions_holds_inside_a_step() {
+    // the ceiling is read inside a step, not only when the next step begins: a join never holds millions of solutions under a ceiling of 1,000
+    engine_data();
+    var rows = engine_numbers(200);
+    var product = "SELECT * { VALUES ?a {${rows} } VALUES ?b {${rows} } VALUES ?c {${rows} } }";
+    Assert::isTrue(engine_stopped(product, SpLimits::of(600, 1000), "execution: limit exceeded", 20));
+    var union = "SELECT * { VALUES ?a {${rows} } { VALUES ?b {${rows} } } UNION { VALUES ?c {${rows} } } }";
+    Assert::isTrue(engine_stopped(union, SpLimits::of(600, 1000), "execution: limit exceeded", 20));
+    var subquery = "SELECT * { VALUES ?a {${rows} } { SELECT ?b { VALUES ?b {${rows} } } } { SELECT ?c { VALUES ?c {${rows} } } } }";
+    Assert::isTrue(engine_stopped(subquery, SpLimits::of(600, 1000), "execution: limit exceeded", 20));
+    // under the ceiling, the same shapes answer
+    var small = engine_numbers(5);
+    Assert::isTrue(SpEngine::json_within("SELECT * { VALUES ?a {${small} } VALUES ?b {${small} } }", true, null, null, SpLimits::of(600, 1000)).contains("bindings"));
+}
+
+/// A deadline alone, without a memory budget: to test the clock on products that would exceed the budget first.
+fn engine_clock_only(seconds: int): SpLimits {
+    var limits = SpLimits::of(seconds, 0);
+    limits.made_max = 0;
+    return limits;
+}
+
+@test
+fn test_the_time_limit_holds_inside_a_step() {
+    // the clock is read inside a step, not only between two steps
+    engine_data();
+    var rows = engine_numbers(300);
+    var product = "SELECT (COUNT(*) AS ?n) { VALUES ?a {${rows} } VALUES ?b {${rows} } VALUES ?c {${rows} } }";
+    Assert::isTrue(engine_stopped(product, engine_clock_only(1), "execution: deadline exceeded", 20));
+    var many = engine_numbers(3000);
+    var minus = "SELECT (COUNT(*) AS ?n) { VALUES ?a {${many} } MINUS { VALUES ?b {${many} } } }";
+    Assert::isTrue(engine_stopped(minus, SpLimits::of(1, 0), "execution: deadline exceeded", 20));
+    var filtered = "SELECT (COUNT(*) AS ?n) { VALUES ?a {${many} } VALUES ?b {${many} } FILTER(?a + ?b < 0) }";
+    Assert::isTrue(engine_stopped(filtered, engine_clock_only(1), "execution: deadline exceeded", 20));
+}
+
+/// `text` written `times` times.
+fn engine_repeated(text: String, times: int): String {
+    var b = Buffer {};
+    for (var i = 0; i < times; i++) {
+        b.add(text);
+    }
+    return b.toString();
+}
+
+@test
+fn test_groups_nested_deep_are_answered() {
+    // ten nested groups are answered: GreyCat allows only a handful of `for … in` open at once, so the engine does not
+    // keep one open per group (otherwise "too many nested iterators")
+    engine_data();
+    var limits = SpLimits::of(60, 0);
+    var flat = SpEngine::json_within("SELECT * { ?s ?p ?o }", true, null, null, limits);
+    // (a hundred levels: under the ceiling `SpParser::DEPTH_MAX`, which stack_depth_test.gcl asserts)
+    var open = engine_repeated("{ ", 100);
+    var close = engine_repeated("} ", 100);
+    Assert::equals(SpEngine::json_within("SELECT * ${open} ?s ?p ?o ${close}", true, null, null, limits), flat);
+    Assert::equals(SpEngine::json_within("SELECT * { ${open} ?s ?p ?o ${close} }", true, null, null, limits), flat);
+    var optional = SpEngine::json_within("SELECT * { ?s ?p ?o OPTIONAL { ?s ?q ?r } }", true, null, null, limits);
+    Assert::equals(SpEngine::json_within("SELECT * { ?s ?p ?o OPTIONAL ${open} ?s ?q ?r ${close} }", true, null, null, limits), optional);
+    // unions, filters with EXISTS and subqueries, one inside the other
+    var levels = 12;
+    var exists = "SELECT * { ?s ?p ?o ${engine_repeated("FILTER EXISTS { ?s ?p ?o ", levels)} ${engine_repeated("} ", levels)} }";
+    Assert::equals(SpEngine::json_within(exists, true, null, null, limits), flat);
+    var unions = "SELECT * { ${engine_repeated("{ ", levels)} ?s ?p ?o ${engine_repeated("} UNION { ?s <urn:absent> ?o } ", levels)} }";
+    Assert::equals(SpEngine::json_within(unions, true, null, null, limits), flat);
+    var subqueries = "SELECT * { ${engine_repeated("{ SELECT * { ", levels)} ?s ?p ?o ${engine_repeated("} } ", levels)} }";
+    Assert::equals(SpEngine::json_within(subqueries, true, null, null, limits), flat);
+    // an expression nested deep, and a path nested deep
+    var sum = "SELECT * { ?s ?p ?o FILTER(${engine_repeated("(", 60)}1${engine_repeated(" + 0)", 60)} = 1) }";
+    Assert::equals(SpEngine::json_within(sum, true, null, null, limits), flat);
+    // (a path of stars inside stars costs more at each level: three are enough here, the time limit stops the rest)
+    var path = "ASK { ?s ${engine_repeated("(", 12)}<urn:absent>${engine_repeated(")", 12)} ?o }";
+    Assert::isTrue(SpEngine::json_within(path, true, null, null, limits).contains("boolean"));
+    var stars = "ASK { ?s ${engine_repeated("(", 3)}<urn:absent>${engine_repeated(")*", 3)} ?o }";
+    Assert::isTrue(SpEngine::json_within(stars, true, null, null, limits).contains("boolean"));
+    Assert::isTrue(engine_stopped("ASK { ?s ${engine_repeated("(", 30)}<urn:absent>${engine_repeated(")*", 30)} ?o }", SpLimits::of(1, 0), "execution: deadline exceeded", 20));
+}
+
+@test
+fn test_what_is_bound_outside_a_graph_block_is_not_in_scope_inside() {
+    // a FILTER inside GRAPH { … } does not see the variables of the outer group
+    engine_data();
+    Assert::equals(column("SELECT ?s { ?s <e:capital> ?c GRAPH <e:g> { ?x <e:label> ?l FILTER(!BOUND(?s)) } }", "s", false), ["e:France"]);
+    Assert::equals(column("SELECT ?s { ?s <e:capital> ?c GRAPH ?g { ?x <e:label> ?l FILTER(!BOUND(?c)) } }", "s", false), ["e:France"]);
+    // triple patterns alone are still joined on what they share
+    Assert::equals(column("SELECT ?l { ?s <e:country> <e:France> GRAPH <e:g> { ?s <e:label> ?l } }", "l", true), ["Lyon"]);
+    // an OPTIONAL inside is evaluated inside, then joined
+    Assert::equals(column("SELECT ?x { ?s <e:capital> ?c GRAPH <e:g> { ?x <e:country> <e:France> OPTIONAL { ?x <e:label> ?l } } }", "x", false), ["e:Lyon"]);
+}
+
+@test
+fn test_group_by_between_brackets_and_under_a_construct() {
+    engine_data();
+    // `GROUP BY (?x)` binds ?x
+    Assert::equals(column("SELECT ?x (COUNT(*) AS ?n) { ?s <e:country> ?x } GROUP BY (?x)", "x", false), ["e:France"]);
+    Assert::equals(column("SELECT ?x (COUNT(*) AS ?n) { ?s <e:country> ?x } GROUP BY (?x)", "n", false), ["2"]);
+    // CONSTRUCT follows GROUP BY and HAVING
+    var none = SpEngine::json("CONSTRUCT { ?c <e:has> <e:city> } WHERE { ?s <e:country> ?c } GROUP BY ?c HAVING (COUNT(?s) > 5)", false, null, null);
+    Assert::equals(none.trim(), "");
+    var some = SpEngine::json("CONSTRUCT { ?c <e:has> <e:city> } WHERE { ?s <e:country> ?c } GROUP BY ?c HAVING (COUNT(?s) > 1)", false, null, null);
+    Assert::equals(some.trim(), "<e:France> <e:has> <e:city> .");
+    var plain = SpEngine::json("CONSTRUCT { ?s <e:in> ?c } WHERE { ?s <e:country> ?c }", false, null, null);
+    Assert::isTrue(plain.contains("<e:Nantes> <e:in> <e:France> .") && plain.contains("<e:Paris> <e:in> <e:France> ."));
+}
+
+@test
+fn test_a_triple_held_by_several_graphs_counts_once_in_their_union() {
+    // the default graph as the union of every graph is one graph, not a list of graphs
+    engine_data();
+    ingest("<e:h>", ["<e:Lyon> <e:country> <e:France> .", "<e:Lyon> <e:pop> \"522000\"^^<http://www.w3.org/2001/XMLSchema#integer> ."]);
+    Assert::equals(column("SELECT (COUNT(*) AS ?n) { <e:Lyon> <e:country> ?c }", "n", true), ["1"]);
+    Assert::equals(column("SELECT ?c { <e:Lyon> <e:country> ?c }", "c", true), ["e:France"]);
+    Assert::equals(column("SELECT (COUNT(*) AS ?n) { <e:Lyon> ?p ?o }", "n", true), ["3"]);
+    // each graph still holds its own copy
+    Assert::equals(column("SELECT (COUNT(*) AS ?n) { GRAPH ?g { <e:Lyon> <e:country> ?c } }", "n", true), ["2"]);
+    drop_graph("<e:h>");
+}
+
+@test
+fn test_exists_binds_its_solution_in_nested_groups_too() {
+    // inside EXISTS, a nested group or a branch of UNION sees what the tested solution binds
+    engine_data();
+    Assert::equals(column("SELECT ?s { ?s <e:pop> ?p FILTER EXISTS { { ?s <e:label> ?l FILTER(?p > 200000) } } }", "s", false), ["e:Nantes", "e:Paris"]);
+    Assert::equals(column("SELECT ?s { ?s <e:pop> ?p FILTER EXISTS { { ?s <e:label> ?l FILTER(?p > 1000000) } UNION { ?s <e:capital> ?c } } }", "s", false), ["e:Paris"]);
+    Assert::equals(column("SELECT ?s { ?s <e:pop> ?p FILTER NOT EXISTS { { ?s <e:label> ?l FILTER(?p > 1000000) } } }", "s", false), ["e:Nantes", "e:Brest"]);
+    Assert::equals(column("SELECT ?s { ?s <e:pop> ?p FILTER EXISTS { ?s <e:label> ?l OPTIONAL { ?s <e:country> ?c FILTER(?p > 1000000) } FILTER(BOUND(?c)) } }", "s", false), ["e:Paris"]);
+    // one EXISTS inside another: both solutions are bound inside
+    Assert::equals(column("SELECT ?s { ?s <e:pop> ?p FILTER EXISTS { ?s <e:country> ?c FILTER EXISTS { { ?c <e:capital> ?k FILTER(?p > 1000000) } } } }", "s", false), ["e:Paris"]);
+    // outside EXISTS nothing changes: a nested group does not see the outer variables
+    Assert::equals(column("SELECT ?s { ?s <e:pop> ?p { ?s <e:label> ?l FILTER(BOUND(?p)) } }", "s", false).size(), 0);
+}
+
+@test
+fn test_a_query_of_one_pattern_reads_no_more_than_its_limit() {
+    // reading every match before cutting, `?s a <City> LIMIT 100` would read every city of DBpedia, and a worker of
+    // GreyCat would run out of cache
+    engine_data();
+    var query = "SELECT ?s { ?s <e:pop> ?n } LIMIT 1";
+    Assert::equals(column(query, "s", false).size(), 1);
+    // a step may hold one solution only: reading the three matches would be refused
+    Assert::isTrue(SpEngine::json_within(query, false, null, null, SpLimits::of(60, 1)).contains("bindings"));
+    Assert::isTrue(engine_stopped("SELECT ?s { ?s <e:pop> ?n } LIMIT 3", SpLimits::of(60, 1), "execution: limit exceeded", 20));
+    // the same under GRAPH, with a graph named or not: without the limit of a step, a search by one common word under
+    // GRAPH and LIMIT 20 would read every subject that holds the word
+    Assert::isTrue(SpEngine::json_within("SELECT ?s { GRAPH <urn:graph:default> { ?s <e:pop> ?n } } LIMIT 1", true, null, null, SpLimits::of(60, 1)).contains("bindings"));
+    Assert::isTrue(SpEngine::json_within("SELECT ?s { GRAPH <e:g> { ?s ?p ?o } } LIMIT 1", true, null, null, SpLimits::of(60, 1)).contains("\"s\":{"));
+    Assert::equals(column("SELECT ?s { GRAPH ?g { ?s ?p ?o } } LIMIT 2", "s", true).size(), 2);
+    // OFFSET counts in what is read, and the answers are those of the whole reading
+    var all = column("SELECT ?s { ?s <e:pop> ?n }", "s", false);
+    Assert::equals(all.size(), 3);
+    var second = column("SELECT ?s { ?s <e:pop> ?n } OFFSET 1 LIMIT 1", "s", false);
+    Assert::equals(second.size(), 1);
+    Assert::equals(second[0], all[1]);
+    Assert::equals(column("SELECT ?s { ?s <e:pop> ?n } LIMIT 10", "s", false), all);
+    // what needs every solution still reads them all: a sort, DISTINCT, an aggregate
+    Assert::equals(column("SELECT ?s { ?s <e:pop> ?n } ORDER BY DESC(?n) LIMIT 1", "s", false), ["e:Paris"]);
+    Assert::equals(column("SELECT DISTINCT ?c { ?s <e:country> ?c } LIMIT 1", "c", false), ["e:France"]);
+    Assert::equals(column("SELECT (COUNT(*) AS ?k) { ?s <e:pop> ?n } LIMIT 1", "k", false), ["3"]);
+    // a second pattern: the join reads the first pattern the engine chooses only as far as it needs to (engine_join_limit_test.gcl)
+    Assert::equals(column("SELECT ?s { ?s <e:pop> ?n . ?s <e:label> ?l FILTER(LANG(?l) = \"br\") } LIMIT 1", "s", false), ["e:Nantes"]);
+    // in the union of several graphs, a triple held twice still counts once
+    ingest("<e:h>", ["<e:Brest> <e:pop> \"140000\"^^<http://www.w3.org/2001/XMLSchema#integer> ."]);
+    Assert::equals(column("SELECT ?s { ?s <e:pop> ?n } LIMIT 10", "s", true).size(), 3);
+    drop_graph("<e:h>");
+}
+
+/// The values of one variable in the answer a token gets.
+fn column_for(query: String, variable: String, readable: Array<String>?, closed: Array<String>?, visible: Array<String>?, hidden: Array<String>?): Array<String> {
+    var json = query_within(query, true, null, null, readable, closed, visible, hidden, 0, 0, false);
+    var out = Array<String> {};
+    var key = "\"${variable}\":{";
+    var i = json.indexOfStringFrom(key, json.indexOfString("\"bindings\""));
+    while (i >= 0) {
+        var value = json.indexOfStringFrom("\"value\":\"", i) + 9;
+        out.add(json.slice(value, json.indexOfFrom('"', value)));
+        i = json.indexOfStringFrom(key, value);
+    }
+    out.sort(SortOrder::asc);
+    return out;
+}
+
+fn refused_for(query: String, hidden: Array<String>?): bool {
+    try {
+        query_within(query, true, null, null, null, null, null, hidden, 0, 0, false);
+    } catch (e) {
+        return "${e}".contains("execution: permission denied");
+    }
+    return false;
+}
+
+@test
+fn test_the_rights_of_a_token_are_applied_where_the_engine_reads() {
+    // the rights of a token apply to the engine written in GCL too
+    engine_data();
+    var everything = "SELECT ?s { ?s <e:country> <e:France> }";
+    Assert::equals(column_for(everything, "s", null, null, null, null), ["e:Lyon", "e:Nantes", "e:Paris"]);
+    // a graph the token does not open is empty for its holder, in the union as under GRAPH
+    Assert::equals(column_for(everything, "s", ["default"], null, null, null), ["e:Nantes", "e:Paris"]);
+    Assert::equals(column_for(everything, "s", ["e:g"], null, null, null), ["e:Lyon"]);
+    Assert::equals(column_for(everything, "s", null, ["e:g"], null, null), ["e:Nantes", "e:Paris"]);
+    Assert::equals(column_for("SELECT ?g { GRAPH ?g { ?s ?p ?o } }", "g", null, ["e:g"], null, null).size(), 0);
+    Assert::equals(column_for("SELECT ?l { GRAPH <e:g> { ?s <e:label> ?l } }", "l", ["default"], null, null, null).size(), 0);
+    // a hidden predicate is seen by no pattern, bound or free, and by no computation over it
+    var hidden = Array<String> {};
+    hidden.add("<e:pop>");
+    Assert::equals(column_for("SELECT ?n { ?s <e:pop> ?n }", "n", null, null, null, hidden).size(), 0);
+    Assert::equals(column_for("SELECT ?p { <e:Nantes> ?p ?o }", "p", null, null, null, hidden), ["e:country", "e:label", "e:label"]);
+    Assert::equals(column_for("SELECT (COUNT(*) AS ?k) { <e:Brest> ?p ?o }", "k", null, null, null, hidden), ["0"]);
+    Assert::equals(column_for("SELECT ?s { ?s <e:label> ?l FILTER EXISTS { ?s <e:pop> ?n } }", "s", null, null, null, hidden).size(), 0);
+    Assert::equals(column_for("SELECT ?s { ?s <e:label>|<e:pop> ?v }", "s", null, null, null, hidden), ["e:Lyon", "e:Nantes", "e:Nantes", "e:Paris"]);
+    // a list of visible predicates hides every other one
+    var visible = Array<String> {};
+    visible.add("<e:label>");
+    Assert::equals(column_for("SELECT ?p { <e:Nantes> ?p ?o }", "p", null, null, visible, null), ["e:label", "e:label"]);
+    // the word index does not say which predicate holds a word: refused when predicates are hidden
+    Assert::isTrue(refused_for("SELECT ?s { ?s <urn:greycat:words> \"nantes\" }", hidden));
+    Assert::isFalse(refused_for("SELECT ?s { ?s <e:label> ?l }", hidden));
+    // DESCRIBE and CONSTRUCT read through the same entry point
+    var described = query_within("DESCRIBE <e:Nantes>", true, null, null, null, null, null, hidden, 0, 0, false);
+    Assert::isTrue(described.contains("<e:label>") && !described.contains("<e:pop>"));
+}
+
+@test
+fn test_a_token_lowers_the_limits_of_the_server_never_raises_them() {
+    engine_data();
+    var query = "SELECT * { ?s ?p ?o . ?s ?q ?r }";
+    Assert::isTrue(query_within(query, true, null, null, null, null, null, null, 0, 0, false).contains("bindings"));
+    var stopped = false;
+    try {
+        query_within(query, true, null, null, null, null, null, null, 0, 3, false);
+    } catch (e) {
+        stopped = "${e}".contains("execution: limit exceeded");
+    }
+    Assert::isTrue(stopped);
+    // a limit above that of the server changes nothing
+    Assert::isTrue(query_within(query, true, null, null, null, null, null, null, 100000, 900000000, false).contains("bindings"));
+}
+
+@test
+fn test_a_word_search_that_would_be_cut_is_refused() {
+    // past the ceiling the search is refused: the response is never cut silently, and a subject is never said not to hold the words
+    ingest("<w:cap>", ["<e:a> <e:label> \"pont de Nantes\"@fr .", "<e:b> <e:label> \"gare de Nantes\"@fr .", "<e:c> <e:label> \"port de Brest\"@fr ."]);
+    var g = Graph::by_name("<w:cap>")!!.resolve();
+    Assert::equals(SpEngine::words_found(g, "\"nantes\"", 2, SpLimits::of(60, 0)).size(), 2);
+    Assert::equals(SpEngine::words_found(g, "\"brest\"", 1, SpLimits::of(60, 0)).size(), 1);
+    var told = false;
+    try {
+        SpEngine::words_found(g, "\"nantes\"", 1, SpLimits::of(60, 0));
+    } catch (e) {
+        told = "${e}".contains("execution: limit exceeded") && "${e}".contains("TRIPLESTORE_WORD_SEARCH_SUBJECTS_MAX");
+    }
+    Assert::isTrue(told);
+    // a query that asks for one subject reads one, whatever the ceiling
+    Assert::equals(column("SELECT ?s { GRAPH <w:cap> { ?s <urn:greycat:words> \"nantes\" } } LIMIT 1", "s", true).size(), 1);
+    Assert::equals(column("SELECT ?s { GRAPH <w:cap> { ?s <urn:greycat:words> \"nantes\" } }", "s", true).size(), 2);
+    drop_graph("<w:cap>");
+}
+
+@test
+fn test_a_text_that_cannot_be_an_iri_does_not_become_one() {
+    // IRI() refuses a quote or a bracket, and the JSON of the answer stays whole
+    engine_data();
+    var json = SpEngine::json("SELECT (IRI(\"http://example.org/a\\\"b\") AS ?x) (IRI(\"http://example.org/a>b\") AS ?y) (IRI(\"http://example.org/a b\") AS ?z) (IRI(\"http://example.org/ok\") AS ?w) {}", false, null, null);
+    Assert::isFalse(json.contains("\"x\":{"));
+    Assert::isFalse(json.contains("\"y\":{"));
+    Assert::isFalse(json.contains("\"z\":{"));
+    Assert::isTrue(json.contains("\"w\":{\"type\":\"uri\",\"value\":\"http://example.org/ok\"}"));
+    Assert::equals(column("SELECT ?s { ?s <e:country> ?c FILTER(?c = IRI(\"e:France\")) }", "s", false).size(), 2);
+}
+
+@test
+fn test_functions_on_strings_read_the_text_not_its_escaping() {
+    // STRLEN("a\nb") is 3, and UCASE, SUBSTR or STRBEFORE give a JSON that reads
+    var q = "SELECT (STRLEN(\"a\\nb\") AS ?n) (UCASE(\"a\\nb\") AS ?u) (SUBSTR(\"a\\\"bc\", 2, 2) AS ?s) (STRBEFORE(\"x\\ty\", \"y\") AS ?b) (STRAFTER(\"x\\\\y\", \"x\") AS ?a) (CONTAINS(\"tab\\there\", \"\\t\") AS ?c) {}";
+    var json = SpEngine::json(q, false, null, null);
+    Assert::isTrue(json.contains("\"n\":{\"type\":\"literal\",\"value\":\"3\""));
+    Assert::isTrue(json.contains("\"u\":{\"type\":\"literal\",\"value\":\"A\\nB\"}"));
+    Assert::isTrue(json.contains("\"s\":{\"type\":\"literal\",\"value\":\"\\\"b\"}"));
+    Assert::isTrue(json.contains("\"b\":{\"type\":\"literal\",\"value\":\"x\\t\"}"));
+    Assert::isTrue(json.contains("\"a\":{\"type\":\"literal\",\"value\":\"\\\\y\"}"));
+    Assert::isTrue(json.contains("\"c\":{\"type\":\"literal\",\"value\":\"true\""));
+    // two strings are sorted by what they read: a tab comes before a letter, whatever its escaping
+    Assert::isTrue(SpEngine::compare("\"a\\tb\"", "\"aab\"")!! < 0);
+    Assert::isTrue(SpEngine::compare("\"a\\\"\"", "\"a\\\"\"")!! == 0);
+}
+
+@test
+fn test_numbers_keep_their_digits_and_their_written_form() {
+    // no number goes through a float
+    var json = SpEngine::json("SELECT (9007199254740993 = 9007199254740992 AS ?same) (9007199254740993 + 1 AS ?sum) (9007199254740993 > 9007199254740992 AS ?more) (4000000000000000000 * 4 AS ?over) (2000000000.5 + 1000000000.25 AS ?dec) (1.0e308 * 10 AS ?inf) (7 - 9 AS ?diff) (6 * 7 AS ?prod) {}", false, null, null);
+    Assert::isTrue(json.contains("\"same\":{\"type\":\"literal\",\"value\":\"false\""));
+    Assert::isTrue(json.contains("\"sum\":{\"type\":\"literal\",\"value\":\"9007199254740994\""));
+    Assert::isTrue(json.contains("\"more\":{\"type\":\"literal\",\"value\":\"true\""));
+    // An integer beyond 64 bits is computed on its digits: this product is exact. An integer of more than 40 digits
+    // stays an error (see `number_table_test.gcl`).
+    Assert::isTrue(json.contains("\"over\":{\"type\":\"literal\",\"value\":\"16000000000000000000\""));
+    Assert::isTrue(json.contains("\"dec\":{\"type\":\"literal\",\"value\":\"3000000000.75\""));
+    Assert::isTrue(json.contains("\"inf\":{\"type\":\"literal\",\"value\":\"INF\""));
+    Assert::isTrue(json.contains("\"diff\":{\"type\":\"literal\",\"value\":\"-2\""));
+    Assert::isTrue(json.contains("\"prod\":{\"type\":\"literal\",\"value\":\"42\""));
+}
+
+@test
+fn test_the_words_asked_for_may_be_written_after_the_pattern() {
+    // the word search answers when its VALUES are written after it
+    ingest("<w:order>", ["<e:a> <e:label> \"pont de Nantes\"@fr .", "<e:b> <e:label> \"port de Brest\"@fr ."]);
+    var before = column("SELECT ?s { GRAPH <w:order> { VALUES ?q { \"nantes\" \"brest\" } ?s <urn:greycat:words> ?q } }", "s", true);
+    var after = column("SELECT ?s { GRAPH <w:order> { ?s <urn:greycat:words> ?q VALUES ?q { \"nantes\" \"brest\" } } }", "s", true);
+    Assert::equals(before.size(), 2);
+    Assert::equals(after.size(), 2);
+    drop_graph("<w:order>");
+}
+
+fn parse_refused(query: String): bool {
+    try {
+        SpParser::parse(query);
+    } catch {
+        return true;
+    }
+    return false;
+}
+
+@test
+fn test_small_cases_of_blank_nodes_grammar_nan_and_dates() {
+    engine_data();
+    // the same text gives the same blank node within a solution
+    var nodes = SpEngine::json("SELECT (BNODE(\"x\") AS ?a) (BNODE(\"x\") AS ?b) (BNODE(\"y\") AS ?c) {}", false, null, null);
+    var a = nodes.slice(nodes.indexOfString("\"a\":"), nodes.indexOfString("\"b\":")).replace("\"a\":", "");
+    var b = nodes.slice(nodes.indexOfString("\"b\":"), nodes.indexOfString("\"c\":")).replace("\"b\":", "");
+    Assert::equals(a, b);
+    Assert::isFalse(nodes.slice(nodes.indexOfString("\"c\":"), nodes.size()).contains(a.slice(0, a.size() - 1)));
+    // `_:anon1` written in a template is not the `[]` next to it
+    var built = SpEngine::json("CONSTRUCT { _:anon1 <e:p> ?s . [] <e:q> ?s } WHERE { ?s <e:capital> ?c }", false, null, null);
+    var first = built.slice(0, built.indexOfString(" <e:p>"));
+    Assert::isFalse(built.contains("${first} <e:q>"));
+    // what the grammar does not allow is refused, what it allows is read
+    Assert::isTrue(parse_refused("SELECT (CONCAT(\"a\" \"b\") AS ?x) {}"));
+    Assert::isTrue(parse_refused("SELECT ?s { ?s <e:pop> ?n FILTER(?n IN (1 2)) }"));
+    Assert::isTrue(parse_refused("SELECT (STRLEN(\"a\", \"b\") AS ?x) {}"));
+    Assert::isTrue(parse_refused("SELECT ?s { ?s <e:pop> ?n } LIMIT 1 LIMIT 2"));
+    Assert::isFalse(parse_refused("SELECT ?s { ?s <e:pop> ?n } LIMIT 1 OFFSET 2"));
+    Assert::isFalse(parse_refused("SELECT (CONCAT(\"a\", \"b\", \"c\") AS ?x) (COALESCE(?u, 1) AS ?y) {}"));
+    Assert::isTrue(SpEngine::json("SELECT (TRUE AS ?x) (False AS ?y) {}", false, null, null).contains("\"x\":{\"type\":\"literal\",\"value\":\"true\""));
+    // NaN equals nothing, and two dates are ordered
+    Assert::isTrue(SpEngine::json("SELECT (\"NaN\"^^<http://www.w3.org/2001/XMLSchema#double> = \"NaN\"^^<http://www.w3.org/2001/XMLSchema#double> AS ?x) {}", false, null, null).contains("\"value\":\"false\""));
+    var dates = SpEngine::json("SELECT (\"2020-01-02\"^^<http://www.w3.org/2001/XMLSchema#date> < \"2021-01-01\"^^<http://www.w3.org/2001/XMLSchema#date> AS ?x) (\"2021-03-02\"^^<http://www.w3.org/2001/XMLSchema#date> < \"2021-01-01\"^^<http://www.w3.org/2001/XMLSchema#date> AS ?y) {}", false, null, null);
+    Assert::isTrue(dates.contains("\"x\":{\"type\":\"literal\",\"value\":\"true\"") && dates.contains("\"y\":{\"type\":\"literal\",\"value\":\"false\""));
+}
+
+@test
+fn test_a_token_that_forbids_the_word_search_is_kept_where_the_engine_reads() {
+    // a predicate computed while the query runs does not reach the word search
+    ingest("<w:no>", ["<e:a> <e:label> \"pont de Nantes\"@fr ."]);
+    Graph::by_name("<w:no>")!!.resolve();
+    var stopped = 0;
+    for (_, query in ["SELECT ?s { GRAPH <w:no> { ?s <urn:greycat:words> \"nantes\" } }", "SELECT ?s { GRAPH <w:no> { BIND(IRI(CONCAT(\"urn:greycat:\", \"words\")) AS ?p) ?s ?p \"nantes\" } }"]) {
+        try {
+            query_within(query, true, null, null, null, null, null, null, 0, 0, true);
+        } catch (e) {
+            if ("${e}".contains("execution: permission denied")) {
+                stopped = stopped + 1;
+            }
+        }
+    }
+    Assert::equals(stopped, 2);
+    // without the rule, the same token searches
+    Assert::isTrue(query_within("SELECT ?s { GRAPH <w:no> { ?s <urn:greycat:words> \"nantes\" } }", true, null, null, null, null, null, null, 0, 0, false).contains("e:a"));
+    drop_graph("<w:no>");
+}
+
+@test
+fn test_a_sum_of_decimals_is_exact() {
+    // summed as floats, 1.0 + 2.2 + 3.5 + 2.2 + 2.2 would give 11.100000000000001 (W3C test agg-sum-01)
+    var json = SpEngine::json("SELECT (SUM(?o) AS ?sum) (AVG(?o) AS ?avg) { VALUES ?o { 1.0 2.2 3.5 2.2 2.2 } }", false, null, null);
+    Assert::isTrue(json.contains("\"sum\":{\"type\":\"literal\",\"value\":\"11.1\""));
+    Assert::isTrue(json.contains("\"avg\":{\"type\":\"literal\",\"value\":\"2.22\""));
+    Assert::isTrue(SpEngine::json("SELECT (SUM(?o) AS ?sum) { VALUES ?o { 1 2.5 } }", false, null, null).contains("\"value\":\"3.5\""));
+}

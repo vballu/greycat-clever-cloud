@@ -1,0 +1,472 @@
+/// SPARQL engine written in GCL, third stage: the updates.
+///
+/// An update request is parsed by parser.gcl, then its operations are applied one after the other
+/// to the graphs, each one seeing what the previous ones did. The request is one GreyCat
+/// transaction: if an operation fails, nothing of the request is kept.
+
+/// The bytes an update writes or removes, and the most it may: what the bridge reserved for it on its client's write
+/// volume quota, passed with each call (`sparql_api::update_counted`). A triple counts its subject, its predicate and
+/// its object, as the bridge counts the changes it sends itself. Beyond that, the update throws: GreyCat rolls back
+/// everything it wrote, and nothing is kept.
+///
+/// Every operation of an update is counted whole before its first write. The refusal therefore comes before anything
+/// of the operation is written, and states the bytes the update needs up to the end of that operation
+/// (`this update needs N bytes`), and whether other operations that may write triples follow it (`MORE`; `CLEAR`,
+/// `DROP`, `CREATE` and `LOAD` write none, and do not count). When none follows, N is exact: the
+/// bridge reserves exactly that and runs the update once more. When some follow, N is only what the update needs so
+/// far: the bridge reserves the whole free rest of the client's quota for the second run.
+///
+/// A write of changes from the embedded Oxigraph architecture (`load_api::apply_within`, `follows` null) counts each
+/// triple as it reads it: its refusal states no figure, the bridge counted these bytes itself before sending.
+type SpWrites {
+    most: int;
+    written: int;
+    /// Whether operations follow the one being counted, for an update; null for a write of changes.
+    follows: bool?;
+
+    /// The start of the refusal, which the bridge recognises (`GREYCAT_WRITE_SPENT`), followed for an update by
+    /// `NEEDS`, the bytes the update needs, ` bytes`, and `MORE` when other operations follow: the bridge reads them
+    /// (`greycat_needs`).
+    static SPENT: String = "write quota exceeded";
+    static NEEDS: String = "this update needs ";
+    static MORE: String = " (other operations follow)";
+
+    /// Counts `bytes` bytes before writing them. Beyond the most permitted, the whole update is refused.
+    fn take(bytes: int) {
+        this.written = this.written + bytes;
+        if (this.written > this.most) {
+            if (this.follows == null) {
+                throw "execution: ${SpWrites::SPENT}: this write of changes goes beyond the ${this.most} bytes of triples the bridge counted for it on the client's write volume quota (BRIDGE_WRITE_MIB_PER_MINUTE). Nothing was written.";
+            }
+            var more = "";
+            if (this.follows!!) {
+                more = SpWrites::MORE;
+            }
+            throw "execution: ${SpWrites::SPENT}: ${SpWrites::NEEDS}${this.written} bytes${more}, more than the ${this.most} the bridge reserved for it on the client's write volume quota (BRIDGE_WRITE_MIB_PER_MINUTE). Nothing was written.";
+        }
+    }
+
+    /// The bytes of a triple.
+    static fn of(s: String, p: String, o: String): int {
+        return s.size() + p.size() + o.size();
+    }
+}
+
+abstract type SpUpdater {
+    /// What a triple written or removed costs, in clock steps: a write into the storage is worth dozens of small
+    /// computations. The clock is therefore read about every 128 writes.
+    /// A request stopped by the clock in the middle of its writes throws: GreyCat rolls back everything it wrote, as
+    /// for a refused permission.
+    static WRITE: int = 32;
+
+    /// The steps of a write, counted before it: `WRITE` for the triple, and one step per 256 bytes of its value.
+    /// The graph hashes a value and cuts it into words, a cost that follows the size of the value. At 32 steps each,
+    /// values of nearly a megabyte would pass for many seconds under a 1 s deadline.
+    static fn written(object: String): int {
+        return SpUpdater::WRITE + object.size() / SpLimits::BYTES_PER_STEP;
+    }
+
+    /// The graph a name stands for, created on first use.
+    static fn graph(name: String): Graph {
+        return Loader::graph(name);
+    }
+
+    /// The canonical name of the graph a quad goes to: its own, the one a solution binds, or `fallback`.
+    static fn graph_of(q: SpQuad, solution: Map<String, String>, fallback: String): String? {
+        var g = q.graph;
+        if (g == null) {
+            return fallback;
+        }
+        var name = SpEngine::bound(g, solution);
+        if (name == null || !name.startsWith("<")) {
+            return null;
+        }
+        return name;
+    }
+
+    /// One term of a template for a solution. A blank node of the template is a new blank node,
+    /// the same for the whole solution: `mark` and `number` make its label.
+    static fn term(t: SpTerm, solution: Map<String, String>, mark: String, number: int, blank: bool): String? {
+        var v = SpEngine::bound(t, solution);
+        if (v == null && blank && t.variable && t.value.startsWith(" ")) {
+            return SpEngine::template_node("${mark}s", number, t.value);
+        }
+        return v;
+    }
+
+    /// Refuses a write the token does not permit: into a graph it does not write, or of a predicate it does not see.
+    /// Without a token (`rights` null), everything is permitted. The refusal carries "permission denied": the bridge
+    /// answers 403.
+    static fn allowed(rights: SpRights?, graph: String, predicate: String?) {
+        if (rights == null) {
+            return;
+        }
+        if (!rights.writes(graph)) {
+            var name = graph;
+            if (graph == Graph::DEFAULT) {
+                name = "the default graph";
+            }
+            throw "execution: permission denied: this token does not write into ${name}";
+        }
+        if (predicate != null && !rights.shows(predicate)) {
+            throw "execution: permission denied: this token does not write the predicate ${predicate}";
+        }
+    }
+
+    /// Refuses to clear or drop a graph the token does not write, or whose predicates it does not all see: clearing
+    /// would also erase what it does not see.
+    static fn emptied(rights: SpRights?, graph: String) {
+        SpUpdater::allowed(rights, graph, null);
+        if (rights != null && rights.hides_predicates()) {
+            throw "execution: permission denied: this token does not see every predicate: it neither clears nor drops a graph";
+        }
+    }
+
+    /// True when the graph exists for the requester: a graph the token does not read does not exist for it.
+    static fn seen(rights: SpRights?, name: String): bool {
+        return (name == Graph::DEFAULT || SpUpdater::exists(name)) && (rights == null || rights.reads(name));
+    }
+
+    static fn exists(name: String): bool {
+        return Graph::held(name) != null;
+    }
+
+    /// The named graphs that exist.
+    static fn named(limits: SpLimits): Array<String> {
+        var out = Array<String> {};
+        for (_, n in graph_keys) {
+            limits.work(1);
+            SpUpdater::named_one(n, out);
+        }
+        for (_, n in Graph::others()) {
+            limits.work(1);
+            SpUpdater::named_one(n, out);
+        }
+        return out;
+    }
+
+    static fn named_one(n: node<Graph>, out: Array<String>) {
+        var name = n.resolve().name;
+        if (name != Graph::DEFAULT) {
+            out.add(name);
+        }
+    }
+
+    /// The graphs CLEAR or DROP acts on.
+    ///
+    /// With a token, NAMED and ALL only name the graphs it reads, and a graph it does not read does not exist.
+    /// Each graph returned is then checked for writing: a single one too many, and nothing is cleared.
+    static fn targets(op: SpOperation, rights: SpRights?, limits: SpLimits): Array<String> {
+        var target = op.target!!;
+        var out = Array<String> {};
+        if (target == "default") {
+            out.add(Graph::DEFAULT);
+        } else if (target == "named" || target == "all") {
+            for (_, name in SpUpdater::named(limits)) {
+                limits.work(1);
+                if (rights == null || rights.reads(name)) {
+                    out.add(name);
+                }
+            }
+            if (target == "all" && (rights == null || rights.reads(Graph::DEFAULT))) {
+                out.add(Graph::DEFAULT);
+            }
+        } else if (SpUpdater::seen(rights, target)) {
+            out.add(target);
+        } else if (!op.silent) {
+            // A fault of the request, not a failure: without "execution: ", the bridge answers 400 like the embedded
+            // Oxigraph architecture, not 500. The message stays the same for a graph the token closes.
+            throw "graph ${target} does not exist";
+        }
+        for (_, name in out) {
+            limits.work(1);
+            SpUpdater::emptied(rights, name);
+        }
+        return out;
+    }
+
+    /// Every triple of a graph.
+    static fn content(name: String, limits: SpLimits): Array<TripleRow> {
+        var out = Array<TripleRow> {};
+        var n = Graph::held(name);
+        if (n != null) {
+            SpEngine::read(n.resolve(), name, null, null, null, out, limits);
+        }
+        return out;
+    }
+
+    /// Applies one update request. `union`: outside GRAPH, a pattern reads every graph instead of
+    /// the graph `default`. `mark` makes the blank nodes written by this request its own.
+    static fn run(text: String, union: bool, mark: String, using: Array<String>?, using_named: Array<String>?) {
+        // one set of limits for the whole request
+        SpUpdater::run_within(text, union, mark, using, using_named, SpLimits::read());
+    }
+
+    /// The same, within given limits.
+    static fn run_within(text: String, union: bool, mark: String, using: Array<String>?, using_named: Array<String>?, limits: SpLimits) {
+        SpUpdater::run_counted(text, union, mark, using, using_named, limits, null);
+    }
+
+    /// Counts `bytes` bytes written or removed against `writes`, when the update has a most permitted.
+    static fn count(writes: SpWrites?, bytes: int) {
+        if (writes != null) {
+            writes.take(bytes);
+        }
+    }
+
+    /// True for an operation that may count the bytes of triples it writes or removes: every kind but `CLEAR`, `DROP`,
+    /// `CREATE` and `LOAD`, which write none.
+    static fn counts_bytes(kind: String): bool {
+        return kind != "clear" && kind != "drop" && kind != "create" && kind != "load";
+    }
+
+    /// The bytes of a list of triples.
+    static fn rows_bytes(rows: Array<TripleRow>): int {
+        var total = 0;
+        // counted: each row was counted when it was built (`limits.spend`) or read (`SpEngine::read`)
+        for (_, r in rows) {
+            total = total + SpWrites::of(r.s, r.p, r.o);
+        }
+        return total;
+    }
+
+    /// The same, counting against `writes` the bytes of the triples written or removed, before writing them: beyond
+    /// its most permitted, the whole request is refused. An operation whose triples are all known in advance
+    /// (`INSERT … WHERE`, `DELETE … WHERE`, `COPY`, `ADD`, `MOVE`) is counted whole before its first write.
+    static fn run_counted(text: String, union: bool, mark: String, using: Array<String>?, using_named: Array<String>?, limits: SpLimits, writes: SpWrites?) {
+        // the nodes that `BNODE("text")` makes in this request carry its mark, like those of its templates
+        limits.mark = SpLimits::marked(mark);
+        SpUpdater::apply_counted(SpParser::parse_update_within(text, limits), union, using, using_named, limits, writes);
+    }
+
+    /// Applies the operations of an update already parsed under `limits` (`SpParser::parse_update_within`), as
+    /// `run_counted` does, with the mark of the request in `limits.mark`. The coverage check calls it on its own, to
+    /// tell the clock readings of the parsing from those of the writes without parsing the text twice.
+    static fn apply_counted(ops: Array<SpOperation>, union: bool, using: Array<String>?, using_named: Array<String>?, limits: SpLimits, writes: SpWrites?) {
+        // The rights of a token, when there is one: what is read is already read under them (`SpEngine::read`), what
+        // is written is checked here, operation by operation, before writing anything of the operation. A refusal
+        // throws: the whole request is rolled back by the GreyCat transaction.
+        var rights = limits.rights;
+        // The last operation that can count bytes. `CLEAR`, `DROP`, `CREATE` and `LOAD` write no triple: a refusal
+        // followed only by them says that nothing follows, and the second run reserves exactly what the update needs
+        // instead of the whole free rest of the client's quota, which would hold back its other writes for nothing.
+        var last_counting = -1;
+        for (number, op in ops) {
+            limits.work(1);
+            if (SpUpdater::counts_bytes(op.kind)) {
+                last_counting = number;
+            }
+        }
+        for (number, op in ops) {
+            limits.work(1);
+            if (writes != null) {
+                // a refusal on this operation says whether others that count bytes follow it (`SpWrites::MORE`)
+                writes.follows = number < last_counting;
+            }
+            if ((using != null || using_named != null) && op.kind == "modify") {
+                // the protocol chose the dataset: the request cannot choose another
+                if (op.with != null || op.using.size() > 0 || op.using_named.size() > 0) {
+                    throw "the dataset is chosen both by the protocol and by USING or WITH";
+                }
+                op.using = SpEngine::graph_names(using);
+                op.using_named = SpEngine::graph_names(using_named);
+            }
+            var prefix = "${limits.mark}x${limits.fresh()}o${number}";
+            if (op.kind == "insert_data" || op.kind == "delete_data") {
+                var written = op.insert;
+                if (op.kind == "delete_data") {
+                    written = op.delete;
+                }
+                for (_, q in written) {
+                    limits.work(1);
+                    SpUpdater::allowed(rights, SpUpdater::graph_of(q, Map<String, String> {}, Graph::DEFAULT)!!, q.triple.p.value);
+                }
+            }
+            // The writes of an operation share a cache of the current subject and a batch of removals: the lists of a
+            // heavily loaded subject are read once per operation, not once per triple. The model reads the request's
+            // clock during these reads (`limits.timer()`).
+            var cache = SubjectCache::new();
+            var batch = Removals::new();
+            if (op.kind == "insert_data") {
+                // the bytes and the memory of everything the operation writes are counted before its first write,
+                // graphs created included; the work of each write is counted at the write, as for `modify`
+                var rows = Array<TripleRow> {};
+                for (_, q in op.insert) {
+                    var name = SpUpdater::graph_of(q, Map<String, String> {}, Graph::DEFAULT)!!;
+                    var t = q.triple;
+                    var none = Map<String, String> {};
+                    var object = SpUpdater::term(t.o, none, prefix, 0, true)!!;
+                    var subject = SpUpdater::term(t.s, none, prefix, 0, true)!!;
+                    limits.work(1);
+                    rows.add(TripleRow { g: name, s: subject, p: t.p.value, o: object });
+                    limits.spend(SpLimits::ROW + subject.size() + t.p.value.size() + object.size());
+                }
+                SpUpdater::count(writes, SpUpdater::rows_bytes(rows));
+                // each write counts its steps just before it (`SpUpdater::written`): the clock is read about every 128
+                // writes. Counted all at once beforehand, 9,000 writes would run without reading it
+                for (_, r in rows) {
+                    limits.work(SpUpdater::written(r.o));
+                    SpUpdater::graph(r.g).add_within(r.s, r.p, r.o, cache, limits.timer());
+                }
+            } else if (op.kind == "delete_data") {
+                // the bytes and the memory of everything the operation removes are counted before its first removal;
+                // the work of each removal is counted at the removal
+                var rows = Array<TripleRow> {};
+                for (_, q in op.delete) {
+                    var name = SpUpdater::graph_of(q, Map<String, String> {}, Graph::DEFAULT)!!;
+                    limits.work(1);
+                    if (Graph::held(name) != null) {
+                        rows.add(TripleRow { g: name, s: q.triple.s.value, p: q.triple.p.value, o: q.triple.o.value });
+                        limits.spend(SpLimits::ROW + q.triple.s.value.size() + q.triple.p.value.size() + q.triple.o.value.size());
+                    }
+                }
+                SpUpdater::count(writes, SpUpdater::rows_bytes(rows));
+                // each removal counts its steps just before it: the clock is read about every 128 removals
+                for (_, r in rows) {
+                    limits.work(SpUpdater::written(r.o));
+                    Graph::held(r.g)!!.resolve().remove_grouped(r.s, r.p, r.o, batch, limits.timer());
+                }
+                batch.flush(limits.timer());
+            } else if (op.kind == "modify") {
+                // the pattern is read where WITH and USING say; a template without GRAPH writes to the graph of WITH
+                var home = op.with ?? Graph::DEFAULT;
+                var ctx = SpContext { graph: null, union: union, defaults: null, named: null, limits: limits, outer: null };
+                if (op.using.size() > 0 || op.using_named.size() > 0) {
+                    ctx = SpContext { graph: null, union: false, defaults: op.using, named: op.using_named, limits: limits, outer: null };
+                } else if (op.with != null) {
+                    var only = Array<String> {};
+                    only.add(home);
+                    ctx = SpContext { graph: null, union: false, defaults: only, named: null, limits: limits, outer: null };
+                }
+                var start = Array<Map<String, String>> {};
+                start.add(Map<String, String> {});
+                var solutions = SpEngine::eval(op.pattern!!, start, ctx);
+                // everything is computed on the state before the operation, then applied: deletions first
+                var removed = Array<TripleRow> {};
+                var added = Array<TripleRow> {};
+                for (i, solution in solutions) {
+                    limits.work(1);
+                    for (_, q in op.delete) {
+                        limits.work(1);
+                        var name = SpUpdater::graph_of(q, solution, home);
+                        var s = SpUpdater::term(q.triple.s, solution, prefix, i, false);
+                        var p = SpUpdater::term(q.triple.p, solution, prefix, i, false);
+                        var o = SpUpdater::term(q.triple.o, solution, prefix, i, false);
+                        if (name != null && s != null && p != null && o != null && !s.startsWith("\"") && p.startsWith("<")) {
+                            removed.add(TripleRow { g: name, s: s, p: p, o: o });
+                            // template × solutions: counted as the solutions of a step, and in what is built
+                            limits.step(removed.size());
+                            limits.spend(SpLimits::ROW + s.size() + p.size() + o.size());
+                        }
+                    }
+                    for (_, q in op.insert) {
+                        limits.work(1);
+                        var name = SpUpdater::graph_of(q, solution, home);
+                        var s = SpUpdater::term(q.triple.s, solution, prefix, i, true);
+                        var p = SpUpdater::term(q.triple.p, solution, prefix, i, true);
+                        var o = SpUpdater::term(q.triple.o, solution, prefix, i, true);
+                        if (name != null && s != null && p != null && o != null && !s.startsWith("\"") && p.startsWith("<")) {
+                            added.add(TripleRow { g: name, s: s, p: p, o: o });
+                            limits.step(added.size());
+                            limits.spend(SpLimits::ROW + s.size() + p.size() + o.size());
+                        }
+                    }
+                }
+                for (_, r in removed) {
+                    limits.work(1);
+                    SpUpdater::allowed(rights, r.g, r.p);
+                }
+                for (_, r in added) {
+                    limits.work(1);
+                    SpUpdater::allowed(rights, r.g, r.p);
+                }
+                // everything the operation removes and writes is counted before its first write
+                SpUpdater::count(writes, SpUpdater::rows_bytes(removed) + SpUpdater::rows_bytes(added));
+                for (_, r in removed) {
+                    var n = Graph::held(r.g);
+                    limits.work(SpUpdater::written(r.o));
+                    if (n != null) {
+                        n.resolve().remove_grouped(r.s, r.p, r.o, batch, limits.timer());
+                    }
+                }
+                batch.flush(limits.timer());
+                for (_, r in added) {
+                    limits.work(SpUpdater::written(r.o));
+                    SpUpdater::graph(r.g).add_within(r.s, r.p, r.o, cache, limits.timer());
+                }
+            } else if (op.kind == "clear") {
+                for (_, name in SpUpdater::targets(op, rights, limits)) {
+                    limits.work(1);
+                    Graph::clear(name);
+                }
+            } else if (op.kind == "drop") {
+                for (_, name in SpUpdater::targets(op, rights, limits)) {
+                    limits.work(1);
+                    if (name == Graph::DEFAULT) {
+                        Graph::clear(name);
+                    } else {
+                        Graph::drop(name);
+                    }
+                }
+            } else if (op.kind == "create") {
+                // (checked first: the refusal does not tell whether the graph exists)
+                SpUpdater::allowed(rights, op.target!!, null);
+                if (SpUpdater::exists(op.target!!)) {
+                    if (!op.silent) {
+                        throw "graph ${op.target!!} already exists";
+                    }
+                } else {
+                    SpUpdater::graph(op.target!!);
+                }
+            } else if (op.kind == "load") {
+                SpUpdater::allowed(rights, op.target!!, null);
+                // GreyCat cannot fetch a document from an IRI
+                if (!op.silent) {
+                    throw "execution: LOAD is not supported by this engine: GreyCat cannot fetch ${op.destination!!}";
+                }
+            } else {
+                // ADD, MOVE and COPY
+                var source = op.target!!;
+                var destination = op.destination!!;
+                if (source == destination) {
+                    // The same graph as source and destination: nothing is done, whether the graph exists or not
+                    // (standard, 3.2.3 to 3.2.5; the embedded Oxigraph architecture does nothing either). Both
+                    // architectures say the same of `COPY`, `MOVE` and `ADD` from a missing graph, refused without
+                    // `SILENT`.
+                } else if (!SpUpdater::seen(rights, source)) {
+                    if (!op.silent) {
+                        throw "graph ${source} does not exist";
+                    }
+                } else if (source != destination) {
+                    // everything is checked before writing: the destination, which COPY and MOVE clear, and the source, which MOVE drops
+                    if (op.kind == "add") {
+                        SpUpdater::allowed(rights, destination, null);
+                    } else {
+                        SpUpdater::emptied(rights, destination);
+                    }
+                    if (op.kind == "move") {
+                        SpUpdater::emptied(rights, source);
+                    }
+                    var rows = SpUpdater::content(source, limits);
+                    // everything the operation copies is counted before clearing the destination and writing
+                    SpUpdater::count(writes, SpUpdater::rows_bytes(rows));
+                    if (op.kind != "add") {
+                        Graph::clear(destination);
+                    }
+                    var into = SpUpdater::graph(destination);
+                    for (_, r in rows) {
+                        limits.work(SpUpdater::written(r.o));
+                        into.add_within(r.s, r.p, r.o, cache, limits.timer());
+                    }
+                    if (op.kind == "move") {
+                        if (source == Graph::DEFAULT) {
+                            Graph::clear(source);
+                        } else {
+                            Graph::drop(source);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

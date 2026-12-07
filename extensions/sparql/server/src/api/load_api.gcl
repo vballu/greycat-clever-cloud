@@ -1,0 +1,1089 @@
+/// Loading and counting over HTTP.
+/// A graph is created on first use, with the default settings below unless `create_graph` set others.
+
+@volatile
+type IngestResult {
+    /// lines received, blank and comment lines included
+    lines: int;
+    /// triples that were not stored yet
+    added: int;
+    /// valid triples already stored
+    duplicates: int;
+    /// lines rejected by the N-Triples parser
+    errors: int;
+    /// first rejected lines, with the reason
+    samples: Array<String>;
+}
+
+@volatile
+type GraphStats {
+    resources: int;
+    triples: int;
+    /// triples whose object is a literal
+    values: int;
+    /// triples whose object is a resource
+    links: int;
+    link_threshold: int;
+    content_min: int;
+    /// exact, host_lowercase or folded
+    key_mode: String;
+    district_size: int;
+    /// incoming links queued, and written
+    pending: int;
+    tidied: int;
+    /// true during an initial load: incoming links are queued and nothing is tidied
+    loading: bool;
+    /// terms waiting to be moved into the main dictionary, and the size from which they are moved
+    /// even during an initial load
+    recent: int;
+    recent_max: int;
+    /// true when a search by predicate alone, or by literal alone, goes through its index;
+    /// false while a bulk load has not written the index: the search then reads every resource
+    predicates_indexed: bool;
+    values_indexed: bool;
+    /// true when every text value of the graph is in the word index, or in its queue (`words_waiting`)
+    words_indexed: bool;
+    /// text values written and not yet listed in the word index by the background indexing
+    words_waiting: int;
+    /// subjects an index still lists although they no longer match, since a triple was removed
+    ghosts: int;
+    /// true when the graph holds triples its sorted files do not, or lacks some: its counts are no longer theirs
+    edited: bool;
+    /// the number of the sorted set whose loader holds the graph, closed to one-by-one writes, 0 when it is not held
+    closed: int;
+}
+
+abstract type Loader {
+    /// Default settings of a graph created on first use: links always in a list of their own,
+    /// literals of 256 bytes or more in a node of their own.
+    static LINK_THRESHOLD: int = 0;
+    static CONTENT_MIN: int = 256;
+    /// Resources per district: what one tidying transaction rewrites at most.
+    static DISTRICT_SIZE: int = 2000000;
+    /// What `apply_within` says when it runs past its deadline. The bridge knows it by its first words, and answers 413.
+    static LATE: String = "write deadline passed: the write ran past the time left under the write lock of the bridge, and nothing of it was written";
+    /// How many lines `apply_within` reads between two readings of its clock.
+    static CLOCK_LINES: int = 64;
+    /// How many milliseconds a turn of the background tidying spends tidying districts of links, one per graph in turn
+    /// (`tidy_turn`). The turn comes back every 5 s, on a worker of the large class.
+    static TIDY_TURN_MS: int = 500;
+    /// How many milliseconds a turn of the background indexing spends listing queued values in the word index
+    /// (`index_words_turn`), by default: the setting `TRIPLESTORE_WORD_INDEX_TURN_MILLISECONDS`. The turn comes back every second, on
+    /// a worker of the large class.
+    static WORDS_TURN_MS: int = 250;
+
+    static fn graph(name: String): Graph {
+        return Graph::get_or_create(name, Loader::LINK_THRESHOLD, Loader::CONTENT_MIN, null, Loader::DISTRICT_SIZE).resolve();
+    }
+
+    /// The graph, for a write one triple at a time: refused at once, whole, while a loader holds the graph
+    /// (`Graph.writable`). Asked here and not line by line: the error of a line is only counted.
+    static fn written(name: String): Graph {
+        var g = Loader::graph(name);
+        g.writable();
+        return g;
+    }
+
+    /// The same for a change that creates nothing: null when the graph does not exist.
+    static fn written_if_any(name: String): Graph? {
+        var n = Graph::by_name(name);
+        if (n == null) {
+            return null;
+        }
+        var g = n.resolve();
+        g.writable();
+        return g;
+    }
+
+    static fn key_mode_name(mode: KeyMode?): String {
+        if (mode == KeyMode::host_lowercase) {
+            return "host_lowercase";
+        }
+        if (mode == KeyMode::folded) {
+            return "folded";
+        }
+        return "exact";
+    }
+
+    static fn empty(): IngestResult {
+        return IngestResult { lines: 0, added: 0, duplicates: 0, errors: 0, samples: Array<String> {} };
+    }
+
+    /// Parses one line and adds its triple to the graph, counting the outcome in `r`.
+    /// A blank node label is only valid inside its document: `scope` is added to the labels of one
+    /// document, so that two documents using the same label do not end up as one resource.
+    static fn scoped(term: String, scope: String?): String {
+        if (scope == null || !term.startsWith("_:")) {
+            return term;
+        }
+        return "_:${scope}${term.slice(2, term.size())}";
+    }
+
+    /// The places of the triples of N-Triples lines, grouped by subject, each subject where it first appears; blank and
+    /// comment lines are left out, a malformed line throws. The `SubjectCache` of `apply` holds
+    /// one subject. Lines written in the order received, going from one large subject to another, would read the whole
+    /// subject at each line: 2 000 lines on two subjects of 300 000 literals would read 600 million literals under the
+    /// write lock of the bridge. Grouped, each subject is read once per change, and its removals are taken off
+    /// together (`Removals`).
+    /// Only places are kept, not the triples: the caller reads each line again. Keeping the triples of a large change
+    /// would fill the cache of a worker.
+    /// Each triple read is counted against `writes`, when it is given, before any write of the change: beyond the most
+    /// permitted, the call is refused without writing anything of this change.
+    static fn by_subject(lines: Array<String>, clock: Clock?, writes: SpWrites?): Array<int> {
+        var groups = Map<String, int> {};
+        var firsts = Array<int> {};
+        var lasts = Array<int> {};
+        var next = Array<int> {};
+        var read = 0;
+        for (i, line in lines) {
+            read = Graph::late(clock, read, Loader::CLOCK_LINES);
+            next.add(-1);
+            var t = NTriples::parse_line(line);
+            if (t != null) {
+                SpUpdater::count(writes, SpWrites::of(t.subject, t.predicate, t.object));
+                var group = groups.get(t.subject) ?? -1;
+                if (group < 0) {
+                    groups.set(t.subject, firsts.size());
+                    firsts.add(i);
+                    lasts.add(i);
+                } else {
+                    next[lasts[group]] = i;
+                    lasts[group] = i;
+                }
+            }
+        }
+        var places = Array<int> {};
+        for (_, first in firsts) {
+            for (var i = first; i >= 0; i = next[i]) {
+                places.add(i);
+            }
+        }
+        return places;
+    }
+
+    static fn add_line(g: Graph, line: String, r: IngestResult, cache: SubjectCache, scope: String?) {
+        r.lines = r.lines + 1;
+        try {
+            var t = NTriples::parse_line(line);
+            if (t != null) {
+                if (g.add_cached(Loader::scoped(t.subject, scope), t.predicate, Loader::scoped(t.object, scope), cache)) {
+                    r.added = r.added + 1;
+                } else {
+                    r.duplicates = r.duplicates + 1;
+                }
+            }
+        } catch (ex) {
+            if (NTriples::too_long(ex.message)) {
+                // An IRI or a label beyond the IRI length ceiling refuses the whole call, nothing written: a line
+                // passed over would silently leave a load incomplete (`TRIPLESTORE_IRI_MAX_BYTES`).
+                throw ex.message!!;
+            }
+            r.errors = r.errors + 1;
+            if (r.samples.size() < 5) {
+                // the message alone: the whole error also carries the stack of the server
+                r.samples.add("${ex.message ?? "error"}: ${line}");
+            }
+        }
+    }
+
+    /// Imports one N-Triples file of the server into a graph.
+    static fn import_path(graph: String, path: String, scope: String?): IngestResult {
+        var r = Loader::empty();
+        var g = Loader::written(graph);
+        var cache = SubjectCache::new();
+        var reader = TextReader { path: path };
+        while (reader.can_read()) {
+            Loader::add_line(g, reader.read(), r, cache, scope);
+        }
+        return r;
+    }
+
+    /// Imports every .nt file of a directory, each into a graph named after the file.
+    static fn import_dir(path: String) {
+        for (_, f in File::ls(path, ".nt", true)) {
+            var r = Loader::import_path(f.name(), f.path, null);
+            info("${f.name()}: ${r.lines} lines, ${r.added} triples added, ${r.duplicates} duplicates, ${r.errors} rejected");
+        }
+    }
+}
+
+/// Creates a graph with its own settings. `link_threshold`: links kept inside a resource, per
+/// direction, before they move to a list of their own (0: always a list; `Resource::LINKS_INLINE` at most).
+/// `content_min`: length in bytes from which a literal lives in a node of its own (`Graph::VALUE_INLINE` at most).
+/// `key_mode`: how a term becomes the key of its
+/// resource, "exact" (the default, as RDF defines it), "host_lowercase" or "folded" (case and
+/// Unicode forms ignored). `district_size`: resources per district, null for the default.
+/// An existing graph keeps its settings.
+@expose
+@permission("load")
+fn create_graph(name: String, link_threshold: int, content_min: int, key_mode: String?, district_size: int?): GraphStats {
+    var mode = KeyMode::exact;
+    if (key_mode == "host_lowercase") {
+        mode = KeyMode::host_lowercase;
+    } else if (key_mode == "folded") {
+        mode = KeyMode::folded;
+    } else if (key_mode != null && key_mode != "exact") {
+        throw "key_mode is exact, host_lowercase or folded";
+    }
+    var size = district_size ?? Loader::DISTRICT_SIZE;
+    if (size < 1) {
+        throw "district_size is at least 1";
+    }
+    Graph::get_or_create(name, link_threshold, content_min, mode, size);
+    return stats(name)!!;
+}
+
+/// Starts an initial load of `graph`, created on first use: from now on the incoming links are
+/// queued and nothing is tidied, so that each block is rewritten once, at the end.
+/// Triples can be read from their subject at once; reading from the object waits for `end_load`.
+@expose
+@permission("load")
+fn begin_load(graph: String): GraphStats {
+    Loader::written(graph).loading = true;
+    return stats(graph)!!;
+}
+
+/// Ends the initial load of `graph`: the queued incoming links are written by the tidying task,
+/// district by district, and from now on they are written as they come.
+@expose
+@permission("load")
+fn end_load(graph: String): GraphStats {
+    Loader::written(graph).loading = false;
+    return stats(graph)!!;
+}
+
+/// Tidies one district of `graph` now, whatever its state. Returns how many incoming links were
+/// written, 0 when nothing waits. The tidying task does the same on its own for a graph that is not loading.
+@expose
+@permission("load")
+fn tidy(graph: String): int {
+    var n = Graph::by_name(graph);
+    if (n == null) {
+        return 0;
+    }
+    return n.resolve().tidy_next();
+}
+
+/// Sets the size from which the waiting dictionary of `graph` is tidied even during an initial load.
+@expose
+@permission("load")
+fn set_recent_max(graph: String, max: int): GraphStats {
+    if (max < 1) {
+        throw "recent_max is at least 1";
+    }
+    Loader::written(graph).recent_max = max;
+    return stats(graph)!!;
+}
+
+/// Moves one slice of waiting terms of `graph` into its main dictionary, if they must be moved now:
+/// the waiting dictionary is full, or the graph is not in an initial load. One transaction.
+/// Returns how many terms still have to be moved: a loader calls it between two batches until 0.
+@expose
+@permission("load")
+fn settle(graph: String): int {
+    var n = Graph::by_name(graph);
+    if (n == null) {
+        return 0;
+    }
+    var g = n.resolve();
+    if (g.must_settle()) {
+        g.settle(Graph::SETTLE_SLICE);
+    }
+    if (g.must_settle()) {
+        return g.recent_count();
+    }
+    return 0;
+}
+
+/// The last graph whose waiting terms the background tidying moved, and the last one whose district of links it
+/// tidied: the next turn starts after it (`work_turn`).
+var tidy_settled: node<String?>;
+var tidy_filed: node<String?>;
+
+/// What a turn of a background task did: how many graphs it read, how many it served, how many values it listed in the
+/// word index, and the last graph served (the one the next turn starts after).
+@volatile
+type WorkTurn {
+    read: int;
+    served: int;
+    listed: int;
+    last: String?;
+}
+
+/// The kinds of work of the background tasks, each with its table of the graphs that have some (graph.gcl).
+enum WorkKind {
+    /// waiting terms to move into the main dictionary (`settle_work`): one graph a turn
+    settle;
+    /// queued incoming links to write (`file_work`): one district per graph in turn, while the turn lasts
+    file;
+    /// text values to list in the word index (`words_work`): graph after graph, while the turn lasts
+    words;
+}
+
+/// One turn of a background task over the graphs that have work of `kind` (`settle_work`, `file_work`, `words_work`),
+/// a round robin: from the graph after `last` to the end of the table, then from its start up to `last`, each graph
+/// once at most. The table is read, never the list of all graphs: a storage of 200 000 graphs without work costs nothing
+/// here, where reading every graph at each turn, and again for each graph served, would cost them all.
+/// A graph found without work of this kind, or no longer stored, leaves the table at the end of the turn. A graph served
+/// stays until a later turn finds it without work: its write may still be under way.
+/// The turn starts after `last`, not at the first graph: otherwise an account that writes a link in each of 200 graphs
+/// every 2 s would keep 100 000 queued links of another graph untidied.
+fn work_turn(kind: WorkKind, last: String?, until: time): WorkTurn {
+    var gone = Array<node<Graph>> {};
+    var turn = work_scan(kind, last, until, gone);
+    work_drop(kind, gone);
+    return turn;
+}
+
+/// The table of the graphs that have work of `kind`.
+fn work_table(kind: WorkKind): nodeIndex<node<Graph>, bool> {
+    if (kind == WorkKind::file) {
+        return file_work;
+    } else if (kind == WorkKind::words) {
+        return words_work;
+    }
+    return settle_work;
+}
+
+/// Takes out of the table of `kind` the graphs a turn found without work (`work_scan`). A write of the same moment may
+/// have given one of them work and seen it still listed: the slow sweep puts it back (`Graph::sweep_work`).
+fn work_drop(kind: WorkKind, gone: Array<node<Graph>>) {
+    var table = work_table(kind);
+    for (_, n in gone) {
+        table.remove(n);
+    }
+}
+
+/// What `work_turn` does before taking graphs out of the table: serves the graphs, and adds to `gone` those it finds
+/// without work, or no longer stored.
+fn work_scan(kind: WorkKind, last: String?, until: time, gone: Array<node<Graph>>): WorkTurn {
+    var table = work_table(kind);
+    var turn = WorkTurn { read: 0, served: 0, listed: 0, last: null };
+    var from: node<Graph>? = null;
+    if (last != null) {
+        from = Graph::held(last);
+    }
+    var passed = from == null;
+    var stopped = false;
+    // bounded: one entry per graph with work, `Graph::graphs_max` at most
+    for (n, _ in table) {
+        if (!passed) {
+            if (n == from) {
+                passed = true;
+            }
+            continue;
+        }
+        if (work_serve(kind, n, turn, gone, until)) {
+            stopped = true;
+            break;
+        }
+    }
+    if (!stopped && from != null) {
+        // bounded: the same entries, up to the last graph served
+        for (n, _ in table) {
+            if (work_serve(kind, n, turn, gone, until) || n == from) {
+                break;
+            }
+        }
+    }
+    return turn;
+}
+
+/// Serves the graph of node `n` in a turn of `work_turn`. True when the turn stops there.
+fn work_serve(kind: WorkKind, n: node<Graph>, turn: WorkTurn, gone: Array<node<Graph>>, until: time): bool {
+    turn.read = turn.read + 1;
+    if (!Graph::still_held(n)) {
+        gone.add(n);
+        return false;
+    }
+    var g = n.resolve();
+    if (kind == WorkKind::settle) {
+        if (g.recent_count() == 0) {
+            gone.add(n);
+            return false;
+        }
+        if (!g.must_settle()) {
+            return false;
+        }
+        g.settle(Graph::SETTLE_SLICE);
+        turn.served = turn.served + 1;
+        turn.last = g.name;
+        // one graph a turn
+        return true;
+    }
+    if (kind == WorkKind::file) {
+        if (g.waiting() == 0) {
+            gone.add(n);
+            return false;
+        }
+        if (g.loading) {
+            return false;
+        }
+        g.tidy_next();
+    } else {
+        // a graph whose index does not follow the writes (`Graph.words_followed`) has nothing to list, ever
+        if (g.words_waiting() == 0 || !g.words_followed()) {
+            gone.add(n);
+            return false;
+        }
+        if (!g.indexes_in_background()) {
+            return false;
+        }
+        // the first graph of the turn lists one value at least, whatever the time: the queues always move
+        turn.listed = turn.listed + g.index_queued(until, turn.listed == 0);
+    }
+    turn.served = turn.served + 1;
+    turn.last = g.name;
+    return time::now() >= until;
+}
+
+/// One step of the tidying task, one transaction: a slice of waiting terms of a graph that must move some, and one
+/// district of a graph that is not loading and has queued links. Scheduled by `start_tidying`.
+/// Each turn does both. Tidying districts only when no graph has waiting terms would let a deposit of 40 000 graphs of
+/// one triple each take 40 000 turns of 5 s, about 55 hours during which no queue of incoming links is tidied, in any
+/// graph. Each of the two takes the graphs in turn, from the one after the graph of the previous turn (`work_turn`).
+/// The same transaction sweeps a page of graphs (`Graph::sweep_work`): a graph whose work a write left out of the
+/// tables of the background work is back in them within one pass of the sweep.
+fn tidy_step() {
+    tidy_turn(Loader::TIDY_TURN_MS);
+    Graph::sweep_work(Graph::SWEEP_PAGE);
+}
+
+/// A turn of `tidy_step`: a slice of waiting terms of one graph, then districts of queued links, one per graph in turn,
+/// while the turn has lasted less than `ms` milliseconds (always one at least). Returns how many graphs it read.
+/// With a single district per turn, an account that keeps links queued in G graphs would make the links of the others
+/// wait (G + 1) turns of 5 s: 200 graphs, 17 minutes.
+fn tidy_turn(ms: int): int {
+    var settled = work_turn(WorkKind::settle, tidy_settled.resolve(), time::now());
+    if (settled.served > 0) {
+        tidy_settled.set(settled.last);
+    }
+    var filed = work_turn(WorkKind::file, tidy_filed.resolve(), time::now() + duration::new(ms, DurationUnit::milliseconds));
+    if (filed.served > 0) {
+        tidy_filed.set(filed.last);
+    }
+    return settled.read + filed.read;
+}
+
+/// Schedules the tidying task and the background word indexing, on a worker of the large class. Called at server
+/// start; calling it again replaces the schedule.
+@expose
+@permission("admin")
+fn start_tidying() {
+    Scheduler::add(tidy_step, FixedPeriodicity { every: 5s }, PeriodicOptions { task_class: TaskClass::large });
+    Scheduler::add(index_words_step, FixedPeriodicity { every: 1s }, PeriodicOptions { task_class: TaskClass::large });
+}
+
+/// The last graph whose values the background indexing listed: the next turn starts after it.
+var words_indexed_last: node<String?>;
+
+/// One turn of the background word indexing, one transaction. Scheduled every second by `start_tidying`. Its
+/// budget is the setting `TRIPLESTORE_WORD_INDEX_TURN_MILLISECONDS` (`Loader::WORDS_TURN_MS` by default); 0 lists one value per turn.
+fn index_words_step() {
+    index_words_turn(SpLimits::setting("TRIPLESTORE_WORD_INDEX_TURN_MILLISECONDS", Loader::WORDS_TURN_MS));
+}
+
+/// A turn of `index_words_step`: the values that wait in the queues of the word index (`Graph.word_queue`) are
+/// listed, the oldest first, graph after graph in turn, while the turn has lasted less than `ms` milliseconds (one
+/// value at least). Returns how many values were listed.
+/// Nothing else bounds a turn: GreyCat 8.4 does not stop a periodic task at its `max_duration`. A turn goes beyond `ms`
+/// by the cutting of one value into words at most, which its write already did under its own deadline.
+/// A write puts a text value in the queue of its graph instead of writing its words: one entry whatever the number of
+/// words. The words are written here, out of the write lock of the bridge, a turn at a time: each turn is a small
+/// transaction, which GreyCat keeps in the cache of its worker. A turn that fails writes nothing: the values stay in
+/// their queue, and the next turn lists them. The queue lives in the storage: it outlives a restart.
+fn index_words_turn(ms: int): int {
+    return index_words_counted(ms).listed;
+}
+
+/// The same turn, with what it did: the graphs it read and the values it listed.
+fn index_words_counted(ms: int): WorkTurn {
+    var turn = work_turn(WorkKind::words, words_indexed_last.resolve(), time::now() + duration::new(ms, DurationUnit::milliseconds));
+    if (turn.served > 0) {
+        words_indexed_last.set(turn.last);
+    }
+    return turn;
+}
+
+/// Parses a batch of N-Triples lines and adds them to `graph`, created on first use.
+/// The batch is one transaction: it is stored entirely or not at all.
+@expose
+@permission("load")
+fn ingest(graph: String, lines: Array<String>): IngestResult {
+    var r = Loader::empty();
+    var g = Loader::written(graph);
+    var cache = SubjectCache::new();
+    for (_, line in lines) {
+        Loader::add_line(g, line, r, cache, null);
+    }
+    return r;
+}
+
+/// Imports an N-Triples file uploaded under `files/` (PUT /files/<user>/<path>) into `graph`.
+/// `path` is relative to `files/` and names a file under `files/automate/` (`Uploads::resolved`). The whole file is one transaction: upload a large file in slices
+/// of a few million lines, and call this function as a background task of the large class
+/// (`task: large` header). Uploading a file is much faster than sending the same lines as RPC arguments.
+@expose
+@permission("load")
+fn import_file(graph: String, path: String): IngestResult {
+    return Loader::import_path(graph, Uploads::resolved(path), null);
+}
+
+/// Same as `import_file`, for a file that is one document, or a slice of one: `scope` is added to
+/// its blank node labels, which are only valid inside their document. Give every slice of a
+/// document the same scope, and each document its own. `scope` is made of letters and digits.
+@expose
+@permission("load")
+fn import_document(graph: String, path: String, scope: String): IngestResult {
+    var file = Uploads::resolved(path);
+    // The scope enters the label of every blank node of the document after the strict reading of the line
+    // (`Loader::scoped`). It is therefore checked here: `a b` would store `_:a b…`, which the embedded Oxigraph
+    // architecture cannot read back.
+    if (scope.size() == 0 || !NTriples::alnum(scope)) {
+        throw "scope is made of ASCII letters and digits";
+    }
+    return Loader::import_path(graph, file, scope);
+}
+
+@volatile
+type RemoveResult {
+    lines: int;
+    removed: int;
+    /// triples that were not stored
+    absent: int;
+    errors: int;
+    samples: Array<String>;
+}
+
+/// Removes the triples given as N-Triples lines from `graph`. One transaction: all or nothing.
+/// A triple that is not stored is counted as absent; a malformed line as an error.
+@expose
+@permission("load")
+fn remove_triples(graph: String, lines: Array<String>): RemoveResult {
+    var r = RemoveResult { lines: 0, removed: 0, absent: 0, errors: 0, samples: Array<String> {} };
+    var n = Graph::by_name(graph);
+    Loader::written_if_any(graph);
+    for (_, line in lines) {
+        r.lines = r.lines + 1;
+        try {
+            var t = NTriples::parse_line(line);
+            if (t != null) {
+                if (n != null && n.resolve().remove(t.subject, t.predicate, t.object)) {
+                    r.removed = r.removed + 1;
+                } else {
+                    r.absent = r.absent + 1;
+                }
+            }
+        } catch (ex) {
+            r.errors = r.errors + 1;
+            if (r.samples.size() < 5) {
+                // the message alone: the whole error also carries the stack of the server
+                r.samples.add("${ex.message ?? "error"}: ${line}");
+            }
+        }
+    }
+    return r;
+}
+
+@volatile
+type ApplyResult {
+    added: int;
+    removed: int;
+    /// The bytes of the triples the call wrote or removed (subject, predicate and object of each), counted before
+    /// writing. 0 for `apply`, which nothing counts.
+    written: int;
+}
+
+/// Applies a list of changes in order, in one transaction: all of them, or none if one fails.
+/// It is what an update request ends with: the caller computes every change, then sends them at once.
+/// The three arrays go together: change `i` is `kinds[i]` on `graphs[i]` with the N-Triples text
+/// `texts[i]`, one triple per line, empty when the change needs none.
+/// - `create`: creates the graph if it does not exist;
+/// - `clear`: empties the graph; nothing if it does not exist;
+/// - `drop`: removes the graph; nothing if it does not exist. The default graph is emptied;
+/// - `remove`: removes the triples of the lines; a triple that is not stored is passed over;
+/// - `add`: adds the triples of the lines, the graph created on first use; a triple already stored is passed over.
+/// A malformed line or an unknown kind fails the whole call.
+/// The lines of one change are a set: they are written grouped by subject (`Loader::by_subject`), so that each subject
+/// is read once per change, whatever the order of the lines.
+/// Nothing here counts the bytes written: it belongs to the loader (`load`), not to the bridge accounts, which
+/// write through `apply_within` under the client's write volume quota.
+@expose
+@permission("load")
+fn apply(kinds: Array<String>, graphs: Array<String>, texts: Array<String>): ApplyResult {
+    BridgeTasks::refuse();
+    return apply_changes(kinds, graphs, texts, 0, null);
+}
+
+/// The same, within `ms` milliseconds from now (none when 0): what the bridge sends under its write lock, the time
+/// left under `BRIDGE_WRITE_LOCK_HOLD_MAX_SECONDS` once its computation is done. Every loop of the write that may be long reads this
+/// clock: past it, the call fails with `Loader::LATE`, and GreyCat writes nothing of it (one transaction). Whatever
+/// loop of GreyCat turns out costly, a write of the bridge that runs too long is cancelled whole, and the bridge gives
+/// its lock back.
+///
+/// Counted like `sparql_api::update_counted`: it does not write or remove more than `most` bytes of triples (subject,
+/// predicate and object of each, the bridge's measure), what the bridge took from the client's write volume quota
+/// for this call. Each triple is counted before it is written or removed; beyond that, the whole call is refused by
+/// an error that carries "write quota exceeded", and nothing of it is kept. `written` gives the bytes counted.
+@expose
+@permission("write")
+fn apply_within(kinds: Array<String>, graphs: Array<String>, texts: Array<String>, ms: int, most: int): ApplyResult {
+    BridgeTasks::refuse();
+    if (most < 0) {
+        throw "most must be 0 or more";
+    }
+    return apply_changes(kinds, graphs, texts, ms, SpWrites { most: most, written: 0, follows: null });
+}
+
+/// The changes of `apply` and `apply_within`, counted against `writes` when it is given.
+fn apply_changes(kinds: Array<String>, graphs: Array<String>, texts: Array<String>, ms: int, writes: SpWrites?): ApplyResult {
+    if (kinds.size() != graphs.size() || kinds.size() != texts.size()) {
+        throw "kinds, graphs and texts must have the same size";
+    }
+    if (ms < 0) {
+        throw "ms must be 0 (no deadline) or more";
+    }
+    var clock: Clock? = null;
+    if (ms > 0) {
+        clock = Clock::until_saying(time::now() + duration::new(ms, DurationUnit::milliseconds), Loader::LATE);
+    }
+    var r = ApplyResult { added: 0, removed: 0, written: 0 };
+    for (i, kind in kinds) {
+        // The clock is read at every change, `create`, `clear` and `drop` included: a CLEAR NAMED or a DROP NAMED of
+        // the bridge is one change per graph, and 410 000 graphs would otherwise hold the lock of the writes,
+        // past `BRIDGE_WRITE_LOCK_HOLD_MAX_SECONDS`, with a deadline never read.
+        if (clock != null) {
+            clock.read();
+        }
+        var graph = graphs[i];
+        var lines = texts[i].split('\n');
+        if (kind == "create") {
+            Loader::graph(graph);
+        } else if (kind == "clear") {
+            Graph::clear(graph);
+        } else if (kind == "drop") {
+            if (Graph::canonical_name(graph) == Graph::DEFAULT) {
+                Graph::clear(graph);
+            } else {
+                Graph::drop(graph);
+            }
+        } else if (kind == "remove") {
+            // every line is read first: a malformed one fails the call whatever the graph, before anything is removed
+            var places = Loader::by_subject(lines, clock, writes);
+            var n = Graph::by_name(graph);
+            if (n != null) {
+                var g = n.resolve();
+                g.writable();
+                var before = g.triples;
+                var batch = Removals::new();
+                var read = 0;
+                for (_, i in places) {
+                    read = Graph::late(clock, read, Loader::CLOCK_LINES);
+                    var t = NTriples::parse_line(lines[i])!!;
+                    g.remove_grouped(t.subject, t.predicate, t.object, batch, clock);
+                }
+                batch.flush(clock);
+                r.removed = r.removed + before - n.resolve().triples;
+            }
+        } else if (kind == "add") {
+            var places = Loader::by_subject(lines, clock, writes);
+            var g = Loader::written(graph);
+            var cache = SubjectCache::new();
+            var read = 0;
+            for (_, i in places) {
+                read = Graph::late(clock, read, Loader::CLOCK_LINES);
+                var t = NTriples::parse_line(lines[i])!!;
+                if (g.add_within(t.subject, t.predicate, t.object, cache, clock)) {
+                    r.added = r.added + 1;
+                }
+            }
+        } else {
+            throw "unknown kind of change: ${kind}";
+        }
+    }
+    if (writes != null) {
+        r.written = writes.written;
+    }
+    return r;
+}
+
+/// Empties `graph`, which keeps its settings. False when it does not exist.
+@expose
+@permission("load")
+fn clear_graph(graph: String): bool {
+    return Graph::clear(graph);
+}
+
+/// Removes `graph`. False when it does not exist. The operator's entry point: a graph a loader holds is
+/// removed too (a SPARQL DROP, or `apply`, is refused). Its loader then stops at its next call.
+@expose
+@permission("load")
+fn drop_graph(graph: String): bool {
+    return Graph::drop_even_closed(graph);
+}
+
+/// Gives `graph` another name. Throws when the new name is taken; false when the graph does not exist.
+@expose
+@permission("load")
+fn rename_graph(graph: String, name: String): bool {
+    return Graph::rename(graph, name);
+}
+
+/// Whether the triple (s, p, o) can be read from its object, that is whether its incoming link is
+/// written on `o`. Null when `o` holds more than `max_scan` incoming links: the check would read them all.
+/// Used to verify a load: every link must be readable from both ends once the graph is tidied.
+@expose
+@permission("read")
+fn has_incoming(graph: String, s: String, p: String, o: String, max_scan: int): bool? {
+    BridgeTasks::refuse();
+    var n = Graph::found(graph);
+    if (n == null) {
+        return false;
+    }
+    var g = n.resolve();
+    var nS = g.find(NTriples::search_term(s));
+    var nP = g.find(NTriples::search_term(p));
+    var nO = g.find(NTriples::search_term(o));
+    if (nS == null || nP == null || nO == null) {
+        return false;
+    }
+    var target = nO.resolve();
+    if (target.in_count() > max_scan) {
+        return null;
+    }
+    return target.has_in(nP, nS);
+}
+
+/// Counters and settings of a graph, null when the graph does not exist.
+@expose
+@permission("read")
+fn stats(graph: String): GraphStats? {
+    BridgeTasks::refuse();
+    var n = Graph::found(graph);
+    if (n == null) {
+        return null;
+    }
+    var g = n.resolve();
+    return GraphStats {
+        resources: g.resource_count(),
+        triples: g.triples,
+        values: g.values,
+        links: g.links,
+        link_threshold: g.link_threshold,
+        content_min: g.content_min,
+        key_mode: Loader::key_mode_name(g.key_mode),
+        district_size: g.district_size,
+        pending: g.waiting(),
+        tidied: g.tidied,
+        loading: g.loading,
+        recent: g.recent_count(),
+        recent_max: g.recent_max ?? Graph::RECENT_MAX,
+        predicates_indexed: g.predicates_done == true,
+        values_indexed: g.values_done == true,
+        words_indexed: g.words_done == true,
+        words_waiting: g.words_waiting(),
+        ghosts: g.ghosts!!,
+        edited: g.is_edited(),
+        closed: g.closed ?? 0,
+    };
+}
+
+/// Number of triples stored in a graph, read from its counter.
+@expose
+@permission("read")
+fn count(graph: String): int {
+    BridgeTasks::refuse();
+    return Graph::found(graph)?.resolve()?.triples ?? 0;
+}
+
+/// The state of the background tasks of the caller, as `runtime::Task::tasks` gives it: null for a task unknown to
+/// GreyCat or that the caller may not see. `runtime::Task::tasks` is open to `api`, and `api` would let the account of
+/// the loaders give itself a session of ten years (`runtime::Identity::token`) and a password of one character
+/// (`runtime::Identity::set_password`). The role `automate` does not hold `api`: it follows its tasks here, under the
+/// permission of the loaders.
+@expose
+@permission("load")
+fn task_states(ids: Array<int>): Array<Task?> {
+    return Task::tasks(ids);
+}
+
+/// The accounts of the bridge (`reader`, `writer`) could otherwise launch as many background tasks as they want
+/// (`task` header) on any function they may call. The sweep of `files/` (`sweep_files`) is a task of the scheduler and
+/// waits its turn behind them: with hundreds of tasks queued by `reader`, it waits for minutes, and their
+/// results take hundreds of megabytes of the disk. GreyCat checks no more than the permission of the function to
+/// launch a background task: the functions of the bridge refuse it themselves (`refuse`, first line of each function
+/// under `read` or `write`). The bridge never launches one; the loaders (`load`) and the human administrators (`api`)
+/// do.
+abstract type BridgeTasks {
+    static REFUSED: String = "background task refused to an account of the bridge (reader, writer): call the function directly, without the `task` header. Background tasks are for the loaders (permission `load`)";
+
+    /// Throws when the current task is a background task of an account of the bridge: it answers no request
+    /// (`Task::headers` is null for a task started with the `task` header, by the scheduler or by `greycat run`) and
+    /// its account reads (`read`) without `load` nor `api`. The scheduler runs as `root` (`api`): its tasks
+    /// pass. A direct call answers a request: it passes, whoever makes it.
+    static fn refuse() {
+        if (Task::headers() != null) {
+            return;
+        }
+        if (Identity::has_permission("read") && !Identity::has_permission("load") && !Identity::has_permission("api")) {
+            throw BridgeTasks::REFUSED;
+        }
+    }
+}
+
+abstract type Uploads {
+    /// The folder of `files/` that the project uses: the loaders (account `automate`) put their files there before
+    /// importing them (`import_file`).
+    static FOLDER: String = "files/automate/";
+
+    /// True for a file put where the project uses it: under `files/automate/`. The path is the one GreyCat gives to
+    /// the handler of `Runtime::on_files_put`, relative to the project, with `/` separators; GreyCat refuses a path
+    /// that climbs out of the folder of the caller (`..`) before writing anything.
+    static fn kept(path: String): bool {
+        return path.startsWith(Uploads::FOLDER) && path.size() > Uploads::FOLDER.size();
+    }
+
+    /// The refusal of a path outside the folder of the loaders.
+    static OUTSIDE: String = "path must name a file under files/automate/";
+
+    /// The file a loader names, as GreyCat opens it (`files/automate/...`), from `path` relative to `files/`.
+    /// The functions of the loaders (`import_file`, `import_document`, every function of `bulk_api` that reads or
+    /// writes a file) read `files/${path}` from GCL, where GreyCat checks no folder. Refusing `..` and a leading `/`
+    /// only would let the account `automate` read the first lines of the log of GreyCat
+    /// (`files/root/streams/log.ndjson`, through the samples of `import_file`) and write `*.folded` and `*.forms` into
+    /// the folder of another account. `path` must be `automate/` and a path under it, written plainly: no empty,
+    /// `.` or `..` segment anywhere, no backslash, no control character. GCL has no function that resolves a link,
+    /// but `File::ls` does not list one: each segment on the way must be listed by its folder, or not exist yet (the
+    /// reading then fails as for any missing file). A link under `files/automate/`, to a folder or to a file, is
+    /// refused. GreyCat writes no link itself (`PUT /files`, `File::copy`, `File::rename`): one comes from the shell.
+    static fn resolved(path: String): String {
+        for (var i = 0; i < path.size(); i++) {
+            var c = path.get(i) as int;
+            if (c < 32 || c == 127 || c == 92) {
+                throw Uploads::OUTSIDE;
+            }
+        }
+        var segments = path.split('/');
+        if (segments.size() < 2 || segments[0] != "automate") {
+            throw Uploads::OUTSIDE;
+        }
+        for (_, segment in segments) {
+            if (segment == "" || segment == "." || segment == "..") {
+                throw Uploads::OUTSIDE;
+            }
+        }
+        var folder = File::baseDir();
+        for (_, segment in segments) {
+            var named = "${folder}${segment}";
+            var listed = false;
+            for (_, entry in File::ls(folder, null, false)) {
+                if (entry.path == named || entry.path == "${named}/") {
+                    listed = true;
+                    break;
+                }
+            }
+            if (!listed) {
+                if (File::open(named) != null) {
+                    throw Uploads::OUTSIDE;
+                }
+                break;
+            }
+            folder = "${named}/";
+        }
+        return "files/${path}";
+    }
+
+    /// How long the result of a background task of another account than `automate` and `root` is kept.
+    static RESULT_AGE: duration = 10min;
+    /// How many bytes (16 MiB) of results of background tasks an account other than `automate` and `root` keeps: the newest
+    /// first, the oldest deleted until the rest fits. The largest response of a request is 64 MB
+    /// (`TRIPLESTORE_RESPONSE_MAX_MIB`); the accounts of the bridge launch no background task (`BridgeTasks`), and the
+    /// Explorer's results are small.
+    static RESULTS_SIZE: int = 16777216;
+    /// How many results of background tasks an account other than `automate` and `root` keeps, the newest first.
+    /// Each result takes a folder and a block of the disk, which `RESULTS_SIZE` does not count: 40 000 results of
+    /// 10 bytes keep 156 MiB for 400 KiB counted.
+    static RESULTS_COUNT: int = 1000;
+    /// The folder of the calls without account. GreyCat runs them as the identity `public`, and writes the result of
+    /// such a call launched as a background task under `files/public/tasks/<id>/`. Anyone who reaches GreyCat can
+    /// launch background tasks on its public functions (`runtime::Identity::login`, `current_id`, `permissions`,
+    /// `OpenApi::v3`). No tool of the project launches one without an account: nothing is
+    /// kept there.
+    static PUBLIC: String = "files/public";
+
+    /// `on_file_put` is called by GreyCat after a whole upload only. Two other ways write into `files/<account>/`: the
+    /// result of a background task (`task` header) in `files/<account>/tasks/<id>/`, kept 24 hours by GreyCat, and an
+    /// upload cut before its end, which stays for ever. Without this sweep, the account `reader`, whose password lives
+    /// on the bridge, can fill the disk with the results of its tasks. This sweep, run every 10 s by the scheduler
+    /// (`sweep_files`), deletes everything under `files/` outside `files/automate/` (the loaders) and `files/root/`
+    /// (the log of GreyCat, the results of the token root and of the scheduler, writable by the role `admin` only). In
+    /// the folder of any other account but `files/public/`, only the results of its tasks stay (`tasks/<id>/result.gcb`,
+    /// or `result.gcb.tmp` while GreyCat writes it), younger than `RESULT_AGE`, the newest `RESULTS_COUNT` within
+    /// `RESULTS_SIZE`. The log says what was deleted, without any content.
+    static fn sweep(now: time) {
+        for (_, account in File::ls(File::baseDir(), null, false)) {
+            // a folder is listed without its last `/`
+            if (account.path == "files/automate" || account.path == "files/root") {
+                continue;
+            }
+            if (!account.isDir() || account.path == Uploads::PUBLIC) {
+                Uploads::swept(account.path);
+                continue;
+            }
+            var results = Array<File> {};
+            for (_, entry in File::ls("${account.path}/", null, false)) {
+                if (entry.path != "${account.path}/tasks" || !entry.isDir()) {
+                    Uploads::swept(entry.path);
+                    continue;
+                }
+                for (_, task in File::ls("${entry.path}/", null, false)) {
+                    var kept: File? = null;
+                    if (task.isDir()) {
+                        for (_, file in File::ls("${task.path}/", null, false)) {
+                            var young = file.last_modification != null && now - file.last_modification!! < Uploads::RESULT_AGE;
+                            var named = file.path == "${task.path}/result.gcb" || file.path == "${task.path}/result.gcb.tmp";
+                            if (kept == null && named && young && (file.size ?? 0) <= Uploads::RESULTS_SIZE) {
+                                kept = file;
+                            } else {
+                                Uploads::swept(file.path);
+                            }
+                        }
+                    }
+                    if (kept == null) {
+                        Uploads::swept(task.path);
+                    } else {
+                        results.add(kept);
+                    }
+                }
+            }
+            // the budget of the account: the newest results stay, within the count and the bytes
+            results.sort_by(File::last_modification, SortOrder::desc);
+            var total = 0;
+            for (i, file in results) {
+                total = total + (file.size ?? 0);
+                if (i >= Uploads::RESULTS_COUNT || total > Uploads::RESULTS_SIZE) {
+                    Uploads::swept(file.path.slice(0, file.path.lastIndexOf('/')));
+                }
+            }
+        }
+    }
+
+    /// Deletes a file or a folder found by the sweep, and logs it.
+    static fn swept(path: String) {
+        if (File::delete(path)) {
+            warn("file outside ${Uploads::FOLDER} swept: ${path}");
+        } else {
+            warn("file outside ${Uploads::FOLDER} could not be swept: ${path}");
+        }
+    }
+}
+
+/// A call with the `task` header writes its arguments into `gcdata/jobs/<id>/` while GreyCat reads them, before the
+/// task exists. When the connection closes before the end of the arguments, the task is never created and GreyCat never
+/// deletes the folder: left alone, it stays until GreyCat restarts. Anyone who reaches GreyCat can do it without an
+/// account, on a public function of GreyCat (`runtime::Identity::login`): three cut calls leave 150 MiB, still there
+/// 120 s later. This sweep deletes a folder of `gcdata/jobs/` whose task GreyCat does not hold
+/// (`Task::live`, which the scheduler, as `root`, answers for every task) and where nothing was written for
+/// `IDLE`. A task waiting for a worker, running or awaiting its jobs is held by GreyCat: its folder stays.
+/// A call still sending its arguments writes into its folder: it stays too, as long as the client sends.
+abstract type Jobs {
+    /// The folder of the tasks of GreyCat, through the link `gcdata` of the folder of the code (`run.sh`).
+    static FOLDER: String = "gcdata/jobs/";
+    /// How long a folder without a task stays after its last write.
+    static IDLE: duration = 1min;
+
+    static fn sweep(now: time) {
+        var folders = Array<File> {};
+        var ids = Array<int> {};
+        for (_, entry in File::ls(Jobs::FOLDER, null, false)) {
+            if (entry.isDir()) {
+                folders.add(entry);
+                ids.add(int::parse(entry.name()));
+            }
+        }
+        var live = Task::live(ids);
+        for (i, folder in folders) {
+            if (live[i]) {
+                continue;
+            }
+            var last = folder.last_modification;
+            for (_, file in File::ls("${folder.path}/", null, true)) {
+                if (file.last_modification != null && (last == null || file.last_modification!! > last!!)) {
+                    last = file.last_modification;
+                }
+            }
+            if (last != null && now - last!! < Jobs::IDLE) {
+                continue;
+            }
+            if (File::delete(folder.path)) {
+                warn("arguments of a task that never started swept: ${folder.path}");
+            } else {
+                warn("arguments of a task that never started could not be swept: ${folder.path}");
+            }
+        }
+    }
+}
+
+/// The sweep of `files/` (`Uploads::sweep`) and of `gcdata/jobs/` (`Jobs::sweep`), scheduled every 10 s by
+/// `start_sweeping`.
+fn sweep_files() {
+    var now = time::now();
+    Uploads::sweep(now);
+    Jobs::sweep(now);
+}
+
+/// Schedules the sweep of `files/`. Called at server start (`main`): the scheduler lives in memory only.
+fn start_sweeping() {
+    Scheduler::add(sweep_files, FixedPeriodicity { every: 10s }, null);
+}
+
+/// What is missing of the registrations of `main`, which GreyCat keeps in memory only: `registrations: complete` when
+/// nothing is missing, else `registrations missing: ` and what is missing. `scripts/run.sh` looks for the first words
+/// in what `bin/greycat call` prints, whatever its quotes.
+/// GreyCat 8.4.666 does not stop when `main` throws: it says nothing, and serves without what follows. `main` registers
+/// the check of the files put (`on_file_put`) just before the sweep of `files/` (`sweep_files`), which GreyCat cannot
+/// list: the sweep registered says the check is. Called by `scripts/run.sh` (`PROJECT_START_CHECK`) with the root
+/// token once GreyCat first answers: one missing stops the start.
+@expose
+@permission("maintenance")
+fn missing_registrations(): String {
+    var missing = Array<String> {};
+    if (Scheduler::find(sweep_files)?.is_active != true) {
+        missing.add("check of uploaded files and sweep of files/ (load_api::on_file_put, sweep_files)");
+    }
+    if (Scheduler::find(tidy_step)?.is_active != true) {
+        missing.add("background tidying (tidy_step)");
+    }
+    if (Scheduler::find(index_words_step)?.is_active != true) {
+        missing.add("background word indexing (index_words_step)");
+    }
+    if (missing.size() == 0) {
+        return "registrations: complete";
+    }
+    var said = Buffer {};
+    said.add("registrations missing: ");
+    for (i, what in missing) {
+        if (i > 0) {
+            said.add(" ; ");
+        }
+        said.add(what);
+    }
+    return said.toString();
+}
+
+/// Called by GreyCat after each file put into `files/` (`PUT /files/<account>/...`), as a background task of the
+/// account that put it (registered by `main`). GreyCat lets every signed-in account write into its own folder
+/// `files/<account>/`, without any limit a project can set (no permission is checked on `/files` beyond the folder).
+/// The accounts of the bridge (`reader`, `writer`), exposed to the internet by the bridge, can put files of any size
+/// on the disk of the instance. GreyCat cannot refuse a file here, which is already written: a file
+/// put outside `files/automate/` is deleted, and the log records it, without its content.
+fn on_file_put(path: String) {
+    if (Uploads::kept(path)) {
+        return;
+    }
+    if (File::delete(path)) {
+        warn("file put outside ${Uploads::FOLDER}, deleted: ${path}");
+    } else {
+        warn("file put outside ${Uploads::FOLDER}, could not be deleted: ${path}");
+    }
+}

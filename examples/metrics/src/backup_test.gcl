@@ -1,0 +1,90 @@
+/// Tests of the scheduled backup.
+
+@test
+fn test_setting_is_off_when_absent() {
+    var s = Backup::parse(null);
+    Assert::equals(s.hours, 0);
+    Assert::isNull(s.error);
+}
+
+@test
+fn test_setting_accepts_whole_hours_in_range() {
+    Assert::equals(Backup::parse("0").hours, 0);
+    Assert::equals(Backup::parse("24").hours, 24);
+    Assert::equals(Backup::parse("8760").hours, 8760);
+    Assert::isNull(Backup::parse("8760").error);
+}
+
+@test
+fn test_setting_refuses_wrong_values() {
+    for (_, text in ["", "-1", "8761", "024", " 24", "24h", "1.5", "99999"]) {
+        var s = Backup::parse(text);
+        Assert::isNotNull(s.error);
+        Assert::equals(s.hours, 0);
+    }
+}
+
+@test
+fn test_due() {
+    var now = time::new(10 * 3600 * 1000000, DurationUnit::microseconds);
+    Assert::isFalse(Backup::due(null, now, 0));
+    Assert::isTrue(Backup::due(null, now, 1));
+    var nine_hours_ago = time::new(1 * 3600 * 1000000, DurationUnit::microseconds);
+    Assert::isTrue(Backup::due(nine_hours_ago, now, 9));
+    Assert::isFalse(Backup::due(nine_hours_ago, now, 10));
+}
+
+@test
+fn test_paths() {
+    Assert::equals(Backup::folder("/data/store/backups/123.gcbkp"), "/data/store/backups/");
+    Assert::equals(Backup::file_name("/data/store/backups/123.gcbkp"), "123.gcbkp");
+    Assert::equals(Backup::launcher_folder(null), "store/backups/");
+    Assert::equals(Backup::launcher_folder(""), "store/backups/");
+    Assert::equals(Backup::launcher_folder("/mnt/store"), "/mnt/store/backups/");
+    Assert::equals(Backup::launcher_folder("/mnt/store/"), "/mnt/store/backups/");
+}
+
+@test
+fn test_manifest_text() {
+    var now = time::new(5, DurationUnit::microseconds);
+    Assert::equals(Backup::manifest(0, now, null), "{\"format\":1,\"full_hours\":0,\"written_us\":5,\"archives\":[]}\n");
+    var a = BackupArchive { name: "1.gcbkp", bytes: 7, sha256: "ab", start_us: 1, end_us: 2 };
+    var b = BackupArchive { name: "2.gcbkp", bytes: 8, sha256: "cd", start_us: 3, end_us: 4 };
+    Assert::equals(Backup::manifest(24, now, Array<BackupArchive> { a, b }), "{\"format\":1,\"full_hours\":24,\"written_us\":5,\"archives\":[{\"name\":\"1.gcbkp\",\"bytes\":7,\"sha256\":\"ab\",\"start_us\":1,\"end_us\":2},{\"name\":\"2.gcbkp\",\"bytes\":8,\"sha256\":\"cd\",\"start_us\":3,\"end_us\":4}]}\n");
+}
+
+@test
+fn test_appended_keeps_the_most_recent() {
+    var list = Array<BackupArchive> {};
+    var i = 0;
+    while (i < Backup::KEPT) {
+        list.add(BackupArchive { name: "${i}.gcbkp", bytes: i, sha256: "x", start_us: i, end_us: i });
+        i = i + 1;
+    }
+    var out = Backup::appended(list, BackupArchive { name: "new.gcbkp", bytes: 1, sha256: "y", start_us: 0, end_us: 0 });
+    Assert::equals(out.size(), Backup::KEPT);
+    Assert::equals(out[0].name, "1.gcbkp");
+    Assert::equals(out[out.size() - 1].name, "new.gcbkp");
+}
+
+@test
+fn test_start_check_complete_when_off() {
+    backup_start();
+    Assert::equals(backup_registrations(), "registrations: complete");
+}
+
+@test
+fn test_full_backup_writes_the_manifest() {
+    Metrics::import_file("test/sample.ndjson");
+    // backup_now checks the running tasks, which only a task can read: a test calls what it calls next.
+    var a = Backup::make(0);
+    Assert::isTrue(a.name.endsWith(".gcbkp"));
+    Assert::isTrue(a.bytes > 0);
+    Assert::equals(a.sha256.size(), 64);
+    Assert::isNotNull(backup_last.resolve());
+    var saved = backup_archives.resolve();
+    Assert::equals(saved!!.size(), 1);
+    Assert::equals(saved!![0].sha256, a.sha256);
+    var folder = Backup::folder(Runtime::backup_full());
+    Assert::isNotNull(File::open("${folder}manifest.json"));
+}

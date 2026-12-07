@@ -1,0 +1,16 @@
+# OpenTofu: state, plans, local settings and provider cache. The state holds secrets, even when encrypted.
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+terraform.tfvars
+*.auto.tfvars
+
+# Secrets and local tools
+.env
+.env.*
+.venv/
+__pycache__/
+.pytest_cache/
+.DS_Store

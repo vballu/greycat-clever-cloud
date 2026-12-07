@@ -1,0 +1,34 @@
+# Settings of one installation. Copy to terraform.tfvars (ignored by git) and fill in.
+# Secrets never go in this file: export TF_VAR_clever_token, TF_VAR_clever_secret and TF_VAR_state_passphrase.
+
+organisation = "orga_00000000-0000-0000-0000-000000000000"
+
+# This repository, at a commit you have read: GreyCat is built from it. Take the commit of a release tag, or one that
+# a branch or a tag of repository keeps pointing to: every later plan, destroy included, needs one to point to it.
+# target=cke fetches the code from an https:// address only.
+code = {
+  repository = "https://git.example.com/greycat-clever-cloud.git"
+  commit     = "<commit you have read, 40 hexadecimal characters>"
+}
+
+# Sizes on linux: GreyCat holds greycat_cache in memory.
+# greycat_flavor = "S"
+# greycat_cache  = "1GB"
+
+# A public address on linux; without it, GreyCat answers inside its Network Group only.
+# public_domain = "greycat.example.com"
+
+# Further settings of GreyCat, on both targets.
+# greycat_settings = { GREYCAT_REQUEST_TTL = "300s" }
+
+# Loading from a Cellar bucket, from inside the platform (README.md, "Extract, prepare, load"). Set it back to null
+# once the load is done.
+# loader = {
+#   cellar_id     = "cellar_00000000-0000-0000-0000-000000000000"
+#   cellar_bucket = "metrics-export"
+#   prefix        = "series-metrics/24h-<END>/"   # the prepared series (README.md, "Extract, prepare, load")
+#   # task           = "prepare"                   # first, with prefix = "raw-metrics/24h-<END>/" and:
+#   # prepare_prefix = "series-metrics/24h-<END>/"
+#   # files_per_lot = 16   # objects per import: fewer, larger imports keep the store small
+#   # max_store_gb  = 0    # stop beyond this size of the store, 0: no limit
+# }

@@ -1,0 +1,37 @@
+[package]
+name = "oxigraph-bridge"
+version = "1.0.0"
+edition = "2024"
+# the oldest Rust toolchain that builds the tree: the bridge uses AtomicU64::try_update (1.95); sha2 0.11 (through
+# spareval) and time 0.3.55 (through biscuit-auth) need 1.88
+rust-version = "1.95"
+description = "SPARQL endpoint in front of GreyCat: Oxigraph's SPARQL engine, with GreyCat as the data source"
+publish = false
+
+[dependencies]
+# sep-0006: the nested loop join. Without it, the engine reads each pattern whole, then joins in memory;
+# with it, the engine starts from the most selective pattern and queries the source for each result, with known terms bound.
+spareval = { version = "0.2", features = ["sep-0006"] }
+spargebra = "0.4"
+oxrdf = "0.3"
+sparesults = "0.3"
+oxrdfio = "0.2"
+oxiri = "0.2"
+# the HTTP layer: hyper holds the connections on a single thread, tokio gives it the network and the timers
+hyper = { version = "1.12", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio", "http1", "server-graceful"] }
+http-body-util = "0.1.5"
+tokio = { version = "1.54", features = ["rt", "net", "time", "sync", "signal", "macros"] }
+bytes = "1"
+# file descriptor limit, signals and the parent process of a computation process
+libc = "0.2"
+# without decompression (gzip, a default feature): what the bridge counts of a response is what crosses the
+# network, and a compressed response is detected and refused
+ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
+serde_json = "1"
+form_urlencoded = "1"
+base64 = "0.23"
+flate2 = "1"
+biscuit-auth = "6.0.0"
+# finds a multipart upload boundary in linear time (already pulled in by oxttl)
+memchr = "2"

@@ -1,0 +1,289 @@
+/// The GreyCat stack. Every engine function that calls itself does so to a depth the query controls.
+/// These tests assert that the engine's own ceiling (`SpParser::DEPTH_MAX`) refuses the query with its own message,
+/// and that a query just under the ceiling answers. None of them comes near GreyCat's own limit.
+
+fn stack_rep(text: String, times: int): String {
+    var b = Buffer {};
+    for (var i = 0; i < times; i++) {
+        b.add(text);
+    }
+    return b.toString();
+}
+
+/// The query of one shape, nested or chained `n` times.
+fn stack_query(shape: String, n: int): String {
+    var o = "(";
+    var c = ")";
+    if (shape == "groups") { return "SELECT * { ${stack_rep("{ ", n)} ?s <e:capital> ?o ${stack_rep("} ", n)} }"; }
+    if (shape == "optional") { return "SELECT * { ?s <e:capital> ?o ${stack_rep("OPTIONAL { ?s <e:capital> ?o ", n)}${stack_rep("} ", n)} }"; }
+    if (shape == "minus") { return "SELECT * { ?s <e:capital> ?o ${stack_rep("MINUS { ?s <e:absent> ?o ", n)}${stack_rep("} ", n)} }"; }
+    if (shape == "graph") { return "SELECT * { ?s <e:capital> ?o ${stack_rep("GRAPH <e:g> { ", n)} ?x <e:label> ?l ${stack_rep("} ", n)} }"; }
+    if (shape == "union") { return "SELECT * { ${stack_rep("{ ", n)} ?s <e:capital> ?o ${stack_rep("} UNION { ?s <e:absent> ?o } ", n)} }"; }
+    if (shape == "exists") { return "SELECT * { ?s <e:capital> ?o ${stack_rep("FILTER EXISTS { ?s <e:capital> ?o ", n)}${stack_rep("} ", n)} }"; }
+    if (shape == "subqueries") { return "SELECT * ${stack_rep("{ SELECT * ", n)} { ?s <e:capital> ?o } ${stack_rep("} ", n)}"; }
+    if (shape == "sum") { return "SELECT ?o (1${stack_rep(" + 1", n)} AS ?x) { ?s <e:capital> ?o }"; }
+    if (shape == "grouped sum") { return "SELECT (MIN(?o) AS ?m) (COUNT(*)${stack_rep(" + 1", n)} AS ?x) { ?s <e:capital> ?o }"; }
+    if (shape == "or") { return "SELECT * { ?s <e:capital> ?o FILTER(?o = 1${stack_rep(" || ?o = 1", n)} || true) }"; }
+    if (shape == "and") { return "SELECT * { ?s <e:capital> ?o FILTER(true${stack_rep(" && true", n)}) }"; }
+    if (shape == "nested or") { return "SELECT * { ?s <e:capital> ?o FILTER(${stack_rep("(false || false || ", n)}true${stack_rep(c, n)}) }"; }
+    if (shape == "nested sum") { return "SELECT * { ?s <e:capital> ?o FILTER(${stack_rep("(0 + 0 + ", n)}1${stack_rep(c, n)} = 1) }"; }
+    if (shape == "parentheses") { return "SELECT * { ?s <e:capital> ?o FILTER(${stack_rep(o, n)}true${stack_rep(c, n)}) }"; }
+    if (shape == "not") { return "SELECT * { ?s <e:capital> ?o FILTER(${stack_rep("!!", n)}true) }"; }
+    if (shape == "minus sign") { return "SELECT * { ?s <e:capital> ?o FILTER(${stack_rep("- - ", n)}1 = 1) }"; }
+    if (shape == "functions") { return "SELECT * { ?s <e:capital> ?o FILTER(${stack_rep("STR(", n)}?o${stack_rep(c, n)} = \"e:Paris\") }"; }
+    if (shape == "in") { return "SELECT * { ?s <e:capital> ?o FILTER(${stack_rep("true IN (false, ", n)}true${stack_rep(c, n)}) }"; }
+    if (shape == "order") { return "SELECT * { ?s <e:capital> ?o } ORDER BY (1${stack_rep(" + 1", n)})"; }
+    if (shape == "having") { return "SELECT ?o { ?s <e:capital> ?o } GROUP BY ?o HAVING (COUNT(*)${stack_rep(" + 1", n)} > 0)"; }
+    if (shape == "bind") { return "SELECT * { ?s <e:capital> ?o BIND(1${stack_rep(" + 1", n)} AS ?x) }"; }
+    if (shape == "path in parentheses") { return "SELECT * { ?s ${stack_rep(o, n)}<e:capital>${stack_rep(c, n)} ?o }"; }
+    if (shape == "sequence path") { return "SELECT * { ?s <e:capital>${stack_rep("/^<e:capital>/<e:capital>", n)} ?o }"; }
+    if (shape == "alternative path") { return "SELECT * { ?s ${stack_rep("(<e:absent>|", n)}<e:capital>${stack_rep(c, n)} ?o }"; }
+    if (shape == "inverse path") { return "SELECT * { ?s ${stack_rep("^ ^ ", n)}<e:capital> ?o }"; }
+    if (shape == "optional path") { return "SELECT * { <e:France> ${stack_rep(o, n)}<e:capital>${stack_rep(")?", n)} ?o FILTER(?o != <e:France>) }"; }
+    if (shape == "collection") { return "SELECT * { ?s <e:capital> ?o OPTIONAL { ?s <e:absent> ${stack_rep(o, n)}1${stack_rep(c, n)} } }"; }
+    if (shape == "square brackets") { return "SELECT * { ?s <e:capital> ?o OPTIONAL { ?s <e:absent> ${stack_rep("[ <e:absent> ", n)}1${stack_rep(" ]", n)} } }"; }
+    throw "unknown shape: ${shape}";
+}
+
+/// "OK" followed by the answer, or the bare refusal message.
+fn stack_answer(query: String): String {
+    try {
+        return "OK ${SpEngine::json_within(query, false, null, null, SpLimits::of(120, 0))}";
+    } catch (e) {
+        return e.message ?? "no message";
+    }
+}
+
+/// Asserts the ceiling for a shape that costs `per_level` levels per repetition: the first refused repetition falls at
+/// the ceiling (within eight, depending on what the shape adds around it), it is refused with the engine's message, everything
+/// below answers correctly, and far above the refusal is the same.
+fn stack_ceiling_holds(shape: String, per_level: int): String {
+    var near = SpParser::DEPTH_MAX / per_level;
+    var refused = -1;
+    var told = "";
+    for (var n = near - 8; n < near + 8 && refused < 0; n++) {
+        var answer = stack_answer(stack_query(shape, n));
+        if (answer.startsWith("OK ")) {
+            if (!answer.contains("e:Paris")) {
+                return "${shape}: wrong answer at ${n}: ${answer}";
+            }
+        } else {
+            refused = n;
+            told = answer;
+        }
+    }
+    if (refused <= near - 8) {
+        return "${shape}: no refusal around ${near}, or a refusal from ${refused}: ${told}";
+    }
+    if (!told.startsWith("query nested too deeply: ") || !told.contains("exceeds ${SpParser::DEPTH_MAX} levels")) {
+        return "${shape}: refused at ${refused} with another message: ${told}";
+    }
+    // (5,000 repetitions: beyond that, the ceiling on the size of the text refuses, before any parsing)
+    var far = stack_answer(stack_query(shape, 5000));
+    if (!far.startsWith("query nested too deeply: ")) {
+        return "${shape}: at 5000, ${far}";
+    }
+    return "";
+}
+
+@test
+fn test_a_query_nested_too_deep_is_refused_by_our_ceiling() {
+    conf_clean();
+    engine_data();
+    var failures = Array<String> {};
+    // what nests through braces: one or more levels of the tree per repetition
+    failures.add(stack_ceiling_holds("groups", 1));
+    failures.add(stack_ceiling_holds("optional", 2));
+    failures.add(stack_ceiling_holds("minus", 2));
+    failures.add(stack_ceiling_holds("graph", 2));
+    failures.add(stack_ceiling_holds("union", 2));
+    failures.add(stack_ceiling_holds("exists", 2));
+    failures.add(stack_ceiling_holds("subqueries", 3));
+    conf_clean();
+    for (_, failure in failures) {
+        Assert::equals(failure, "");
+    }
+}
+
+@test
+fn test_an_expression_too_deep_is_refused_by_our_ceiling() {
+    conf_clean();
+    engine_data();
+    var failures = Array<String> {};
+    // what nests: parentheses, prefix operators, calls
+    failures.add(stack_ceiling_holds("parentheses", 1));
+    // a chain put in parentheses at every step is a real nesting: one level per repetition
+    failures.add(stack_ceiling_holds("nested or", 1));
+    failures.add(stack_ceiling_holds("nested sum", 1));
+    failures.add(stack_ceiling_holds("not", 2));
+    failures.add(stack_ceiling_holds("minus sign", 2));
+    failures.add(stack_ceiling_holds("functions", 1));
+    failures.add(stack_ceiling_holds("in", 1));
+    conf_clean();
+    for (_, failure in failures) {
+        Assert::equals(failure, "");
+    }
+}
+
+@test
+fn test_a_path_or_a_node_too_deep_is_refused_by_our_ceiling() {
+    conf_clean();
+    engine_data();
+    var failures = Array<String> {};
+    failures.add(stack_ceiling_holds("path in parentheses", 1));
+    // a sequence `a/b/c` is followed with one call per step
+    failures.add(stack_ceiling_holds("sequence path", 2));
+    failures.add(stack_ceiling_holds("alternative path", 1));
+    failures.add(stack_ceiling_holds("inverse path", 2));
+    failures.add(stack_ceiling_holds("optional path", 1));
+    failures.add(stack_ceiling_holds("collection", 1));
+    failures.add(stack_ceiling_holds("square brackets", 1));
+    conf_clean();
+    for (_, failure in failures) {
+        Assert::equals(failure, "");
+    }
+}
+
+@test
+fn test_an_update_nested_too_deep_is_refused_by_our_ceiling() {
+    var told = "";
+    try {
+        SpParser::parse_update("DELETE { ?s <e:p> ?o } WHERE { ${stack_rep("{ ", 20000)} ?s <e:p> ?o ${stack_rep("} ", 20000)} }");
+    } catch (e) {
+        told = e.message ?? "";
+    }
+    Assert::isTrue(told.startsWith("query nested too deeply: "));
+    Assert::equals(SpParser::parse_update("DELETE { ?s <e:p> ?o } WHERE { ${stack_rep("{ ", 100)} ?s <e:p> ?o ${stack_rep("} ", 100)} }").size(), 1);
+}
+
+@test
+fn test_the_height_of_a_tree_is_what_its_walkers_need() {
+    // the height noted by the parser: how deep the functions that walk the tree go at most
+    var sum = SpParser::parse("SELECT (1 + 2 + 3 + 4 AS ?x) { ?s ?p ?o }");
+    // a chain is a single node: one level for it, one for its terms
+    Assert::equals(sum.projection!![0].expr!!.depth, 2);
+    Assert::equals(SpParser::parse("SELECT * { ?s ?p ?o FILTER(?o = 1 || ?o = 2 || ?o = 3 || ?o = 4 && ?o = 5 && ?o = 6) }").pattern.filters[0].depth, 4);
+    Assert::equals(SpParser::parse("SELECT ((1 + 2) + 3 AS ?x) {}").projection!![0].expr!!.depth, 3);
+    Assert::equals(sum.pattern.depth, 2);
+    var nested = SpParser::parse("SELECT * { ?s ?p ?o OPTIONAL { ?s ?p ?o FILTER EXISTS { ?s ?p ?o FILTER(STR(?o) = \"a\" || !BOUND(?s)) } } }");
+    // group, optional, group, EXISTS, group, ||, =, STR, term
+    Assert::equals(nested.pattern.depth, 9);
+    var path = SpParser::parse("SELECT * { ?s <e:a>/<e:b>/(<e:c>|^<e:d>)* ?o }");
+    // the sequence of three steps counts three, then the star, the alternative, the inverse and the predicate
+    Assert::equals(path.pattern.parts[0].triples[0].path!!.depth, 7);
+    var sub = SpParser::parse("SELECT * { { SELECT ?s (1 + 1 AS ?x) { ?s ?p ?o } ORDER BY (1 + 1 + 1) } }");
+    // group, group, subquery, query, then the highest of its pattern (2) and of its expressions (2)
+    Assert::equals(sub.pattern.depth, 6);
+}
+
+/// The value of a single expression: "true", "false", a number, or "error" when it has none.
+fn stack_value(expr: String): String {
+    var found = column("SELECT (${expr} AS ?x) {}", "x", false);
+    if (found.size() == 0) {
+        return "error";
+    }
+    return found[0];
+}
+
+@test
+fn test_a_chain_of_operators_is_one_node_whatever_its_length() {
+    // A chain of `||`, of `&&`, of `+ -` or of `* /` is a single node: it does not count in the depth.
+    conf_clean();
+    engine_data();
+    var any = stack_answer("SELECT ?s { ?s <e:pop> ?p FILTER(?p = 1${stack_rep(" || ?p = 1", 1999)} || ?p = 140000) }");
+    var none = stack_answer("SELECT ?s { ?s <e:pop> ?p FILTER(?p = 1${stack_rep(" || ?p = 1", 2000)}) }");
+    var all = stack_answer("SELECT ?s { ?s <e:pop> ?p FILTER(?p > 0${stack_rep(" && ?p > 0", 1999)} && ?p < 200000) }");
+    var all_wrong = stack_answer("SELECT ?s { ?s <e:pop> ?p FILTER(?p > 0${stack_rep(" && ?p > 0", 1999)} && ?p < 0) }");
+    var sum = stack_answer("SELECT (1${stack_rep(" + 2 - 1", 1000)} AS ?x) {}");
+    var product = stack_answer("SELECT (3${stack_rep(" * 2 / 2", 1000)} AS ?x) {}");
+    // in HAVING with an aggregate, in an ordering, in BIND, and with an EXISTS in the middle of the list
+    var having = stack_answer("SELECT ?s { ?s <e:label> ?l } GROUP BY ?s HAVING (COUNT(?l) = 9${stack_rep(" || COUNT(?l) = 9", 500)} || COUNT(?l) = 2)");
+    var having_all = stack_answer("SELECT ?s { ?s <e:label> ?l } GROUP BY ?s HAVING (COUNT(?l) > 0${stack_rep(" && COUNT(?l) > 0", 500)} && COUNT(?l) + 1 + 1 + 1 = 5)");
+    var exists = stack_answer("SELECT ?s { ?s <e:pop> ?p FILTER(?p = 1${stack_rep(" || ?p = 1", 300)} || EXISTS { ?s <e:label> \"Naoned\"@br }${stack_rep(" || ?p = 1", 300)}) }");
+    var not_exists = stack_answer("SELECT ?s { ?s <e:pop> ?p FILTER(?p > 0${stack_rep(" && ?p > 0", 300)} && NOT EXISTS { ?s <e:label> ?l }${stack_rep(" && ?p > 0", 300)}) }");
+    var ordered = stack_answer("SELECT ?s { ?s <e:pop> ?p } ORDER BY DESC(?p${stack_rep(" + 1", 500)}) LIMIT 1");
+    var bound = stack_answer("SELECT ?x { BIND(1${stack_rep(" + 1", 500)} AS ?x) }");
+    // the variable of a long chain is still seen by the check of grouped queries
+    var free = "";
+    try {
+        SpParser::parse("SELECT (COUNT(*) AS ?n) (1${stack_rep(" + 1", 300)} + ?o AS ?x) { ?s ?p ?o }");
+    } catch (e) {
+        free = e.message ?? "";
+    }
+    conf_clean();
+    Assert::isTrue(any.startsWith("OK ") && any.contains("e:Brest") && !any.contains("e:Paris") && !any.contains("e:Nantes"));
+    Assert::isTrue(none.startsWith("OK ") && none.contains("\"bindings\":[]"));
+    Assert::isTrue(all.startsWith("OK ") && all.contains("e:Brest") && !all.contains("e:Paris") && !all.contains("e:Nantes"));
+    Assert::isTrue(all_wrong.startsWith("OK ") && all_wrong.contains("\"bindings\":[]"));
+    Assert::isTrue(sum.contains("\"value\":\"1001\""));
+    Assert::isTrue(product.contains("\"value\":\"3.0\""));
+    Assert::isTrue(having.startsWith("OK ") && having.contains("e:Nantes") && !having.contains("e:Paris"));
+    Assert::isTrue(having_all.startsWith("OK ") && having_all.contains("e:Nantes") && !having_all.contains("e:Paris"));
+    Assert::isTrue(exists.startsWith("OK ") && exists.contains("e:Nantes") && !exists.contains("e:Paris") && !exists.contains("e:Brest"));
+    Assert::isTrue(not_exists.startsWith("OK ") && not_exists.contains("e:Brest") && !not_exists.contains("e:Paris") && !not_exists.contains("e:Nantes"));
+    Assert::isTrue(ordered.startsWith("OK ") && ordered.contains("e:Paris"));
+    Assert::isTrue(bound.contains("\"value\":\"501\""));
+    Assert::isTrue(free.contains("?o is neither a key of the groups nor inside an aggregate"));
+}
+
+@test
+fn test_the_three_valued_logic_holds_in_a_chain() {
+    // SPARQL 1.1, 17.2: true, false, error. The 9 combinations of two arguments, the 27 of three, and the chain of
+    // three arguments returns what both ways of putting it in parentheses return.
+    var written = ["true", "false", "(1 + \"a\")"];
+    var or2 = ["true", "true", "true", "true", "false", "error", "true", "error", "error"];
+    var and2 = ["true", "false", "error", "false", "false", "false", "error", "false", "error"];
+    for (var a = 0; a < 3; a++) {
+        for (var b = 0; b < 3; b++) {
+            Assert::equals(stack_value("${written[a]} || ${written[b]}"), or2[a * 3 + b]);
+            Assert::equals(stack_value("${written[a]} && ${written[b]}"), and2[a * 3 + b]);
+            for (var c = 0; c < 3; c++) {
+                var any = stack_value("${written[a]} || ${written[b]} || ${written[c]}");
+                var all = stack_value("${written[a]} && ${written[b]} && ${written[c]}");
+                var wanted_any = "false";
+                var wanted_all = "true";
+                if (a == 0 || b == 0 || c == 0) {
+                    wanted_any = "true";
+                } else if (a == 2 || b == 2 || c == 2) {
+                    wanted_any = "error";
+                }
+                if (a == 1 || b == 1 || c == 1) {
+                    wanted_all = "false";
+                } else if (a == 2 || b == 2 || c == 2) {
+                    wanted_all = "error";
+                }
+                Assert::equals(any, wanted_any);
+                Assert::equals(all, wanted_all);
+                Assert::equals(stack_value("(${written[a]} || ${written[b]}) || ${written[c]}"), any);
+                Assert::equals(stack_value("${written[a]} || (${written[b]} || ${written[c]})"), any);
+                Assert::equals(stack_value("(${written[a]} && ${written[b]}) && ${written[c]}"), all);
+                Assert::equals(stack_value("${written[a]} && (${written[b]} && ${written[c]})"), all);
+            }
+        }
+    }
+    // the precedences of a mixed list: `&&` before `||`, `* /` before `+ -`, left to right
+    Assert::equals(stack_value("true || false && false || false"), "true");
+    Assert::equals(stack_value("false || true && false || false"), "false");
+    Assert::equals(stack_value("false || true && true || (1 + \"a\")"), "true");
+    Assert::equals(stack_value("false && (1 + \"a\") || true && true"), "true");
+    Assert::equals(stack_value("!false && !false && !true || false"), "false");
+    Assert::equals(stack_value("10 - 2 - 3 + 1"), "6");
+    Assert::equals(stack_value("2 + 3 * 4 - 6 / 3 * 2"), "10.0");
+    Assert::equals(stack_value("100 / 10 / 5 * 3"), "6.0");
+    Assert::equals(stack_value("1 - 2 * 3 - 4 * 5 * 6 + 7"), "-118");
+    // the types along the computation are those of the pairwise computation, and an error at one step is that of the
+    // whole chain
+    Assert::equals(stack_value("1 + 2 + 0.5"), stack_value("(1 + 2) + 0.5"));
+    Assert::equals(stack_value("1 + 0.5 + 1.0e0"), stack_value("(1 + 0.5) + 1.0e0"));
+    Assert::equals(stack_value("DATATYPE(1 + 2 + 3)"), "http://www.w3.org/2001/XMLSchema#integer");
+    Assert::equals(stack_value("DATATYPE(1 + 2 + 0.5)"), "http://www.w3.org/2001/XMLSchema#decimal");
+    Assert::equals(stack_value("DATATYPE(1 * 2 * 1.0e0)"), "http://www.w3.org/2001/XMLSchema#double");
+    Assert::equals(stack_value("DATATYPE(4 / 2 * 3)"), "http://www.w3.org/2001/XMLSchema#decimal");
+    Assert::equals(stack_value("0.1 + 0.2 + 0.3"), "0.6");
+    Assert::equals(stack_value("1 + \"a\" + 2"), "error");
+    Assert::equals(stack_value("1 + 2 + \"a\""), "error");
+    Assert::equals(stack_value("6 / 0 * 2"), "error");
+    // (beyond 64 bits, an integer is computed on its digits)
+    Assert::equals(stack_value("9223372036854775807 + 1 - 1"), "9223372036854775807");
+    Assert::equals(stack_value("9999999999999999999999999999999999999999 + 1 - 1"), "error");
+}

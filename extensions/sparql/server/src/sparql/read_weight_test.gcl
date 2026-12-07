@@ -1,0 +1,483 @@
+// What a query reads from storage, as its memory budget counts it (`ReadLedger`, `SpLimits.load`): each block of
+// storage and each element of a list, once per query. Then the graphs of the measurement of their weight
+// (tools/measure_reads.sh, which runs the queries through `diagnostic::reads`; docs/measurements.md, "What a query
+// reads from storage").
+//
+// A bulk load creates the resources of a graph in the order of their terms, and GreyCat stores the nodes of one type in
+// blocks of 128, in the order they are created. The subjects a query reads are then scattered, one in a block when
+// they are few among many, while a graph written subject after subject keeps them side by side. The graphs below are
+// written in the order of their terms, so that both cases can be measured.
+
+/// The term of person `i`: its number on seven digits, so that the order of the terms is the order of the numbers.
+fn weighed_person(i: int): String {
+    var digits = "${i}";
+    // bounded: seven digits at most
+    while (digits.size() < 7) {
+        digits = "0${digits}";
+    }
+    return "<e:p${digits}>";
+}
+
+/// An abstract of 600 bytes for person `i`: longer than `Graph::VALUE_INLINE`, so kept in a node of its own.
+fn weighed_abstract(i: int): String {
+    var t = "";
+    // bounded: 600 bytes, about 75 a turn
+    while (t.size() < 600) {
+        t = "${t}person ${i} has a long abstract, as the people of an encyclopaedia have. ";
+    }
+    return t.slice(0, 600);
+}
+
+/// People `from` to `to` - 1 of `graph`, written in the order of their terms. Each has 12 literals of 50 to 90 bytes
+/// (8 kept in the resource, 4 in a page of its own) and 20 links to 1,000 things. Person `i` is born in `<e:S128>`
+/// when `i` is a multiple of 128 (one in each block of 128), and then also links to `<e:hubL>` by `<e:fan>`; in
+/// `<e:S256>` when `i` is 64 more than a multiple of 256 (one in two blocks); in `<e:S16>` when `i` is below 32,768
+/// and 8 more than a multiple of 16 (eight in each block). Person `i` is born in `<e:S2048>` instead when `i` is 1,000
+/// more than a multiple of 2,048, as a real graph scatters the few subjects of a query: no block, not even of their
+/// lists, is shared; it also has an abstract of 600 bytes, a literal kept in a node of its own. It lives in `<e:P1>`
+/// when `i` is below `packed`, in `<e:P2>` when it is between 100,000 and 100,000 + `packed` / 2: people side by side.
+fn weighed_people(graph: String, from: int, to: int, packed: int) {
+    var lines = Array<String> {};
+    for (var i = from; i < to; i++) {
+        var s = weighed_person(i);
+        lines.add("${s} <e:name> \"Person number ${i}, a name as long as a real label\" .");
+        lines.add("${s} <e:year> \"${1900 + i % 100}\" .");
+        for (var j = 0; j < 10; j++) {
+            lines.add("${s} <e:v${j}> \"value ${j} of person ${i}, of about seventy bytes like most literals\" .");
+        }
+        for (var j = 0; j < 20; j++) {
+            lines.add("${s} <e:l${j}> <e:t${(i * 7 + j * 13) % 1000}> .");
+        }
+        if (i % 2048 == 1000) {
+            lines.add("${s} <e:born> <e:S2048> .");
+            lines.add("${s} <e:abstract> \"${weighed_abstract(i)}\" .");
+        } else if (i % 128 == 0) {
+            lines.add("${s} <e:born> <e:S128> .");
+            lines.add("${s} <e:fan> <e:hubL> .");
+        } else if (i % 256 == 64) {
+            lines.add("${s} <e:born> <e:S256> .");
+        } else if (i < 32768 && i % 16 == 8) {
+            lines.add("${s} <e:born> <e:S16> .");
+        }
+        if (i < packed) {
+            lines.add("${s} <e:lives> <e:P1> .");
+        } else if (i >= 100000 && i < 100000 + packed / 2) {
+            lines.add("${s} <e:lives> <e:P2> .");
+        }
+    }
+    ingest(graph, lines);
+}
+
+/// The hubs of `graph`, written after its `people` people: `<e:hubS>` links by `<e:has>` to the people born in
+/// `<e:S128>` and holds the only `<e:absent>` literal; `<e:hubL>` links to the first `large` people, `<e:hubM>` to the
+/// first `large` / 2. A read of `<e:hubL> <e:absent> ?o` walks the list of its links without loading their objects.
+fn weighed_hubs(graph: String, people: int, large: int) {
+    var lines = Array<String> {"<e:hubS> <e:absent> \"x\" ."};
+    for (var i = 0; i < people; i = i + 128) {
+        lines.add("<e:hubS> <e:has> ${weighed_person(i)} .");
+    }
+    ingest(graph, lines);
+    weighed_links(graph, "<e:hubL>", large);
+    weighed_links(graph, "<e:hubM>", large / 2);
+}
+
+/// `count` links of `hub` to the first `count` people, written 100,000 at a time, the links of one subject together:
+/// the loader then reads the list of the subject once.
+fn weighed_links(graph: String, hub: String, count: int) {
+    var done = 0;
+    // bounded: `count` links, written 100,000 at a time
+    while (done < count) {
+        var batch = Array<String> {};
+        var until = done + 100000;
+        if (until > count) {
+            until = count;
+        }
+        for (var i = done; i < until; i++) {
+            batch.add("${hub} <e:has> ${weighed_person(i)} .");
+        }
+        ingest(graph, batch);
+        done = until;
+    }
+}
+
+/// Writes the incoming links of `graph` on their objects, as after a bulk load.
+fn weighed_settle(graph: String) {
+    // bounded: one district tidied at each turn, until none waits
+    var written = tidy(graph);
+    while (written > 0) {
+        written = tidy(graph);
+    }
+}
+
+/// The small graph of the tests: 1,024 people, 64 of them side by side in `<e:P1>`, 8 born in `<e:S128>`, hubs of 600
+/// and 300 links.
+fn weighed_small() {
+    weighed_people("<e:wt>", 0, 1024, 64);
+    weighed_hubs("<e:wt>", 1024, 600);
+    weighed_settle("<e:wt>");
+}
+
+@volatile
+type WeighedRun {
+    answer: String;
+    limits: SpLimits;
+}
+
+/// A query over every graph, `share` per cent of what its reads take counted in its memory, under a memory ceiling of
+/// `ceiling` bytes (0: a ceiling too high to be reached, since the reads are counted only under a ceiling). The answer
+/// is the error message when the query is refused.
+fn weighed_run(query: String, share: int, ceiling: int): WeighedRun {
+    var limits = SpLimits::of(60, 0);
+    limits.read_share = share;
+    limits.made_max = ceiling;
+    if (ceiling == 0) {
+        limits.made_max = 1099511627776;
+    }
+    var answer = "";
+    try {
+        answer = SpEngine::json_within(query, true, null, null, limits);
+    } catch (e) {
+        answer = "ERR ${e.message}";
+    }
+    return WeighedRun { answer: answer, limits: limits };
+}
+
+fn weighed_blocks(run: WeighedRun): int {
+    return run.limits.reads?.loaded ?? 0;
+}
+
+fn weighed_lists(run: WeighedRun): int {
+    return run.limits.reads?.lists ?? 0;
+}
+
+fn weighed_elements(run: WeighedRun): int {
+    return run.limits.reads?.elements ?? 0;
+}
+
+/// The whole number after `"key":` in a JSON text, -1 when it is absent.
+fn weighed_field(json: String, key: String): int {
+    var place = json.indexOfString("\"${key}\":");
+    if (place < 0) {
+        return -1;
+    }
+    var from = place + key.size() + 3;
+    var to = json.indexOfFrom(',', from);
+    if (to < 0) {
+        to = json.indexOfFrom('}', from);
+    }
+    return int::parse(json.slice(from, to));
+}
+
+/// How many times `part` appears in `text`.
+fn weighed_times(text: String, part: String): int {
+    var count = 0;
+    var place = text.indexOfString(part);
+    // bounded: each turn moves past the part found
+    while (place >= 0) {
+        count = count + 1;
+        place = text.indexOfStringFrom(part, place + part.size());
+    }
+    return count;
+}
+
+@test
+fn test_resources_created_one_after_the_other_share_their_blocks() {
+    // The count rests on how GreyCat 8.4 numbers its nodes: the 128 nodes of a block within 4,096 identifiers
+    // (`ReadLedger::BLOCK_IDS`). 300 subjects written one after the other, with the predicate and the object they
+    // link to, are 302 resources: 3 blocks, 4 when the first one is shared, and the block of the list of incoming links.
+    var lines = Array<String> {};
+    for (var i = 0; i < 300; i++) {
+        lines.add("<e:b${i}> <e:in> <e:B> .");
+    }
+    ingest("<e:wb>", lines);
+    weighed_settle("<e:wb>");
+    var run = weighed_run("SELECT ?s { GRAPH <e:wb> { ?s <e:in> <e:B> } }", 100, 0);
+    println("read weight: 300 subjects side by side: ${weighed_blocks(run)} blocks, ${weighed_elements(run)} elements");
+    Assert::equals(weighed_times(run.answer, "\"s\":{"), 300);
+    Assert::isTrue(weighed_blocks(run) >= 3 && weighed_blocks(run) <= 5);
+    Assert::equals(weighed_elements(run), 300);
+    drop_graph("<e:wb>");
+}
+
+@test
+fn test_a_read_counts_each_block_once_and_the_lists_it_walks() {
+    weighed_small();
+    // a few graphs that hold none of the terms: reading them counts nothing
+    for (var k = 0; k < 20; k++) {
+        ingest("<e:we${k}>", ["<e:other${k}> <e:p> \"v\" ."]);
+    }
+    var born = weighed_run("SELECT ?p { ?p <e:born> <e:S128> }", 100, 0);
+    var objects = weighed_run("SELECT ?o { <e:hubS> <e:has> ?o }", 100, 0);
+    var named = weighed_run("SELECT ?p ?n { ?p <e:born> <e:S128> . ?p <e:name> ?n }", 100, 0);
+    var fans = weighed_run("SELECT ?p ?x { ?p <e:born> <e:S128> . ?p <e:fan> ?h . ?h <e:l0> ?x }", 100, 0);
+    println("read weight: blocks/lists/elements: born ${weighed_blocks(born)}/${weighed_lists(born)}/${weighed_elements(born)}, objects ${weighed_blocks(objects)}/${weighed_lists(objects)}/${weighed_elements(objects)}, named ${weighed_blocks(named)}/${weighed_lists(named)}/${weighed_elements(named)}, fans ${weighed_blocks(fans)}/${weighed_lists(fans)}/${weighed_elements(fans)}, ${fans.limits.read_made} bytes");
+    // The 8 people of an object, one in each block of 128: each is loaded to give its term, a block each, with the
+    // object and the list of its 8 incoming links, which hold 2 more blocks at most.
+    Assert::equals(weighed_times(born.answer, "\"p\":{"), 8);
+    Assert::isTrue(weighed_blocks(born) >= 8 && weighed_blocks(born) <= 10);
+    Assert::equals(weighed_elements(born), 8);
+    // the objects of the links of a known subject are loaded too (a read of Nantes): 8 blocks, with the subject and the
+    // list of its 8 links
+    Assert::equals(weighed_times(objects.answer, "\"o\":{"), 8);
+    Assert::isTrue(weighed_blocks(objects) >= 8 && weighed_blocks(objects) <= 10);
+    Assert::equals(weighed_elements(objects), 8);
+    // A join reads each person again as a subject: its block counts once. Its own nodes add their blocks: its page of
+    // literals, the list of its pages and the list of its 22 links, walked to find no `<e:name>` (person 0 also lives in
+    // `<e:P1>`). The blocks expected are computed from the identifiers of those nodes, whatever order GreyCat gave
+    // them in; the pages, made 128 pages apart, take a block each.
+    Assert::equals(weighed_times(named.answer, "\"n\":{"), 8);
+    var g = Graph::by_name("<e:wt>")!!.resolve();
+    var expected = Map<int, bool> {};
+    // counted: the blocks of a read of 8 people
+    for (block, _ in born.limits.reads!!.blocks) {
+        expected.set(block, true);
+    }
+    var pages = Map<int, bool> {};
+    for (var i = 0; i < 1024; i = i + 128) {
+        var person = g.find(weighed_person(i))!!.resolve();
+        expected.set(ReadLedger::id(person.value_pages!!) / ReadLedger::BLOCK_IDS, true);
+        expected.set(ReadLedger::id(person.out_list!!) / ReadLedger::BLOCK_IDS, true);
+        // counted: the one page of a person
+        for (_, page in person.value_pages!!) {
+            expected.set(ReadLedger::id(page) / ReadLedger::BLOCK_IDS, true);
+            pages.set(ReadLedger::id(page) / ReadLedger::BLOCK_IDS, true);
+        }
+    }
+    Assert::equals(pages.size(), 8);
+    Assert::equals(weighed_blocks(named), expected.size());
+    Assert::equals(weighed_lists(named) - weighed_lists(born), 16);
+    Assert::equals(weighed_elements(named), 8 + 8 * 22 + 1);
+    // the same subject read once for each of 8 solutions: its list of 600 links counts once, and its block and the block
+    // of its list once at most
+    Assert::isFalse(fans.answer.startsWith("ERR"));
+    Assert::isTrue(weighed_blocks(fans) - weighed_blocks(named) <= 2);
+    Assert::equals(weighed_elements(fans), 8 + 8 * 22 + 1 + 600);
+    // the bytes counted: the share of what the blocks, the lists and the elements take, and an entry of the ledger as
+    // a key
+    var reads = fans.limits.reads!!;
+    Assert::equals(SpLimits::cache_of(reads), SpLimits::READ_BLOCK * reads.loaded + SpLimits::READ_LIST * reads.lists + SpLimits::READ_ELEMENT * reads.elements);
+    Assert::equals(fans.limits.read_made, SpLimits::cache_of(reads) + SpLimits::KEY * reads.entries);
+    Assert::isTrue(fans.limits.made >= fans.limits.read_made);
+    var quarter = weighed_run("SELECT ?p ?x { ?p <e:born> <e:S128> . ?p <e:fan> ?h . ?h <e:l0> ?x }", 25, 0);
+    Assert::equals(quarter.limits.read_made, SpLimits::cache_of(reads) * 25 / 100 + SpLimits::KEY * reads.entries);
+    // a long literal is read from a node of its own: its block counts too (person 1,000 holds an abstract)
+    var name = weighed_run("SELECT ?n { <e:p0001000> <e:name> ?n }", 100, 0);
+    var long_text = weighed_run("SELECT ?a { <e:p0001000> <e:abstract> ?a }", 100, 0);
+    Assert::equals(weighed_times(long_text.answer, "\"a\":{"), 1);
+    Assert::equals(weighed_blocks(long_text), weighed_blocks(name) + 1);
+    // nothing can refuse a query without a memory ceiling: nothing is counted
+    var unbounded = SpLimits::of(60, 0);
+    unbounded.made_max = 0;
+    unbounded.read_share = 100;
+    SpEngine::json_within("SELECT ?p { ?p <e:born> <e:S128> }", true, null, null, unbounded);
+    Assert::isTrue(unbounded.reads == null);
+    // reads not counted: the same answers, nothing counted
+    var free = weighed_run("SELECT ?p ?x { ?p <e:born> <e:S128> . ?p <e:fan> ?h . ?h <e:l0> ?x }", 0, 0);
+    Assert::equals(free.answer, fans.answer);
+    Assert::isTrue(free.limits.reads == null);
+    Assert::equals(free.limits.read_made, 0);
+    for (var k = 0; k < 20; k++) {
+        drop_graph("<e:we${k}>");
+    }
+    drop_graph("<e:wt>");
+}
+
+@test
+fn test_a_subject_read_over_several_pages_counts_its_list_once() {
+    // A known subject is read again from its first link on every page. Counted again on each page, its list would
+    // weigh 1.2 million elements for 150,000 read on a subject of 150,000 links: it is counted once.
+    var lines = Array<String> {};
+    for (var i = 0; i < 25000; i++) {
+        lines.add("<e:big> <e:has> <e:o${i}> .");
+    }
+    ingest("<e:wp>", lines);
+    weighed_settle("<e:wp>");
+    var run = weighed_run("SELECT ?o { GRAPH <e:wp> { <e:big> <e:has> ?o } }", 100, 0);
+    println("read weight: a subject of 25,000 links read over 3 pages: ${weighed_blocks(run)} blocks, ${weighed_elements(run)} elements");
+    Assert::equals(weighed_times(run.answer, "\"o\":{"), 25000);
+    Assert::equals(weighed_elements(run), 25000);
+    // 25,002 resources written one after the other, in 196 or 197 blocks, and the block of the list
+    Assert::isTrue(weighed_blocks(run) >= 196 && weighed_blocks(run) <= 199);
+    drop_graph("<e:wp>");
+}
+
+@test
+fn test_a_list_with_holes_counts_up_to_where_the_read_went() {
+    // A removal leaves a hole in a list: its size counts the elements left, the places of a read go up to its length.
+    // A page resumed at a place beyond the number of elements left must not count a negative number of elements.
+    var lines = Array<String> {};
+    for (var i = 0; i < 12000; i++) {
+        lines.add("<e:s${i}> <e:to> <e:hot> .");
+    }
+    ingest("<e:wh>", lines);
+    weighed_settle("<e:wh>");
+    var gone = Array<String> {};
+    for (var i = 0; i < 1000; i++) {
+        gone.add("<e:s${i}> <e:to> <e:hot> .");
+    }
+    remove_triples("<e:wh>", gone);
+    weighed_settle("<e:wh>");
+    var run = weighed_run("SELECT ?s { GRAPH <e:wh> { ?s <e:to> <e:hot> } }", 100, 0);
+    println("read weight: 11,000 incoming links left of 12,000, read over 2 pages: ${weighed_blocks(run)} blocks, ${weighed_elements(run)} elements");
+    Assert::equals(weighed_times(run.answer, "\"s\":{"), 11000);
+    // counted by places: the read went to the end of the list, its 1,000 holes included
+    Assert::equals(weighed_elements(run), 12000);
+    drop_graph("<e:wh>");
+}
+
+@test
+fn test_the_rounds_of_a_join_under_a_limit_count_what_they_read_once() {
+    // 2,000 films, a label on one in 500: the join under LIMIT 3 reads 3 films, then 6, 12, and so on up to 1,536
+    var lines = Array<String> {};
+    for (var i = 0; i < 2000; i++) {
+        lines.add("<e:f${i}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <e:Film> .");
+        if (i % 500 == 499) {
+            lines.add("<e:f${i}> <e:label> \"film ${i}\" .");
+        }
+    }
+    ingest("<e:wl>", lines);
+    weighed_settle("<e:wl>");
+    var query = "SELECT ?f ?t { GRAPH <e:wl> { ?f a <e:Film> . ?f <e:label> ?t } }";
+    var whole = weighed_run(query, 100, 0);
+    var limited = weighed_run("${query} LIMIT 3", 100, 0);
+    println("read weight: a join under LIMIT 3 read in rounds: ${weighed_blocks(limited)} blocks, ${weighed_elements(limited)} elements, ${limited.limits.read_made} bytes; without the LIMIT: ${weighed_blocks(whole)}, ${weighed_elements(whole)}, ${whole.limits.read_made} bytes");
+    Assert::equals(weighed_times(limited.answer, "\"t\":{"), 3);
+    // a film read again by a later round is in the cache already: counted once, and never more than the whole join
+    Assert::isTrue(weighed_elements(limited) <= weighed_elements(whole));
+    Assert::isTrue(limited.limits.read_made <= whole.limits.read_made);
+    // what the earlier rounds read stays counted when the next one starts
+    Assert::isTrue(limited.limits.made >= limited.limits.read_made);
+    drop_graph("<e:wl>");
+}
+
+@test
+fn test_a_query_refused_for_its_reads_says_what_they_took() {
+    weighed_small();
+    var query = "SELECT ?p ?n { ?p <e:born> <e:S128> . ?p <e:name> ?n }";
+    // without the reads, the 8 solutions fit in 64 KiB; with a quarter of what their 32 blocks take, they do not
+    var free = weighed_run(query, 0, 65536);
+    Assert::equals(weighed_times(free.answer, "\"n\":{"), 8);
+    var counted = weighed_run(query, 25, 65536);
+    println("read weight: refused: ${counted.answer}");
+    Assert::isTrue(counted.answer.startsWith("ERR execution: limit exceeded"));
+    Assert::isTrue(counted.answer.contains("TRIPLESTORE_QUERY_MEMORY_MAX_MIB"));
+    Assert::isTrue(counted.answer.contains(" of them for what it read from storage (blocks: "));
+    Assert::isTrue(counted.answer.contains("TRIPLESTORE_READ_WEIGHT_PERCENT"));
+    drop_graph("<e:wt>");
+}
+
+@test
+fn test_a_word_search_on_a_known_subject_counts_the_subject_and_its_literals() {
+    weighed_people("default", 0, 1, 0);
+    var limits = SpLimits::of(60, 0);
+    limits.read_share = 100;
+    var answer = SpEngine::json_within("ASK { <e:p0000000> <urn:greycat:words> \"seventy\" }", false, null, null, limits);
+    println("read weight: a word search on a known subject: ${limits.reads?.loaded ?? 0} blocks, ${limits.reads?.elements ?? 0} elements");
+    Assert::isTrue(answer.contains("true"));
+    // the block of the subject, and those of its page of literals and of the list of its pages
+    Assert::isTrue(limits.reads!!.loaded >= 2 && limits.reads!!.loaded <= 3);
+    Assert::isTrue(limits.read_made > 0);
+    // a word search of an unknown subject loads each subject it finds to give its term: counted too
+    var unknown = SpLimits::of(60, 0);
+    unknown.read_share = 100;
+    var found = SpEngine::json_within("SELECT ?s { ?s <urn:greycat:words> \"seventy\" }", false, null, null, unknown);
+    Assert::equals(weighed_times(found, "\"s\":{"), 1);
+    Assert::equals(unknown.reads!!.loaded, 1);
+    drop_graph("default");
+}
+
+@test
+fn test_a_page_that_would_cross_the_budget_is_refused_after_a_bounded_number_of_blocks() {
+    // Checked only between pages of 10,000 rows, the budget would let a page of scattered subjects load 2 GB first.
+    // 600 subjects of one object, 128 resources apart, one in each block.
+    var lines = Array<String> {};
+    for (var k = 0; k < 600; k++) {
+        lines.add("<e:z${k}> <e:to> <e:Hot> .");
+        for (var j = 0; j < 127; j++) {
+            lines.add("<e:z${k}f${j}> <e:x> \"v\" .");
+        }
+    }
+    ingest("<e:wc>", lines);
+    weighed_settle("<e:wc>");
+    var query = "SELECT ?s { GRAPH <e:wc> { ?s <e:to> <e:Hot> } }";
+    var whole = weighed_run(query, 100, 0);
+    Assert::equals(weighed_times(whole.answer, "\"s\":{"), 600);
+    Assert::isTrue(weighed_blocks(whole) >= 600);
+    // a budget of 300 blocks: refused once a page of 256 blocks passes it, not at the end of the 600
+    var capped = weighed_run(query, 100, 300 * SpLimits::READ_BLOCK);
+    println("read weight: 600 scattered subjects in one page of rows, budget of 300 blocks: ${weighed_blocks(capped)} blocks read, ${weighed_blocks(whole)} without the budget: ${capped.answer}");
+    Assert::isTrue(capped.answer.startsWith("ERR execution: limit exceeded"));
+    Assert::isTrue(weighed_blocks(capped) <= 300 + MatchCollector::PAGE_BLOCKS + 4);
+    Assert::isTrue(weighed_blocks(capped) < weighed_blocks(whole));
+    drop_graph("<e:wc>");
+}
+
+@test
+fn test_the_diagnostic_of_reads_gives_what_the_budget_counts() {
+    weighed_small();
+    var query = "SELECT ?p ?n { ?p <e:born> <e:S128> . ?p <e:name> ?n }";
+    var json = SpEngine::reads_of(query, true);
+    var run = weighed_run(query, 100, 0);
+    println("read weight: diagnostic of reads: ${json}");
+    Assert::equals(weighed_field(json, "blocks"), weighed_blocks(run));
+    Assert::equals(weighed_field(json, "lists"), weighed_lists(run));
+    Assert::equals(weighed_field(json, "elements"), weighed_elements(run));
+    Assert::equals(weighed_field(json, "cache_bytes"), SpLimits::cache_of(run.limits.reads!!));
+    Assert::isTrue(weighed_field(json, "peak") > 0);
+    Assert::equals(weighed_field(json, "response_bytes"), SpEngine::json(query, true, null, null).size());
+    drop_graph("<e:wt>");
+}
+
+@test
+fn test_an_update_counts_what_it_reads() {
+    // COPY reads the whole graph: 200 subjects in a few blocks, beyond a budget that holds the triples it copies
+    var lines = Array<String> {};
+    for (var i = 0; i < 200; i++) {
+        lines.add("<e:u${i}> <e:p> \"u ${i}\" .");
+    }
+    ingest("<e:wu>", lines);
+    var free = SpLimits::of(60, 0);
+    free.read_share = 0;
+    free.made_max = 102400;
+    SpUpdater::run_within("COPY <e:wu> TO <e:wu2>", true, "m", null, null, free);
+    Assert::isTrue(graphs().index_of("<e:wu2>") >= 0);
+    var counted = SpLimits::of(60, 0);
+    counted.read_share = 25;
+    counted.made_max = 102400;
+    var refused = "";
+    try {
+        SpUpdater::run_within("COPY <e:wu> TO <e:wu3>", true, "m", null, null, counted);
+    } catch (e) {
+        refused = e.message;
+    }
+    println("read weight: COPY of 200 subjects under 100 KiB: ${free.peak} bytes held without the reads; with them: ${refused}");
+    Assert::isTrue(refused.contains("of them for what it read from storage"));
+    Assert::isFalse(graphs().index_of("<e:wu3>") >= 0);
+    drop_graph("<e:wu>");
+    drop_graph("<e:wu2>");
+}
+
+// ---------------------------------------------------------------- the measurement (tools/measure_reads.sh)
+
+/// A whole number from the environment.
+fn weighed_setting(name: String): int {
+    return int::parse(System::getEnv(name)!!);
+}
+
+/// Writes people `WEIGHED_FROM` to `WEIGHED_TO` - 1 of `<e:weighed>`, `WEIGHED_PACKED` of them side by side.
+fn weighed_build() {
+    weighed_people("<e:weighed>", weighed_setting("WEIGHED_FROM"), weighed_setting("WEIGHED_TO"), weighed_setting("WEIGHED_PACKED"));
+}
+
+/// Writes the hubs of `<e:weighed>`, after its `WEIGHED_PEOPLE` people, `<e:hubL>` with `WEIGHED_LARGE` links, then
+/// writes its incoming links on their objects.
+fn weighed_finish() {
+    weighed_hubs("<e:weighed>", weighed_setting("WEIGHED_PEOPLE"), weighed_setting("WEIGHED_LARGE"));
+    weighed_settle("<e:weighed>");
+}
+
+/// What the query `text` reads over every graph, as `diagnostic::reads` gives it on a deployment: run by
+/// `greycat run`, whose identity is not that of an account of the project.
+fn weighed_reads(text: String): String {
+    return SpEngine::reads_of(text, true);
+}

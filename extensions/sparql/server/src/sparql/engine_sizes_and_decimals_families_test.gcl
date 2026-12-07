@@ -1,0 +1,184 @@
+// Families of the rules of `engine_sizes_and_decimals_test.gcl`, which asserts one case of each; this file asserts the
+// whole class: splitting a text is linear, every IRI written out is counted and capped, the search is chosen from the
+// pattern, and a repetition count that is too large is an error of the pattern.
+
+fn lexer_rep(text: String, times: int): String {
+    var b = Buffer {};
+    for (var i = 0; i < times; i++) {
+        b.add(text);
+    }
+    return b.toString();
+}
+
+/// The steps counted while a text is split into tokens.
+fn lexer_lexed(text: String): int {
+    var limits = SpLimits::of(60, 0);
+    SpLexer::tokens(text, limits);
+    return limits.ticks;
+}
+
+@test
+fn test_the_lexer_is_linear_whatever_the_text() {
+    // The class of `test_the_lexer_reads_a_text_once`: for every shape of text, doubling the size doubles the number of
+    // splitting steps, within a tenth. The steps follow the characters read: a second reading (the square of the text)
+    // would show here.
+    var forms = ["a.", "a.b.c ", "a-b.", "<a> ", "<a", "< ", "p:a.b. ", "p:a\\.b ", "?x ", "\"abc\" ", "\"a\\\"b\" ", "'''a''' ", "_:b.c. ", "12.5e3 ", "1.", "@fr-FR ", "# c\n", "a:b:c ",
+        "..", "a..", ":", "::", "a.b:c.d ", "^^", "<=>", "\"\"\"x\"\"\"", "é.", "p:%41.", "a.b.c.d.e.f.g.h:", ". . ", "-.-.", "_:", "?", "\t\n "];
+    var worst = 0.0;
+    for (var f = 0; f < forms.size(); f++) {
+        var small = 0;
+        var large = 0;
+        try {
+            small = lexer_lexed(lexer_rep(forms[f], 4000));
+            large = lexer_lexed(lexer_rep(forms[f], 8000));
+        } catch (e) {
+            // a shape the lexer refuses: nothing to measure
+            continue;
+        }
+        var ratio = (large as float) / (small as float);
+        if (ratio > worst) {
+            worst = ratio;
+        }
+        if (ratio > 2.1 || ratio < 1.9) {
+            println("lexer, family: \"${forms[f]}\": ${small} steps for 4,000 times, ${large} for 8,000");
+        }
+        Assert::isTrue(ratio <= 2.1 && ratio >= 1.9);
+        // and the steps follow the size: at least one per sixteen characters
+        Assert::isTrue(large >= forms[f].size() * 8000 / 16);
+    }
+    println("lexer, family: ${forms.size()} shapes, largest ratio ${worst}");
+    // a text with dots gives the tokens of the grammar
+    var words = SpLexer::tokens("a.b.c:d.e. x.y .z", SpLimits::of(60, 0));
+    var texts = Buffer {};
+    for (var i = 0; i < words.size(); i++) {
+        texts.add("${words[i].kind}=${words[i].text} ");
+    }
+    Assert::equals(texts.toString(), "pname=a.b.c:d.e punct=. word=x punct=. word=y punct=. word=z end= ");
+}
+
+fn lexer_told(text: String, update: bool, limits: SpLimits): String {
+    try {
+        if (update) {
+            SpParser::parse_update_within(text, limits);
+        } else {
+            SpParser::parse_within(text, limits);
+        }
+        return "parsed";
+    } catch (e) {
+        return e.message ?? "no message";
+    }
+}
+
+@test
+fn test_every_iri_written_out_is_counted_and_capped() {
+    // The class of `test_a_prefix_written_out_…` and `test_a_base_written_out_…`: every IRI the parser writes out
+    // (prefixed name, relative IRI, in a query as in an update, wherever it is written) is counted in what the query
+    // holds, and a PREFIX or BASE IRI that is too long is refused when the query is parsed.
+    var long = lexer_rep("abcdefgh", 250);
+    var uses = 1500;
+    var forms = [
+        "PREFIX p: <http://example.org/${long}> SELECT * { VALUES ?x { ${lexer_rep("p:a ", uses)} } }",
+        "BASE <http://example.org/${long}/> SELECT * { VALUES ?x { ${lexer_rep("<a> ", uses)} } }",
+        "PREFIX p: <http://example.org/${long}> SELECT * { ${lexer_rep("?s p:a ?o . ", uses)} }",
+        "PREFIX p: <http://example.org/${long}> SELECT * { ?s ?p ?o FILTER(?o IN (${lexer_rep("p:a, ", uses)} p:b)) }",
+        "PREFIX p: <http://example.org/${long}> SELECT * { ${lexer_rep("?s ?p p:a . ", uses)} }",
+        "PREFIX p: <http://example.org/${long}> SELECT * { ${lexer_rep("?s p:a/p:b|^p:c ?o . ", uses / 3)} }",
+        "BASE <http://example.org/${long}/> PREFIX p: <x/> SELECT * { VALUES ?x { ${lexer_rep("p:a ", uses)} } }",
+        "PREFIX p: <http://example.org/${long}> CONSTRUCT { ${lexer_rep("?s p:a ?o . ", uses)} } WHERE { ?s ?p ?o }",
+    ];
+    for (var i = 0; i < forms.size(); i++) {
+        var limits = SpLimits::of(60, 0);
+        Assert::equals(lexer_told(forms[i], false, limits), "parsed");
+        if (limits.made < uses * long.size()) {
+            println("IRIs written out, family, shape ${i}: ${limits.made} bytes counted for ${uses * long.size()} bytes of IRIs");
+        }
+        Assert::isTrue(limits.made >= uses * long.size());
+    }
+    var updates = [
+        "PREFIX p: <http://example.org/${long}> INSERT DATA { ${lexer_rep("p:a p:b p:c . ", uses / 3)} }",
+        "BASE <http://example.org/${long}/> DELETE DATA { ${lexer_rep("<a> <b> <c> . ", uses / 3)} }",
+        "PREFIX p: <http://example.org/${long}> DELETE { ${lexer_rep("?s p:a ?o . ", uses)} } WHERE { ?s ?p ?o }",
+    ];
+    for (var i = 0; i < updates.size(); i++) {
+        var limits = SpLimits::of(60, 0);
+        Assert::equals(lexer_told(updates[i], true, limits), "parsed");
+        Assert::isTrue(limits.made >= uses * long.size());
+    }
+    // above the ceiling: refused when parsed, before any use
+    var too_long = lexer_rep("a", SpParser::PREFIX_MAX);
+    var refused = ["PREFIX p: <http://example.org/${too_long}> SELECT * { ?s p:a ?o }", "BASE <http://example.org/${too_long}/> SELECT * { ?s <a> ?o }"];
+    for (var i = 0; i < refused.size(); i++) {
+        Assert::isTrue(lexer_told(refused[i], false, SpLimits::of(60, 0)).startsWith("the IRI of a "));
+        Assert::isTrue(lexer_told(refused[i].replace("SELECT * { ?s", "INSERT { ?s <e:p> ?o } WHERE { ?s"), true, SpLimits::of(60, 0)).startsWith("the IRI of a "));
+    }
+    // under a small budget, the query is refused by the budget, not held
+    var small = SpLimits::of(60, 0);
+    small.made_max = 1024 * 1024;
+    small.read_share = 0; // what the query builds, not what it reads (TRIPLESTORE_READ_WEIGHT_PERCENT)
+    Assert::isTrue(lexer_told(forms[0], false, small).startsWith("execution: limit exceeded"));
+}
+
+fn lexer_steps(pattern: String, flags: String, text: String): int {
+    var r = Regex::compile(pattern, flags);
+    r.found(text);
+    return r.steps;
+}
+
+@test
+fn test_the_search_is_chosen_from_the_pattern() {
+    // The class of `test_an_ordinary_alternation_costs_at_most_thirty_steps_per_character`: a pattern made of alternatives is not read
+    // twice. Whatever the number of alternatives, searching a text where none of them occurs costs at most two steps
+    // per alternative and per character, plus four.
+    var text = lexer_rep("the cat naps. ", 128);
+    var words = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa", "lambda", "mu", "nu", "xi", "omicron", "pi", "rho", "sigma", "tau", "upsilon",
+        "phi", "chi", "psi", "omega", "nantes", "brest", "rennes", "lyon", "paris", "lille", "metz", "nice", "pau", "sete", "agen", "albi", "auch", "dax", "gap", "laon"];
+    for (var count = 1; count <= 40; count++) {
+        var b = Buffer {};
+        for (var i = 0; i < count; i++) {
+            if (i > 0) {
+                b.add("|");
+            }
+            b.add(words[i]);
+        }
+        var plain = Regex::compile(b.toString(), "");
+        Assert::isFalse(plain.found(text));
+        Assert::isTrue(plain.steps <= (4 + 2 * count) * (text.size() + 16));
+        // the search without backtracking is not used: the pattern is not compiled into instructions
+        Assert::equals(plain.prog_op.size(), 0);
+        var folded = Regex::compile("(${b.toString()})s?", "i");
+        Assert::isFalse(folded.found(text));
+        Assert::equals(folded.prog_op.size(), 0);
+    }
+    // The class of `test_an_ordinary_pattern_answers_on_a_text_of_900_kb`: a pattern that starts with an unbounded
+    // repetition goes straight to the search without backtracking, and answers on a text at the ceiling of a value
+    // (1 MB), whatever it repeats.
+    var long = lexer_rep("a", 1000000);
+    var openings = [".*mot", ".+mot", "a*b", "[a-z]*!", "\\w+@", "(?:a|b)*c", "a*", ".*"];
+    for (var i = 0; i < openings.size(); i++) {
+        var r = Regex::compile(openings[i], "");
+        var expected = openings[i] == "a*" || openings[i] == ".*";
+        Assert::equals(r.found(long), expected);
+        Assert::isTrue(r.steps < Regex::STEPS_MAX);
+    }
+    // anchored, the same pattern stays with backtracking: a single position is tried
+    var anchored = Regex::compile("^.*mot", "");
+    Assert::isFalse(anchored.found(long));
+    Assert::equals(anchored.prog_op.size(), 0);
+    // a pattern that is costly for backtracking hands over, and the abandoned steps no longer count
+    var nested = Regex::compile("(a+)+b", "");
+    Assert::isFalse(nested.found(lexer_rep("a", 200000)));
+    Assert::isTrue(nested.prog_op.size() > 0);
+    // The class of `test_a_repetition_too_large_is_an_error_of_the_pattern`: a repetition count that is too large is an
+    // error of the pattern, at parsing
+    var counts = ["a{99999999999999999999}", "a{1,99999999999999999999}", "a{100001}", "(ab){99999999999999999999,}", "a{0,100001}"];
+    for (var i = 0; i < counts.size(); i++) {
+        var told = "";
+        try {
+            Regex::compile(counts[i], "");
+        } catch (e) {
+            told = e.message ?? "";
+        }
+        Assert::isTrue(told.startsWith("regular expression: repetition too large"));
+    }
+    Assert::isTrue(Regex::compile("a{100000}", "").found(lexer_rep("a", 100000)));
+}

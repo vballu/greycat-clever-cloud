@@ -1,0 +1,11 @@
+# Example list of queries run after every GreyCat start (GC_WARM_UP=1), one per line.
+# Each installation writes its own from its real usage, and names it with GC_WARM_UP_FILE: only the data these
+# queries read will already be in memory.
+# These read the example graph of the local walkthrough (extensions/sparql/docs/examples/example.ttl, graph
+# http://example.org/graph/cities): the root of each index and a few resources.
+SELECT ?p ?o { GRAPH <http://example.org/graph/cities> { <http://example.org/nantes> ?p ?o } }
+SELECT ?c ?l { GRAPH <http://example.org/graph/cities> { ?c <http://example.org/river> <http://example.org/loire> . ?c <http://www.w3.org/2000/01/rdf-schema#label> ?l } }
+SELECT ?s { GRAPH <http://example.org/graph/cities> { ?s <urn:greycat:words> "loire" } } LIMIT 20
+SELECT ?s { GRAPH <http://example.org/graph/cities> { ?s <http://www.w3.org/2000/01/rdf-schema#label> "Nantes"@en } }
+SELECT ?s { GRAPH <http://example.org/graph/cities> { ?s a <http://example.org/City> } } LIMIT 100
+ASK { GRAPH <http://example.org/graph/cities> { <http://example.org/loire> <http://example.org/lengthKm> ?n } }

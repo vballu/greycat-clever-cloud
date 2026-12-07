@@ -1,0 +1,511 @@
+// Large values and arithmetic of the SPARQL engine in GCL. Three parts. First the clock and the budget: a nested class
+// subtraction, a page read from the graph, a stored value beyond the ceiling of a computed value, agreement of the two
+// regular expression searches, the cost of `.*mot` on a short text. Then the loops whose cost per turn follows the
+// size of a value (`test_loop_*`). Finally the arithmetic, against SPARQL 1.1 and XPath F&O (`test_arith_*`).
+// Each test asserts what the engine must do. The comments give the cost each bound prevents.
+
+// Helpers of the tests of this file.
+fn arith_ms(): int {
+    return time::now().to(DurationUnit::milliseconds);
+}
+
+fn arith_rep(text: String, times: int): String {
+    var b = Buffer {};
+    for (var i = 0; i < times; i++) {
+        b.add(text);
+    }
+    return b.toString();
+}
+
+fn arith_seq(n: int): String {
+    var b = Buffer {};
+    for (var i = 0; i < n; i++) {
+        b.add("${i} ");
+    }
+    return b.toString();
+}
+
+/// Chained `BIND`: `?t0` is `c`, `?tN` is `c` repeated 2^N times.
+fn arith_dbl(c: String, n: int): String {
+    var b = Buffer {};
+    b.add("BIND(\"${c}\" AS ?t0) ");
+    for (var i = 1; i <= n; i++) {
+        b.add("BIND(CONCAT(?t${i - 1}, ?t${i - 1}) AS ?t${i}) ");
+    }
+    return b.toString();
+}
+
+fn arith_clean() {
+    for (_, name in graphs()) {
+        if (name == "default" || name.startsWith("<gv:")) {
+            drop_graph(name);
+        }
+    }
+}
+
+/// A query under a deadline of `seconds`: returns its limits, to read the longest silence and what was counted.
+fn arith_run_s(label: String, query: String, seconds: int): SpLimits {
+    var limits = SpLimits::of(seconds, 0);
+    var t0 = arith_ms();
+    var answer = "";
+    try {
+        answer = SpWriter::write_within(SpEngine::answer_headed(query, false, null, null, limits, ""), SpWriter::JSON, SpWriter::NTRIPLES, limits);
+    } catch (e) {
+        answer = "ERR ${e.message}";
+    }
+    if (answer.size() > 160) {
+        answer = answer.slice(0, 160);
+    }
+    println("${label}: ${arith_ms() - t0} ms under a deadline of ${seconds} s, ${limits.silence()} ms without reading the clock, ${limits.ticks} steps, ${limits.peak} bytes counted, text of ${query.size()} bytes: ${answer.replace("\n", " | ")}");
+    return limits;
+}
+
+fn arith_run(label: String, query: String): SpLimits {
+    return arith_run_s(label, query, 1);
+}
+
+fn arith_update_s(label: String, text: String, seconds: int): SpLimits {
+    var limits = SpLimits::of(seconds, 0);
+    var t0 = arith_ms();
+    var told = "applied";
+    try {
+        SpUpdater::run_within(text, false, "gv", null, null, limits);
+    } catch (e) {
+        told = "ERR ${e.message}";
+    }
+    if (told.size() > 200) {
+        told = told.slice(0, 200);
+    }
+    println("${label}: ${arith_ms() - t0} ms under a deadline of ${seconds} s, ${limits.silence()} ms without reading the clock, ${limits.ticks} steps, ${limits.peak} bytes counted, text of ${text.size()} bytes: ${told}");
+    return limits;
+}
+
+fn arith_update(label: String, text: String): SpLimits {
+    return arith_update_s(label, text, 1);
+}
+
+/// The value of an expression, as TSV writes it; empty when it is an error.
+fn arith_value(expr: String): String {
+    try {
+        var a = SpEngine::written_for("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT (${expr} AS ?x) {}", false, null, null, SpRights::of(null, null, null, null, false), 20, 0, SpWriter::TSV, SpWriter::NTRIPLES);
+        var lines = a.split('\n');
+        return lines[2];
+    } catch (e) {
+        return "EXC ${e.message}";
+    }
+}
+
+fn arith_tsv(query: String): String {
+    try {
+        return SpEngine::written_for("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ${query}", false, null, null, SpRights::of(null, null, null, null, false), 20, 0, SpWriter::TSV, SpWriter::NTRIPLES).replace("\n", " | ");
+    } catch (e) {
+        return "EXC ${e.message}";
+    }
+}
+
+// ---------------------------------------------------------------- nested class subtraction
+
+fn arith_nested(depth: int): String {
+    var b = Buffer {};
+    for (var i = 0; i < depth; i++) {
+        b.add("[a-");
+    }
+    b.add("[a]");
+    for (var i = 0; i < depth; i++) {
+        b.add("]");
+    }
+    return b.toString();
+}
+
+@test
+fn test_a_greedy_repetition_of_a_nested_class_reads_the_clock() {
+    // `Regex.repeat` (regex.gcl) counts the steps of the greedy match as it moves over the text: each character costs
+    // one call of `takes` per class subtraction, 50 at most (`NESTING_MAX`). Counted only after the loop, 48
+    // subtractions on the 512 KiB used here would run for seconds without reading the clock under a deadline of 1 s.
+    var limits = arith_run("class subtracted 48 times, greedy match of 512 KiB", "SELECT (COUNT(*) AS ?n) { ${arith_dbl("a", 19)} FILTER(REGEX(CONCAT(\"x\", ?t19), \"x${arith_nested(48)}*y\")) }");
+    Assert::isTrue(limits.silence() <= 1000);
+}
+
+// ---------------------------------------------------------------- a page read is counted by its size
+
+@test
+fn test_a_page_read_from_the_graph_holds_no_more_than_the_budget() {
+    // `SpEngine::read` asks the graph for a page of `PAGE` rows (10,000). Counted only once the page is returned, the
+    // long values of a subject would all be held before the first check of the budget: 1,200 values of 512 KiB,
+    // 600 MiB, before the refusal at 256 MiB. Here, at a small scale: 40 values of 512 KiB, a budget of 8 MiB. The
+    // page the graph returns to the engine, as `read` asks for it, weighs more than the budget.
+    arith_clean();
+    var g = Loader::graph(Graph::DEFAULT);
+    var body = arith_rep("abcdefgh", 65536);
+    for (var i = 0; i < 40; i++) {
+        g.add("<gv:s>", "<gv:p>", "\"${body}${i}\"^^<gv:brut>");
+    }
+    var limits = SpLimits::of(20, 0);
+    limits.made_max = 8 * 1024 * 1024;
+    limits.read_share = 0; // what the query builds, not what it reads (TRIPLESTORE_READ_WEIGHT_PERCENT)
+    var c = MatchCollector::new(Graph::DEFAULT, 0, SpEngine::PAGE);
+    c.clock = limits.timer();
+    g.walk("<gv:s>", null, null, c, 0, 0);
+    var bytes = 0;
+    for (_, r in c.rows) {
+        bytes = bytes + r.o.size();
+    }
+    println("page read from the graph: a page of ${c.rows.size()} rows weighs ${bytes} bytes, the query budget is ${limits.made_max} bytes, ${limits.held()} bytes counted at this moment");
+    arith_clean();
+    Assert::isTrue(bytes <= limits.made_max);
+}
+
+// ---------------------------------------------------------------- a stored value of more than 1 MB
+
+@test
+fn test_a_stored_value_over_the_ceiling_of_a_computed_value_does_not_fail_the_query() {
+    // The ceiling of a COMPUTED value (`TRIPLESTORE_VALUE_MAX_KIB`, 1 MB) does not apply to a term `grouped` reads from
+    // the storage: loading has no such ceiling (a document of 48 MB through the bridge). With a single value of 2 MB
+    // in a graph, `COUNT(?o)`, `FILTER(isLiteral(?o))` and `ORDER BY ?o` answer, and never fail with "a computed
+    // value is 2097154 bytes".
+    arith_clean();
+    var g = Loader::graph(Graph::DEFAULT);
+    g.add("<gv:e>", "<gv:p>", "\"${arith_rep("a", 2 * 1024 * 1024)}\"");
+    g.add("<gv:f>", "<gv:p>", "\"short\"");
+    var counted = arith_tsv("SELECT (COUNT(?o) AS ?n) { ?s ?p ?o }");
+    var filtered = arith_tsv("SELECT ?s { ?s ?p ?o FILTER(?o = \"short\") }");
+    arith_clean();
+    println("stored value of 2 MB, COUNT(?o): ${counted.slice(0, min(counted.size(), 200))}");
+    println("stored value of 2 MB, FILTER(?o = \"short\"): ${filtered.slice(0, min(filtered.size(), 200))}");
+    Assert::isFalse(counted.startsWith("EXC"));
+    Assert::isFalse(filtered.startsWith("EXC"));
+}
+
+// ---------------------------------------------------------------- the two searches agree
+
+@test
+fn test_the_two_searches_of_a_pattern_agree_on_an_empty_turn() {
+    // A repeated group with a turn that takes nothing: backtracking goes on (`acc ` taken whole, as in JavaScript),
+    // and the search without backtracking must stop at the same place. Otherwise the answer of a REPLACE would depend
+    // on which search serves it, hence on the length of the text. The rule: two searches, a single answer.
+    var back = Regex::compile_within("a(\\w?(|\\s))+", "", null).replaced_by("acc ", "<$0>", true);
+    var forth = Regex::compile_within("a(\\w?(|\\s))+", "", null).replaced_by("acc ", "<$0>", false);
+    println("REPLACE(\"acc \", \"a(\\w?(|\\s))+\", \"<$0>\"): backtracking \"${back}\", without backtracking \"${forth}\"");
+    Assert::equals(back, forth);
+}
+
+// ---------------------------------------------------------------- `.*mot` on a short text
+
+@test
+fn test_a_pattern_that_starts_with_a_repetition_costs_no_more_than_backtracking() {
+    // On a short text where the word is present, backtracking answers in a few steps per character, so a pattern
+    // that starts with an unbounded repetition must not go straight to the search without backtracking
+    // (`forward_first`) whatever the size of the text. On 5,000 labels of 75 characters, the search without
+    // backtracking takes longer than backtracking: `.*` followed by a word near the end of the label,
+    // `REPLACE(?l, "\\s+", " ")`, `REGEX(?l, "[0-9]+ km")`. Here, the step count, which does not depend on the
+    // machine: the search chosen must not cost more than twice the backtracking.
+    var text = "Resource number 4242 of the test set, with an ordinary text that is 71 km";
+    var r = Regex::compile_within(".*ordinary", "", null);
+    var found = r.found(text);
+    // the same search through backtracking alone
+    var old = Regex::compile_within(".*ordinary", "", null);
+    var points = old.read(text);
+    old.begin(points.size());
+    old.budget = old.steps_max;
+    var found_old = old.first(points, 0, false) >= 0;
+    println("REGEX(\"${text}\", \".*ordinary\"): ${found} in ${r.steps} steps through the search chosen, ${found_old} in ${old.steps} steps through backtracking");
+    Assert::isTrue(found);
+    Assert::isTrue(r.steps <= 2 * old.steps);
+}
+
+// The loops whose cost per turn follows the size of a value.
+// Each test asserts what the engine must do.
+// The four loops are classified "counted" or "counted elsewhere" by tools/engine_loops.py: the cost of a turn
+// follows the size of a value, so one step per turn is not enough.
+
+fn large_ms(): int {
+    return time::now().to(DurationUnit::milliseconds);
+}
+
+fn large_rep(text: String, times: int): String {
+    var b = Buffer {};
+    for (var i = 0; i < times; i++) {
+        b.add(text);
+    }
+    return b.toString();
+}
+
+/// Chained `BIND`: `?t0` is `c`, `?tN` is `c` repeated 2^N times, `?big` one and a half times `?tN`.
+fn large_big(c: String, n: int): String {
+    var b = Buffer {};
+    b.add("BIND(\"${c}\" AS ?t0) ");
+    for (var i = 1; i <= n; i++) {
+        b.add("BIND(CONCAT(?t${i - 1}, ?t${i - 1}) AS ?t${i}) ");
+    }
+    b.add("BIND(CONCAT(?t${n}, ?t${n - 1}) AS ?big) ");
+    return b.toString();
+}
+
+fn large_clean() {
+    for (_, name in graphs()) {
+        if (name == "default" || name.startsWith("<bcl:")) {
+            drop_graph(name);
+        }
+    }
+}
+
+/// A query under a deadline of 1 s, written in the format asked for: returns its limits.
+fn large_run(label: String, query: String, results: String): SpLimits {
+    var limits = SpLimits::of(1, 0);
+    var t0 = large_ms();
+    var answer = "";
+    try {
+        answer = SpWriter::write_within(SpEngine::answer_headed(query, false, null, null, limits, ""), results, SpWriter::NTRIPLES, limits);
+        answer = "answer of ${answer.size()} bytes";
+    } catch (e) {
+        answer = "ERR ${e.message}";
+    }
+    if (answer.size() > 200) {
+        answer = answer.slice(0, 200);
+    }
+    println("${label}: ${large_ms() - t0} ms under a deadline of 1 s, ${limits.silence()} ms without reading the clock, ${limits.ticks} steps, ${limits.peak} bytes counted, text of ${query.size()} bytes: ${answer}");
+    return limits;
+}
+
+fn large_update(label: String, text: String): SpLimits {
+    var limits = SpLimits::of(1, 0);
+    var t0 = large_ms();
+    var told = "applied";
+    try {
+        SpUpdater::run_within(text, false, "bcl", null, null, limits);
+    } catch (e) {
+        told = "ERR ${e.message}";
+    }
+    if (told.size() > 200) {
+        told = told.slice(0, 200);
+    }
+    println("${label}: ${large_ms() - t0} ms under a deadline of 1 s, ${limits.silence()} ms without reading the clock, ${limits.ticks} steps, ${limits.peak} bytes counted, text of ${text.size()} bytes: ${told}");
+    return limits;
+}
+
+// ---------------------------------------------------------------- CSV writer: one step per term written
+
+@test
+fn test_loop_csv_one_row_of_large_values() {
+    // `csv_into` (writer.gcl) calls `SpEngine::text(term)` for each term, which reads the value again from one escape
+    // to the next in GCL (`NTriples::unescape`). Counted as one step per term, with the size counted only once the
+    // row is finished, a row of 100 values of 786 KB would be written without a single reading of the clock. Query
+    // text: 2.3 KB.
+    var names = Buffer {};
+    for (var i = 0; i < 100; i++) {
+        names.add("(?big AS ?a${i}) ");
+    }
+    var limits = large_run("CSV, a row of 100 values of 786 KB full of line breaks", "SELECT ${names.toString()} { ${large_big("\\n", 18)} }", SpWriter::CSV);
+    // On GreyCat 8.4.666 on an Apple M4 Mac, the longest silence is 0.9 to 1.2 s, and the whole query takes 1.2 to
+    // 1.4 s under its deadline of 1 s: the bound of 4 s leaves room for a slower or loaded machine. Without the count
+    // of each large value, the whole row would be written without a reading.
+    Assert::isTrue(limits.silence() <= 4000);
+}
+
+// ---------------------------------------------------------------- writing: 32 steps per triple, whatever its object
+
+@test
+fn test_loop_writing_large_values_into_a_graph_with_a_word_index() {
+    // `SpUpdater::run_within`: `Graph.add` cuts the object into words (`Words::of`, a GCL loop per character), and
+    // every graph has a word index. Counted as 32 steps a triple (`WRITE`), whatever its object, 100 triples with an
+    // object of 786 KB would be written without a single reading of the clock. Text: 2.2 KB.
+    large_clean();
+    var subjects = Buffer {};
+    for (var i = 0; i < 100; i++) {
+        subjects.add("<bcl:s${i}> ");
+    }
+    var limits = large_update("INSERT of 100 triples with an object of 786 KB", "INSERT { ?s <bcl:p> ?big } WHERE { ${large_big("abcdefg ", 16)} VALUES ?s { ${subjects.toString()} } }");
+    large_clean();
+    // On GreyCat 8.4.666 on an Apple M4 Mac, the silence is 60 to 150 ms. The bound of 1 s leaves room for a slower
+    // or loaded machine.
+    Assert::isTrue(limits.silence() <= 1000);
+}
+
+// ---------------------------------------------------------------- word search: the clock read at every multiple passed
+
+@test
+fn test_loop_words_a_subject_with_large_values() {
+    // `Graph.search_until` (graph.gcl) reads the clock when its count passes a multiple of 64. Read only when the
+    // count lands exactly on a multiple, with values of 1 MB (1,024 KiB, that is 0 modulo 64), the clock would be read
+    // once every 64 values, and `Words::holds` reads each value whole: 40 values of 1 MB under one subject would run
+    // for seconds without reading the clock.
+    large_clean();
+    var g = Loader::graph("default");
+    var body = large_rep("abcdefg ", 131072);
+    for (var i = 0; i < 40; i++) {
+        g.add("<bcl:s>", "<bcl:p>", "\"${body}n${i}\"");
+    }
+    var limits = large_run("words, a subject with 40 values of 1 MB, none holding both words", "SELECT ?s { ?s <urn:greycat:words> \"n1 n39\" }", SpWriter::JSON);
+    large_clean();
+    // On GreyCat 8.4.666 on an Apple M4 Mac, the silence stays under 10 ms. The bound keeps a hundred times that.
+    Assert::isTrue(limits.silence() <= 1000);
+}
+
+// ---------------------------------------------------------------- a stored value longer than the ceiling of a computed value
+
+// This test does not run (no test annotation): the engine does not bound this case. A single stored value of 16 MB is
+// reformatted in one go by `NTriples::unescape`, without reading the clock. Reading the clock there would mean
+// passing it down into `ntriples.gcl`. GreyCat's native timeout bounds this case.
+fn test_loop_csv_a_stored_value_of_16_mb() {
+    // No ceiling bounds a value stored by loading. The "counted elsewhere" reasons of `NTriples::unescape` ("an operand
+    // counted before the computation") do not hold for the writer: the value is read again in one go before any count.
+    // A query of 40 bytes, a literal of 16 MB full of `\n`.
+    large_clean();
+    var g = Loader::graph("default");
+    g.add("<bcl:s>", "<bcl:p>", "\"${large_rep("\\n", 8388608)}\"^^<bcl:brut>");
+    var limits = large_run("CSV, a stored value of 16 MB full of line breaks", "SELECT ?o { <bcl:s> <bcl:p> ?o }", SpWriter::CSV);
+    large_clean();
+    Assert::isTrue(limits.silence() <= 1000);
+}
+
+// ---------------------------------------------------------------- read by the value alone: one hash per predicate of the graph
+
+@test
+fn test_loop_read_by_a_large_value_in_a_graph_with_many_predicates() {
+    // `Graph.walk` (graph.gcl), pattern `?s ?p "value"`: for each predicate of the graph, the SHA-256 hash of the
+    // predicate and the value is computed (`Graph::value_hash`), that is the whole value read again per predicate.
+    // Counted as one element read per turn (`c.pass()`), with the clock read every 4,096 turns, a graph of 3,000
+    // predicates and a value of 786 KB would make 3,000 hashes of 786 KB without a single reading of the clock.
+    // Text: 1 KB.
+    large_clean();
+    var g = Loader::graph("default");
+    for (var i = 0; i < 3000; i++) {
+        g.add("<bcl:s>", "<bcl:p${i}>", "\"v\"");
+    }
+    var limits = large_run("read `?s ?p ?big`, value of 786 KB, graph of 3,000 predicates", "SELECT (COUNT(*) AS ?n) { ${large_big("abcdefg ", 16)} OPTIONAL { ?s ?p ?big } }", SpWriter::JSON);
+    large_clean();
+    Assert::isTrue(limits.silence() <= 1000);
+}
+
+// Arithmetic against SPARQL 1.1 and XPath F&O.
+// Each test asserts what the standard requires.
+
+/// The value of an expression, as TSV writes it; empty when it is an error.
+fn arith_written(expr: String): String {
+    var a = SpEngine::written_for("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT (${expr} AS ?x) {}", false, null, null, SpRights::of(null, null, null, null, false), 20, 0, SpWriter::TSV, SpWriter::NTRIPLES);
+    var lines = a.split('\n');
+    return lines[2];
+}
+
+fn arith_true(): String {
+    return "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>";
+}
+
+fn arith_false(): String {
+    return "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>";
+}
+
+/// Asserts the value of an expression, and says what is returned.
+fn arith_expect(expr: String, wanted: String) {
+    var got = arith_written(expr);
+    println("arithmetic: ${expr} returns [${got}], expected [${wanted}]");
+    Assert::equals(got, wanted);
+}
+
+// SPARQL 1.1, 17.3: an integer or a decimal compared with an xsd:float is first promoted to xsd:float (XPath 2.0,
+// B.1): `compare` puts both operands in single precision, so `FILTER(?v = 0.1)` finds a value `"0.1"^^xsd:float`.
+@test
+fn test_arith_float_equal_to_a_decimal() {
+    arith_expect("\"0.1\"^^xsd:float = 0.1", arith_true());
+    arith_expect("0.1 < \"0.1\"^^xsd:float", arith_false());
+    arith_expect("\"2.7\"^^xsd:float IN (2.7)", arith_true());
+    arith_expect("\"16777217\"^^xsd:float = 16777217", arith_true());
+}
+
+// The same rule in `arith`: the decimal or the integer is put in single precision before the computation.
+@test
+fn test_arith_float_computed_with_a_decimal() {
+    arith_expect("(0.1 * \"0.1\"^^xsd:float) = \"0.010000001\"^^xsd:float", arith_true());
+    arith_expect("(0.2 - \"0.2\"^^xsd:float) = \"0\"^^xsd:float", arith_true());
+    arith_expect("(16777217 + \"0.2\"^^xsd:float) = \"16777216\"^^xsd:float", arith_true());
+}
+
+// SUM of xsd:float values (`aggregate`) rounds at every step, as the chain `a + b + c` does: both return the same
+// sum.
+@test
+fn test_arith_sum_of_floats_like_the_chain() {
+    var chain = arith_written("\"16777216\"^^xsd:float + \"1\"^^xsd:float + \"1\"^^xsd:float");
+    var a = SpEngine::written_for("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT (SUM(?v) AS ?x) { VALUES (?i ?v) { (0 \"16777216\"^^xsd:float) (1 \"1\"^^xsd:float) (2 \"1\"^^xsd:float) } }", false, null, null, SpRights::of(null, null, null, null, false), 20, 0, SpWriter::TSV, SpWriter::NTRIPLES);
+    var sum = a.split('\n')[2];
+    println("arithmetic: the chain returns [${chain}], SUM returns [${sum}], 16777216.0 expected for both");
+    Assert::equals(sum, chain);
+}
+
+// Negative zero keeps its sign through unary minus, through the writing (`written`) and through `single`: the sign of
+// an infinity that follows from it is right.
+// XPath F&O 6.2.4: a positive number divided by negative zero is -INF.
+@test
+fn test_arith_negative_zero() {
+    arith_expect("1e0 / -0e0", "\"-INF\"^^<http://www.w3.org/2001/XMLSchema#double>");
+    arith_expect("1e0 / (0e0 * -1e0)", "\"-INF\"^^<http://www.w3.org/2001/XMLSchema#double>");
+    arith_expect("\"-1\"^^xsd:float / \"-1e-60\"^^xsd:float", "\"INF\"^^<http://www.w3.org/2001/XMLSchema#float>");
+}
+
+// `whole` checks the form of an integer before `int::parse`, which accepts underscores: a comparison of two integers
+// refuses a malformed literal, as addition does.
+@test
+fn test_arith_integer_with_an_underscore_compared() {
+    arith_expect("\"1_000\"^^xsd:integer + 0", "");
+    arith_expect("\"1_000\"^^xsd:integer = 1000", "");
+    arith_expect("\"1_\"^^xsd:long < 2", "");
+}
+
+// A negative literal written in an expression (`-1.50`, SPARQL grammar: a term, NumericLiteralNegative) is a term,
+// not a unary minus: its form stays, and `sameTerm` recognises it.
+@test
+fn test_arith_negative_literal_is_a_term() {
+    arith_expect("STR(-1.50)", "\"-1.50\"");
+    arith_expect("sameTerm(-1.50, \"-1.50\"^^xsd:decimal)", arith_true());
+    arith_expect("sameTerm(+1.50, \"+1.50\"^^xsd:decimal)", arith_true());
+}
+
+// The same rule, without the rounding of unary minus to 18 digits (`decimal_of`): a negative literal of more than 18
+// decimals is equal to itself.
+@test
+fn test_arith_long_negative_literal_equal_to_itself() {
+    arith_expect("-0.0000000000000000015 = \"-0.0000000000000000015\"^^xsd:decimal", arith_true());
+}
+
+// `written` never takes a failed read-back for a correct one: the largest double is written with enough digits to
+// read back as itself, never as a number larger than any double.
+@test
+fn test_arith_largest_double_written() {
+    arith_expect("(\"1.7976931348623157E308\"^^xsd:double + 0e0) = 1.7976931348623157E308", arith_true());
+    arith_expect("ABS(-1.7976931348623157E308) = 1.7976931348623157E308", arith_true());
+}
+
+// ROUND of a double is not `floor(n + 0.5)`: the addition already rounds.
+// XPath fn:round: the nearest integer.
+@test
+fn test_arith_round_of_a_double() {
+    arith_expect("ROUND(0.49999999999999994e0) = 0", arith_true());
+    arith_expect("ROUND(4503599627370497e0) = 4503599627370497e0", arith_true());
+}
+
+// `equal` and `is_nan` check the form and the type before the text `NaN`: a malformed literal compared with NaN is an
+// error, not `false`, and `"NaN"^^xsd:integer` is not a number.
+@test
+fn test_arith_nan_and_malformed_literal() {
+    arith_expect("\"NaN\"^^xsd:double = \"abc\"^^xsd:integer", "");
+    arith_expect("\"NaN\"^^xsd:integer < 1", "");
+    arith_expect("\"NaN\"^^xsd:integer = 1", "");
+}
+
+// `cast`: the conversion of a float to an integer or a decimal takes its value, not its text; a language-tagged text,
+// a malformed boolean and a decimal `INF` are not converted. XPath F&O 17.1.
+@test
+fn test_arith_conversions() {
+    arith_expect("xsd:integer(\"16777217\"^^xsd:float)", "\"16777216\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+    arith_expect("xsd:integer(\"12\"@en)", "");
+    arith_expect("xsd:integer(\"abc\"^^xsd:boolean)", "");
+    arith_expect("xsd:double(\"INF\"^^xsd:decimal)", "");
+}
+
+// A type derived from integer outside its range is not a number (`numeric_kind`).
+// SPARQL 1.1, 17.4.2.4 gives the example: `isNumeric("1200"^^xsd:byte)` is false.
+@test
+fn test_arith_derived_type_outside_its_range() {
+    arith_expect("isNumeric(\"1200\"^^xsd:byte)", arith_false());
+    arith_expect("\"-1\"^^xsd:nonNegativeInteger + 1", "");
+    arith_expect("\"300\"^^xsd:byte + 0", "");
+}

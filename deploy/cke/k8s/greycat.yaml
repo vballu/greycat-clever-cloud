@@ -1,0 +1,169 @@
+# GreyCat alone on a Kubernetes cluster, its store on a block volume. OpenTofu renders this template with the values of
+# the module (kubernetes.tf, templatefile), then scripts/cke.py applies it with kubectl.
+# The program is the folder program.folder of this repository at code.commit, or of program.repository at
+# program.commit: the init container fetch (fetch.sh) fetches it and assembles the server folder, which the
+# container greycat builds, then starts with the launcher.
+#
+# Names: StatefulSet and Service `greycat`, volume `greycat-store`, ConfigMap `greycat-fetch`, Secrets
+# `greycat-accounts` (GC_ADMIN_PASSWORD and the password of each account), `greycat-read-tokens` (the read tokens of
+# the code and of the program, read by the init container only) and `greycat-restore` (optional, see README.md).
+# Every value of the module goes in through jsonencode: quoted, so that YAML reads a string whatever it holds (a digest
+# of digits only, or a namespace such as `yes`, would otherwise become a number or a boolean).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ${jsonencode(namespace)}
+  labels: ${jsonencode(labels)}
+---
+# data, never stringData: kubectl apply removes a key dropped from data, while a key dropped from stringData would stay,
+# and the launcher refuses the password setting of an account that no longer exists.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: greycat-accounts
+  namespace: ${jsonencode(namespace)}
+  labels: ${jsonencode(labels)}
+type: Opaque
+data: ${jsonencode(accounts)}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: greycat-read-tokens
+  namespace: ${jsonencode(namespace)}
+  labels: ${jsonencode(labels)}
+type: Opaque
+data: ${jsonencode(read_tokens)}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: greycat-fetch
+  namespace: ${jsonencode(namespace)}
+  labels: ${jsonencode(labels)}
+data:
+  fetch.sh: ${jsonencode(fetch_script)}
+---
+# The storage class: the default one of the cluster, unless storage_class names one. Without it, the manifest holds no
+# storageClassName at all: a null would ask kubectl apply to clear the class that the cluster filled in at creation, a
+# field it refuses to change, and every later apply would fail.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: greycat-store
+  namespace: ${jsonencode(namespace)}
+  labels: ${jsonencode(labels)}
+spec:
+  accessModes: ["ReadWriteOnce"]
+%{ if storage_class != null ~}
+  storageClassName: ${jsonencode(storage_class)}
+%{ endif ~}
+  resources:
+    requests:
+      storage: ${jsonencode(volume_size)}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: greycat
+  namespace: ${jsonencode(namespace)}
+  labels: ${jsonencode(labels)}
+spec:
+  # One pod: the old one stops before the new one starts. The launcher holds a lock on the store as well.
+  replicas: 1
+  serviceName: greycat
+  # Parallel: an update replaces the pod even when it is not ready. With the default OrderedReady, a pod that never
+  # starts (a bad setting, a failed build) blocks every later update until someone deletes it by hand.
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels: {app: greycat}
+  template:
+    metadata:
+      labels: {app: greycat}
+      annotations:
+        # a change of the fetch script, of a password or of a read token starts the pod again
+        greycat/configuration: ${jsonencode(configuration)}
+    spec:
+%{ if affinity != null ~}
+      affinity: ${jsonencode(affinity)}
+%{ endif ~}
+      # The launcher stops GreyCat within GC_STOP_TIMEOUT_SECONDS, 270 s by default.
+      terminationGracePeriodSeconds: 300
+      # Without this, Kubernetes adds GREYCAT_PORT, GREYCAT_SERVICE_HOST... for the Service greycat, and the launcher
+      # refuses a GREYCAT_ setting it does not know: GreyCat would never start.
+      enableServiceLinks: false
+      # GreyCat does not call the Kubernetes API: no token of the cluster in the pod.
+      automountServiceAccountToken: false
+      initContainers:
+        - name: fetch
+          image: ${jsonencode(image)}
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -e
+              ${apt_install} git ca-certificates || exit
+              exec bash /fetch/fetch.sh
+          env: ${jsonencode([for k in sort(keys(fetch_environment)) : { name = k, value = fetch_environment[k] }])}
+          volumeMounts:
+            - {name: work, mountPath: /work}
+            - {name: fetch, mountPath: /fetch, readOnly: true}
+            - {name: read-tokens, mountPath: /secrets, readOnly: true}
+      containers:
+        - name: greycat
+          image: ${jsonencode(image)}
+          command: ["bash", "-c"]
+          # /app lies in the container itself: a restart in the same pod builds again from a clean copy of the
+          # assembled folder, without the gcdata link or the files/ folder of the last run, which the build refuses.
+          args:
+            - |
+              set -e
+              ${apt_install} curl unzip ca-certificates procps jq || exit
+              mkdir -p /app && cd /app && cp -a /work/assembled/. .
+              ./scripts/build.sh
+              exec ./scripts/run.sh
+          env:
+            # everything the launcher keeps lives there, on the volume: the store, its lock, its logs, files/ and the
+            # GreyCat archives (backups/)
+            - {name: GC_STORE_DIR, value: /data/store}
+%{ for k in sort(keys(greycat_environment)) ~}
+            - {name: ${k}, value: ${jsonencode(greycat_environment[k])}}
+%{ endfor ~}
+          envFrom:
+            - secretRef: {name: greycat-accounts}
+            # GC_MAINTENANCE=restore and a signed link to an archive in GC_RESTORE_URL, set only for a restore
+            - secretRef: {name: greycat-restore, optional: true}
+          ports:
+            - {name: http, containerPort: 8080}
+          resources: ${jsonencode(resources)}
+%{ if readiness ~}
+          # GET /ready answers 200 once every account is set up. A maintenance start (GC_MAINTENANCE) never does: the
+          # probe is left out while greycat_settings sets it.
+          readinessProbe:
+            httpGet: {path: /ready, port: 8080}
+            periodSeconds: 10
+%{ endif ~}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: work, mountPath: /work}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: greycat-store}
+        - name: work
+          emptyDir: {}
+        - name: fetch
+          configMap: {name: greycat-fetch}
+        - name: read-tokens
+          secret:
+            secretName: greycat-read-tokens
+            defaultMode: 0400
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: greycat
+  namespace: ${jsonencode(namespace)}
+  labels: ${jsonencode(labels)}
+spec:
+  selector: {app: greycat}
+  ports:
+    - {name: http, port: 8080, targetPort: 8080}

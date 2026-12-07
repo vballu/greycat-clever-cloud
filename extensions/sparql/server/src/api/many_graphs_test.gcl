@@ -1,0 +1,340 @@
+// Many graphs. Reading a pattern in a named graph or in the default graph does not read the node of the other graphs,
+// and the background turns do not read every graph again for each graph served: otherwise 200,000 graphs make
+// `/sparql` unusable for everyone. The 60-bit hash of a name can be computed by anyone, and names with the same hash
+// can be found offline: the second of a pair goes among the twins (`graph_twins`).
+// The tests measure no duration: they count the work (`SpLimits.ticks`, one step per graph walked, and the graphs
+// read by a background turn). Each test prints what it observes first.
+
+/// Enough graphs for a walk over all of them to show in the count; little room (one empty `Graph` node each).
+fn gn_crowd(): int {
+    return 2000;
+}
+
+/// The graphs of the crowd, created once: `gn_crowd_0` to `gn_crowd_1999`, without triples.
+fn gn_make_crowd() {
+    if (Graph::by_name("gn_crowd_0") != null) {
+        return;
+    }
+    for (var i = 0; i < gn_crowd(); i++) {
+        Graph::get_or_create("gn_crowd_${i}", 0, 256, null, 100);
+    }
+}
+
+/// The named graph and the default graph, with one triple each, and a text for the word search.
+fn gn_targets() {
+    Assert::isTrue(ingest("gn_target", ["<e:s> <e:p> \"boreal nord\" ."]).added <= 1);
+    Assert::isTrue(ingest("default", ["<e:gn_d> <e:p> \"austral sud\" ."]).added <= 1);
+    var g = Graph::by_name("gn_target")!!.resolve();
+    words_list_queue(g);
+}
+
+/// A read of one triple of a named graph or of the default graph does not read the other graphs: the work count stays
+/// small, whatever their number. Over the whole storage, the same pattern takes one step per graph: the count does see
+/// a walk.
+@test
+fn test_a_read_of_a_named_graph_does_not_read_the_other_graphs() {
+    gn_make_crowd();
+    gn_targets();
+    var named = SpLimits::read();
+    var page = Pattern::scanned("<urn:graph:gn_target>", "<e:s>", null, null, null, 10, named);
+    var by_default = SpLimits::read();
+    var page_default = Pattern::scanned("default", "<e:gn_d>", null, null, null, 10, by_default);
+    var words = SpLimits::read();
+    var found = Pattern::scanned("<urn:graph:gn_target>", null, Words::PREDICATE, "\"boreal\"", null, 10, words);
+    var matched = SpLimits::read();
+    var matched_page = Pattern::matched("<urn:graph:gn_target>", "<e:s>", null, null, 0, 10, matched);
+    // a subject no graph holds: the page does not fill up, every graph is read
+    var every = SpLimits::read();
+    var all = Pattern::scanned(null, "<e:gn_nowhere>", null, null, null, 10, every);
+    println("many graphs: ${Graph::count()} graphs; steps counted: named graph ${named.ticks}, default ${by_default.ticks}, words ${words.ticks}, match ${matched.ticks}; every graph ${every.ticks}");
+    Assert::equals(page.rows.size(), 1);
+    Assert::equals(page_default.rows.size(), 1);
+    Assert::equals(found.rows.size(), 1);
+    Assert::equals(matched_page.rows.size(), 1);
+    Assert::equals(all.rows.size(), 0);
+    Assert::isTrue(every.ticks >= gn_crowd());
+    Assert::isTrue(named.ticks < 100);
+    Assert::isTrue(by_default.ticks < 100);
+    Assert::isTrue(words.ticks < 100);
+    Assert::isTrue(matched.ticks < 100);
+}
+
+/// A next page of a read over the whole storage skips the graphs already read by their key: what it returns follows the
+/// first page, without skipping or repeating anything.
+@test
+fn test_a_cursor_over_every_graph_goes_on_where_it_stopped() {
+    gn_make_crowd();
+    Assert::isTrue(ingest("gn_cursor", ["<e:gn_s> <e:p> \"one\" .", "<e:gn_s> <e:p> \"two\" .", "<e:gn_s> <e:p> \"three\" ."]).added <= 3);
+    Assert::isTrue(ingest("gn_cursor2", ["<e:gn_s> <e:p> \"four\" .", "<e:gn_s> <e:p> \"five\" ."]).added <= 2);
+    var seen = Map<String, bool> {};
+    var cursor: String? = null;
+    var pages = 0;
+    // bounded: one page per triple of <e:gn_s> (five) at most, and one more turn
+    for (var k = 0; k < 20; k++) {
+        var page = Pattern::scanned(null, "<e:gn_s>", null, null, cursor, 1, SpLimits::read());
+        pages = pages + 1;
+        for (_, r in page.rows) {
+            var key = "${r.g} ${r.o}";
+            Assert::isNull(seen.get(key));
+            seen.set(key, true);
+        }
+        cursor = page.next;
+        if (cursor == null) {
+            break;
+        }
+    }
+    var once = Pattern::scanned(null, "<e:gn_s>", null, null, null, 1000, SpLimits::read());
+    println("many graphs, cursor over the whole storage: ${pages} pages, ${seen.size()} triples; in one go: ${once.rows.size()}");
+    Assert::isNull(cursor);
+    Assert::equals(seen.size(), 5);
+    Assert::equals(once.rows.size(), 5);
+}
+
+/// A write, a `GRAPH <g>` read and the check of the graphs with a loose key, by the GreyCat engine: none of them
+/// walks the graphs. `GRAPH <g>` does not list every graph first (which would answer 503 at 200,000 graphs), and the
+/// list of graphs with a loose key does not read them all.
+@test
+fn test_a_write_and_a_graph_read_by_the_engine_do_not_read_the_other_graphs() {
+    gn_make_crowd();
+    gn_targets();
+    var write = SpLimits::read();
+    SpUpdater::run_within("INSERT DATA { GRAPH <urn:graph:gn_target> { <e:s> <e:p> \"written\" } }", false, "gn", null, null, write);
+    var write_default = SpLimits::read();
+    SpUpdater::run_within("INSERT DATA { <e:gn_d> <e:p> \"written\" }", false, "gn", null, null, write_default);
+    var read = SpLimits::read();
+    var response = SpEngine::json_within("SELECT ?o WHERE { GRAPH <urn:graph:gn_target> { <e:s> <e:p> ?o } }", false, null, null, read);
+    var loose = SpLimits::read();
+    var names = SpRights::loose(loose);
+    var every = SpLimits::read();
+    SpEngine::json_within("SELECT ?g WHERE { GRAPH ?g { <e:s> <e:p> \"written\" } }", false, null, null, every);
+    println("many graphs, engine: steps counted: named write ${write.ticks}, default ${write_default.ticks}, GRAPH <g> ${read.ticks}, loose keys ${loose.ticks} (${names.size()} graphs); GRAPH ?g ${every.ticks}");
+    Assert::isTrue(response.contains("written"));
+    Assert::isTrue(every.ticks >= gn_crowd());
+    Assert::isTrue(write.ticks < 200);
+    Assert::isTrue(write_default.ticks < 200);
+    Assert::isTrue(read.ticks < 200);
+    Assert::isTrue(loose.ticks < 200);
+}
+
+/// The background turns read the tables of the graphs that have work, never every graph: a graph with a queued link and
+/// a text to index is served by a turn that reads few graphs, whatever the number of the others. No turn reads every
+/// graph, nor again for each graph served.
+@test
+fn test_a_background_turn_reads_only_the_graphs_that_have_work() {
+    gn_make_crowd();
+    // what the other tests left behind is tidied, then the tables drop what has no work left
+    // bounded: ten turns
+    for (var k = 0; k < 10; k++) {
+        tidy_turn(600000);
+        index_words_counted(600000);
+    }
+    var listed_before = settle_work.size() + file_work.size() + words_work.size();
+    Assert::isTrue(ingest("gn_background", ["<e:a> <e:link> <e:b> .", "<e:a> <e:p> \"glacier\" ."]).added <= 2);
+    var g = Graph::by_name("gn_background")!!.resolve();
+    var queued = g.waiting();
+    var read = tidy_turn(600000);
+    var words = index_words_counted(600000);
+    println("many graphs, background: ${Graph::count()} graphs, ${listed_before} entries in the tables before; queued link ${queued}; tidying turn: ${read} graphs read, ${g.waiting()} left; word turn: ${words.read} graphs read, ${words.listed} values listed");
+    Assert::isTrue(queued >= 1);
+    Assert::equals(g.waiting(), 0);
+    Assert::equals(g.words_waiting(), 0);
+    Assert::isTrue(read < 100);
+    Assert::isTrue(words.read < 100);
+    // the next turn finds the graph without work: it leaves the tables
+    tidy_turn(600000);
+    index_words_counted(600000);
+    var own = g.own!!;
+    Assert::isNull(file_work.get(own));
+    Assert::isNull(words_work.get(own));
+    drop_graph("gn_background");
+}
+
+/// The ceiling on the number of graphs: beyond it, the creation is refused outright, saying why; without the setting,
+/// the ceiling is the default one. The refusal through every entry point, with the setting set, is tried through a running GreyCat
+/// (test_integration_many_graphs.py).
+@test
+fn test_the_number_of_graphs_has_a_ceiling() {
+    Graph::room(4, 5);
+    var said = "";
+    try {
+        Graph::room(5, 5);
+    } catch (ex) {
+        said = ex.message ?? "";
+    }
+    println("many graphs, ceiling: ${said}");
+    Assert::isTrue(said.startsWith(Graph::TOO_MANY));
+    Assert::isTrue(said.contains("TRIPLESTORE_GRAPHS_MAX") && said.contains("nothing was written"));
+    if (System::getEnv("TRIPLESTORE_GRAPHS_MAX") == null) {
+        Assert::equals(Graph::graphs_max(), Graph::GRAPHS_MAX_DEFAULT);
+    }
+}
+
+/// The rate of graph creations for the accounts without `load` (the bridge): without it, a single upload could create
+/// the 100,000 graphs of the ceiling and bar graph creation to everyone. The bucket holds one minute of the rate, refills
+/// at that rate, and gains nothing when the clock goes back; empty, the creation is refused, saying why. Without the
+/// setting, the rate is the default one, and the default ceiling takes at least 19 minutes. The refusal by the bridge,
+/// through a running GreyCat: test_integration_many_graphs.py.
+@test
+fn test_one_writer_cannot_reach_the_bound_of_graphs_in_seconds() {
+    var t0 = 1000000;
+    var budget = Graph::spend_creation(null, t0, 3);
+    budget = Graph::spend_creation(budget, t0, 3);
+    budget = Graph::spend_creation(budget, t0, 3);
+    var said = "";
+    try {
+        Graph::spend_creation(budget, t0 + 19999, 3);
+    } catch (ex) {
+        said = ex.message ?? "";
+    }
+    println("rate of graph creations: ${said}");
+    Assert::isTrue(said.startsWith(Graph::TOO_FAST));
+    Assert::isTrue(said.contains("TRIPLESTORE_GRAPH_CREATIONS_PER_MINUTE") && said.contains("nothing was written"));
+    // 20 s later, one more creation (3 per minute)
+    budget = Graph::spend_creation(budget, t0 + 20000, 3);
+    // a clock that goes back gives nothing back
+    var back = "";
+    try {
+        Graph::spend_creation(budget, t0, 3);
+    } catch (ex) {
+        back = ex.message ?? "";
+    }
+    Assert::isTrue(back.startsWith(Graph::TOO_FAST));
+    // a long pause refills the bucket only up to one minute of the rate
+    budget = Graph::spend_creation(budget, t0 + 3600000, 3);
+    budget = Graph::spend_creation(budget, t0 + 3600000, 3);
+    budget = Graph::spend_creation(budget, t0 + 3600000, 3);
+    var full = "";
+    try {
+        Graph::spend_creation(budget, t0 + 3600000, 3);
+    } catch (ex) {
+        full = ex.message ?? "";
+    }
+    Assert::isTrue(full.startsWith(Graph::TOO_FAST));
+    if (System::getEnv("TRIPLESTORE_GRAPH_CREATIONS_PER_MINUTE") == null) {
+        Assert::equals(Graph::creations_per_minute(), Graph::CREATIONS_PER_MINUTE_DEFAULT);
+        // one minute of the rate at most in one go, then the rate: the default bound takes more than 18 minutes
+        var minutes = (Graph::GRAPHS_MAX_DEFAULT - Graph::CREATIONS_PER_MINUTE_DEFAULT) / Graph::CREATIONS_PER_MINUTE_DEFAULT;
+        Assert::isTrue(minutes >= 18);
+    }
+}
+
+/// An IRI of 4,096 bytes, the default bound: `<http://e/c/`, "n" characters, then 15 hexadecimal digits. The pairs
+/// below were found offline: same 60-bit hash, different names.
+fn gn_name(suffix: String): String {
+    var b = Buffer {};
+    b.add("<http://e/c/");
+    for (var i = 0; i < 4070; i++) {
+        b.add("n");
+    }
+    b.add(suffix);
+    b.add(">");
+    return b.toString();
+}
+
+fn gn_pairs(): Array<Array<String>> {
+    return [["22d09662cf62e65", "6c92adba8ff3f5f"], ["3d79ade0b549d26", "77615022ed64a0e"], ["36b3c66f35a4379", "8bd614df40af67a"]];
+}
+
+/// Three real pairs of graph names with the same hash. The second of each pair goes into `graph_twins`, by its second
+/// hash; each graph keeps its triples through CLEAR, DROP and re-creation.
+@test
+fn test_real_pairs_of_graph_names_of_one_hash_stay_apart() {
+    var twins = graph_twins.size();
+    for (_, pair in gn_pairs()) {
+        var a = gn_name(pair[0]);
+        var b = gn_name(pair[1]);
+        Assert::equals(a.size(), 4098);
+        Assert::equals(Graph::name_hash(a), Graph::name_hash(b));
+        Assert::isTrue(a != b && Graph::name_check(a) != Graph::name_check(b));
+        drop_graph(a);
+        drop_graph(b);
+        update("INSERT DATA { GRAPH ${a} { <e:s> <e:p> \"a\" } }", false, "gn", null, null);
+        update("INSERT DATA { GRAPH ${b} { <e:s> <e:p> \"b1\" . <e:s> <e:p> \"b2\" } }", false, "gn", null, null);
+        Assert::equals(count(a), 1);
+        Assert::equals(count(b), 2);
+    }
+    var after = graph_twins.size();
+    var a = gn_name(gn_pairs()[0][0]);
+    var b = gn_name(gn_pairs()[0][1]);
+    update("CLEAR GRAPH ${b}", false, "gn", null, null);
+    Assert::equals(count(a), 1);
+    Assert::equals(count(b), 0);
+    update("DROP GRAPH ${a}", false, "gn", null, null);
+    Assert::isNull(Graph::held(a));
+    update("INSERT DATA { GRAPH ${b} { <e:s> <e:p> \"b3\" } }", false, "gn", null, null);
+    update("INSERT DATA { GRAPH ${a} { <e:s> <e:p> \"a2\" } }", false, "gn", null, null);
+    println("shared hashes, graphs: twins ${twins} -> ${after}; A ${count(a)}, B ${count(b)}");
+    Assert::equals(after, twins + 3);
+    Assert::equals(count(a), 1);
+    Assert::equals(count(b), 1);
+    for (_, pair in gn_pairs()) {
+        Assert::isTrue(drop_graph(gn_name(pair[0])));
+        Assert::isTrue(drop_graph(gn_name(pair[1])));
+    }
+    Assert::equals(graph_twins.size(), twins);
+}
+
+/// A name whose two hashes are taken by two other graphs would be taken for one of them. Simulated: the place of the
+/// second hash of the second name of a real pair is taken by another graph. The creation is refused, saying why,
+/// and nothing else moves.
+@test
+fn test_a_graph_name_that_meets_both_hashes_is_refused() {
+    var a = gn_name(gn_pairs()[1][0]);
+    var b = gn_name(gn_pairs()[1][1]);
+    drop_graph(a);
+    drop_graph(b);
+    update("INSERT DATA { GRAPH ${a} { <e:s> <e:p> \"a\" } }", false, "gn", null, null);
+    var other = Graph::get_or_create("gn_other", 0, 256, null, 100);
+    var c = Graph::name_check(b);
+    graph_twins.set(c, other);
+    var said = "";
+    try {
+        Graph::get_or_create(b, 0, 256, null, 100);
+    } catch (ex) {
+        said = ex.message ?? "";
+    }
+    println("shared hashes, double meeting of a name: ${Graph::cut(said)}");
+    Assert::isTrue(said.startsWith(Graph::TWINS_MET));
+    Assert::isTrue(said.contains("refused, nothing was written"));
+    Assert::equals(graph_twins.get(c), other);
+    Assert::isNull(Graph::held(b));
+    graph_twins.remove(c);
+    drop_graph(a);
+    drop_graph("gn_other");
+}
+
+/// The same pairs, as subjects of a graph. The second term goes among the twins of the dictionary, by its second hash;
+/// a term that meets both hashes of another is refused, simulated the same way.
+@test
+fn test_real_pairs_of_terms_of_one_hash_stay_apart_and_a_double_meeting_is_refused() {
+    drop_graph("gn_terms");
+    var g = Graph::get_or_create("gn_terms", 0, 256, null, 100).resolve();
+    for (_, pair in gn_pairs()) {
+        Assert::isTrue(g.add(gn_name(pair[0]), "<e:p>", "\"a\""));
+        Assert::isTrue(g.add(gn_name(pair[1]), "<e:p>", "\"b\""));
+    }
+    Assert::equals(g.twins!!.size(), 3);
+    for (_, pair in gn_pairs()) {
+        Assert::equals(rows("gn_terms", gn_name(pair[0]), null, null).size(), 1);
+        Assert::equals(rows("gn_terms", gn_name(pair[1]), null, null)[0].o, "\"b\"");
+    }
+    // the second hash of a third name, taken by a twin of another term
+    var third = gn_name(gn_pairs()[2][1]);
+    var e = g.twins!!.get(Graph::term_check(third))!!;
+    g.twins!!.remove(Graph::term_check(third));
+    var stranger = g.entry("<e:stranger>");
+    g.twins!!.set(Graph::term_check(third), Entry { n: stranger.n, seq: stranger.seq, check: Graph::term_check(third) });
+    var said = "";
+    try {
+        g.add(third, "<e:p>", "\"c\"");
+    } catch (ex) {
+        said = ex.message ?? "";
+    }
+    println("shared hashes, double meeting of a term: ${Graph::cut(said)}");
+    Assert::isTrue(said.startsWith(Graph::TWINS_MET));
+    Assert::isTrue(said.contains("refused, nothing was written"));
+    // a read of that term finds nothing: it is not the stranger
+    Assert::isNull(g.find(third));
+    g.twins!!.set(Graph::term_check(third), e);
+    drop_graph("gn_terms");
+}

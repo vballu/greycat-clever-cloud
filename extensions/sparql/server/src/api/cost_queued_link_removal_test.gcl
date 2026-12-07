@@ -1,0 +1,129 @@
+// Removing links that still wait in the tidying queue of their district, towards a much-cited object: the cost, and
+// whether its loops read the clock. The cost test compares two batches of the same size, one queued and the other already
+// tidied, rather than an absolute threshold: the measure holds on a loaded machine. Each test prints what it observes
+// first.
+
+fn queued_ms(): int {
+    return time::now().to(DurationUnit::milliseconds);
+}
+
+fn queued_one(item: String): Array<String> {
+    var a = Array<String> {};
+    a.add(item);
+    return a;
+}
+
+/// An object `<e:O>` with `filed` tidied incoming links (`<e:iN> <e:t> <e:O>`), then `queued` links
+/// `<e:cJ> <e:u> <e:O>` uploaded afterwards, which wait in the district's queue; tidied as well when `tidied` is true.
+fn queued_object(graph: String, filed: int, queued: int, tidied: bool) {
+    var lines = Array<String> {};
+    for (var i = 0; i < filed; i++) {
+        lines.add("<e:i${i}> <e:t> <e:O> .");
+    }
+    Assert::equals(ingest(graph, lines).added, filed);
+    while (tidy(graph) > 0) {
+    }
+    var more = Array<String> {};
+    for (var j = 0; j < queued; j++) {
+        more.add("<e:c${j}> <e:u> <e:O> .");
+    }
+    Assert::equals(ingest(graph, more).added, queued);
+    if (tidied) {
+        while (tidy(graph) > 0) {
+        }
+    }
+}
+
+fn queued_graph(graph: String): Graph {
+    return Graph::by_name(graph)!!.resolve();
+}
+
+fn queued_incoming(graph: String): int {
+    return queued_graph(graph).find("<e:O>")!!.resolve().in_count();
+}
+
+/// A link still queued is not on the tidied incoming side of its object. For a grouped removal, the queue is tidied
+/// once for the group, then the incoming links are read again once. Passed link by link to `detach_incoming`, which
+/// reads every incoming link of the object again, removing K queued links towards an object with M incoming links
+/// would read K times M links (10,000 links and 310,000 incoming ones would hold the bridge's lock for tens of seconds).
+/// Compared with the same links, tidied.
+@test
+fn test_removing_queued_links_costs_what_filed_links_cost() {
+    var filed = 40000;
+    var batch = 2000;
+    queued_object("rlf_queued", filed, batch, false);
+    queued_object("rlf_tidied", filed, batch, true);
+    Assert::isTrue(queued_graph("rlf_queued").waiting() == batch);
+    Assert::equals(queued_graph("rlf_tidied").waiting(), 0);
+    var links = Buffer {};
+    for (var j = 0; j < batch; j++) {
+        links.add("<e:c${j}> <e:u> <e:O> .\n");
+    }
+    var started = queued_ms();
+    Assert::equals(apply(queued_one("remove"), queued_one("rlf_tidied"), queued_one(links.toString())).removed, batch);
+    var tr = queued_ms() - started;
+    started = queued_ms();
+    Assert::equals(apply(queued_one("remove"), queued_one("rlf_queued"), queued_one(links.toString())).removed, batch);
+    var tf = queued_ms() - started;
+    println("removal of queued links: ${batch} links removed towards an object with ${filed + batch} incoming links: queued ${tf} ms, tidied ${tr} ms");
+    // the incoming side follows: exactly the links removed are gone, and the counters agree
+    for (_, graph in ["rlf_queued", "rlf_tidied"]) {
+        var g = queued_graph(graph);
+        Assert::equals(queued_incoming(graph), filed);
+        Assert::equals(g.waiting(), 0);
+        Assert::equals(g.tidied, filed);
+        Assert::equals(count(graph), filed);
+        Assert::equals(match(graph, null, "<e:u>", null, 0, 10).rows.size(), 0);
+        Assert::equals(match(graph, null, "<e:t>", "<e:O>", 0, filed + 1).rows.size(), filed);
+    }
+    Assert::isTrue(tf <= 3 * tr + 300);
+    drop_graph("rlf_queued");
+    drop_graph("rlf_tidied");
+}
+
+/// The loops of this path read the request's clock. An object with 1,100 tidied incoming links (enough for the batch,
+/// too few for reading them to read the clock) and 20,000 queued links: removing a queued link goes through the tidying
+/// of the queue (`tidy_district`), which reads the clock. Likewise for an object with 10 tidied links, served alone
+/// (`detach_incoming`), and for reading a long list of links (`Resource::unlink`).
+@test
+fn test_the_queue_and_the_incoming_links_read_the_clock() {
+    queued_object("rlf_clock_batch", 1100, 20000, false);
+    queued_object("rlf_clock_alone", 10, 20000, false);
+    var late = Clock::until_saying(time::now() - 1s, "late");
+    var stopped = Array<String> {};
+    try {
+        var batch = Removals::new();
+        queued_graph("rlf_clock_batch").remove_grouped("<e:c5>", "<e:u>", "<e:O>", batch, null);
+        batch.flush(late);
+        stopped.add("passes");
+    } catch (ex) {
+        stopped.add(ex.message ?? "");
+    }
+    try {
+        queued_graph("rlf_clock_alone").remove_with("<e:c5>", "<e:u>", "<e:O>", Removals::new(), late);
+        stopped.add("passes");
+    } catch (ex) {
+        stopped.add(ex.message ?? "");
+    }
+    drop_graph("rlf_clock_batch");
+    drop_graph("rlf_clock_alone");
+    queued_object("rlf_clock_list", 20000, 0, true);
+    var g = queued_graph("rlf_clock_list");
+    var o = g.find("<e:O>")!!.resolve();
+    var absent = g.find("<e:i5>")!!;
+    try {
+        Resource::unlink(o.in, o.in_list, g.find("<e:t>")!!, g.find("<e:O>")!!, late);
+        stopped.add("passes");
+    } catch (ex) {
+        stopped.add(ex.message ?? "");
+    }
+    println("removal of queued links, clock: ${stopped}");
+    Assert::equals(stopped.size(), 3);
+    for (_, said in stopped) {
+        Assert::equals(said, "late");
+    }
+    // without a clock the same reading finds the link and takes it off, once
+    Assert::isTrue(Resource::unlink(o.in, o.in_list, g.find("<e:t>")!!, absent, null));
+    Assert::isFalse(Resource::unlink(o.in, o.in_list, g.find("<e:t>")!!, absent, null));
+    drop_graph("rlf_clock_list");
+}

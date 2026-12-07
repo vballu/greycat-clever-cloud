@@ -1,0 +1,1343 @@
+/// Bulk load: the whole dataset is sorted before it reaches GreyCat, and every pass writes
+/// the storage from front to back. Nothing is looked for, nothing is written twice.
+///
+/// The sorting is done outside (extensions/sparql/tools/bulk_sort.py). It numbers the distinct terms in
+/// term order, and rewrites the triples with these numbers. GreyCat then runs its passes, each
+/// over a file uploaded under `files/` and cut in slices, one slice per call, one transaction each:
+/// 1. `bulk_terms`: the terms in order. Creates each resource. The number of a resource is its
+///    rank, so resources that follow each other are stored together.
+///    Then `bulk_dictionary`: the dictionary entries, sorted by the hash of the term, which is the
+///    order the dictionary is kept in.
+/// 2. `bulk_values`: the literals, sorted by subject number.
+/// 3. `bulk_links`: the links, sorted by subject number: the outgoing side.
+/// 4. `bulk_incoming`: the same links, sorted by object number: the incoming side.
+/// 5. `bulk_predicates`: which subjects use which predicate, sorted by predicate number.
+/// 6. `bulk_value_keys`: which subjects hold which literal, by hash of the literal, sorted by hash.
+/// Then `bulk_finish` declares the two indexes complete: searches by predicate alone or by literal
+/// alone go through them from then on. Before that, such a search reads every resource.
+/// Nothing is declared complete on trust. The loader binds the graph to its sorted set (`bulk_stamp`, or
+/// the proof of `bulk_adopt` for a graph already loaded), then says how many lines each pass must write (`bulk_expect`).
+/// `bulk_finish` and `bulk_words_finish` refuse a pass that does not hold what was announced, and an index
+/// is emptied (`bulk_reset_value_keys`, `bulk_reset_words`) only for the sorted set the graph is bound to.
+/// The graph is the same as one loaded triple by triple, and is read by the same functions.
+/// Its triples are complete once the first four passes are done: `stats` then gives `tidied`
+/// equal to `links`.
+/// Duplicates are removed by the sorting: these passes do not look for them.
+
+@volatile
+type BulkResult {
+    lines: int;
+    /// number of the last resource created by `bulk_terms`, plus one: the next slice starts there
+    next: int;
+}
+
+abstract type Bulk {
+    /// The file a function of the bulk load reads, or writes next to: under `files/automate/` only
+    /// (see `Uploads::resolved`).
+    static fn check(path: String): String {
+        return Uploads::resolved(path);
+    }
+
+    /// The graph and its resources by number. Throws if the graph does not exist.
+    static fn numbered(graph: String): Graph {
+        var n = Graph::by_name(graph);
+        if (n == null) {
+            throw "graph ${graph} does not exist: bulk_stamp creates it and binds it to its sorted set";
+        }
+        return n.resolve();
+    }
+
+    /// A pass other than the first writes into a graph that is being loaded: one whose load is
+    /// finished takes no more slices, so that a load sent again cannot write twice.
+    static fn open(g: Graph, graph: String) {
+        if (!g.bulk_loading()) {
+            throw "graph ${graph} is not being loaded: its bulk load is finished";
+        }
+    }
+
+    /// Passes 1 to 5 write the terms, the values and the links. Once the load was declared finished
+    /// (`bulk_finish`), the graph holds them all and only an index emptied since is loaded again (passes 6 and 7).
+    /// Without this, a graph written triple by triple, whose passes have no count, would take a slice of values
+    /// that starts at 0 and write its values a second time.
+    static fn unfinished(g: Graph, graph: String) {
+        Bulk::open(g, graph);
+        if (g.predicates_done == true) {
+            throw "graph ${graph} holds all its terms, values and links: only an emptied index takes slices";
+        }
+    }
+
+    /// How many lines of a pass the graph already holds.
+    static fn done(g: Graph, pass: String): int {
+        return g.bulk_progress?.get(pass) ?? 0;
+    }
+
+    /// A slice is written only if it is the next one: it starts after exactly the lines the graph
+    /// already holds for this pass. A slice sent twice, a slice sent out of order, or the slice of
+    /// a second loader working on the same graph, is refused and writes nothing.
+    /// The count is kept in the graph, in the transaction that writes the slice: it cannot disagree
+    /// with what is stored.
+    static fn expect(g: Graph, pass: String, before: int) {
+        var held = Bulk::done(g, pass);
+        if (before != held) {
+            throw "pass ${pass}: this slice comes after ${before} lines but the graph holds ${held} lines of this pass";
+        }
+    }
+
+    /// Refuses to empty an index of a graph that holds triples the sorted files do not, or lacks triples
+    /// they hold: the index loaded again from them would not say what the graph holds.
+    /// A triple added then removed, or removed then added again, does not count: see `Graph.note_edit`.
+    static fn unedited(g: Graph, graph: String) {
+        if (g.is_edited()) {
+            throw "graph ${graph} received or lost triples since its bulk load: an index emptied and loaded again from the sorted files would lose them";
+        }
+    }
+
+    /// The passes a count may be announced for.
+    static fn passes(): Array<String> {
+        return ["dictionary", "values", "links", "incoming", "predicates", "value_keys", "words"];
+    }
+
+    /// Refuses to empty an index of a graph that holds nothing. There is nothing to empty, and the mark "not
+    /// written" left on the index of an empty graph bound on trust would stay for ever once triples came one by one:
+    /// the graph would then be bound to nothing, and nothing could declare its index complete again.
+    /// An emptying must always have a load that ends it.
+    static fn holding(g: Graph, graph: String) {
+        if (g.next_seq!! == 0 && g.resource_count() == 0) {
+            throw "graph ${graph} holds nothing: it has no index to empty, the load that follows writes them all";
+        }
+    }
+
+    /// Refuses unless `graph` is bound to the sorted set `stamp`. Whatever cannot be undone goes through
+    /// this check first, in the transaction that does it: no caller can do the two in the wrong order.
+    static fn bound_to(g: Graph, graph: String, stamp: int) {
+        var held = g.bulk_progress?.get("sort");
+        if (held == null) {
+            throw "graph ${graph} is bound to no sorted set: bulk_stamp binds a new graph, bulk_adopt a graph already loaded";
+        }
+        if (held != stamp) {
+            throw "graph ${graph} is bound to another sorted set: the terms of this one are not numbered the same";
+        }
+    }
+
+    /// How many terms more than its sorted set a finished graph may hold when it is proved (`bulk_adopt`).
+    static EXTRA_MAX: int = 2000000;
+
+    /// Writes in the graph a number of its own, as every one-by-one write does (`Graph.note_edit`): GreyCat
+    /// then refuses whichever of the two overlapping transactions ends second. Returns the number.
+    static fn guard(g: Graph): int {
+        var mine = Graph::drawn();
+        g.guard = mine;
+        return mine;
+    }
+
+    /// True while no triple was written one by one since the last slice of the proof under way.
+    static fn unwritten(g: Graph): bool {
+        return g.guard != null && g.guard == g.bulk_progress?.get("adopt_guard");
+    }
+
+    /// Writes a new number of `Bulk::guard`, and keeps a proof under way valid: nothing was written since its last
+    /// slice, it takes the new number. A hold, and every call made under a hold (`Bulk::held`), goes through
+    /// here: of two of them whose transactions overlap, GreyCat refuses the one that ends second.
+    static fn renew(g: Graph) {
+        var proving = Bulk::unwritten(g);
+        var mine = Bulk::guard(g);
+        if (proving) {
+            Bulk::progress(g).set("adopt_guard", mine);
+        }
+    }
+
+    /// The heads of the refusals a loader acts upon. They come first in the message, in a fixed form, before the
+    /// name of the graph: a client that keeps only the beginning of a message still reads them, whatever the length
+    /// of that name. The sentence that follows is for the operator.
+    /// - `hold-lost: ` a call made under a hold that its own launch did not take;
+    /// - `hold-taken <seconds since the last heartbeat> <lease in seconds>: ` a hold asked for while another
+    ///   launch holds the graph.
+    static LOST: String = "hold-lost";
+    static HELD: String = "hold-taken";
+
+    /// Refuses unless `graph` is held for the sorted set `stamp` by the launch `mark`. A lease alone relies on the
+    /// loader: one that lost its hold has to stop by itself, and it checks only before a slice. Between two slices
+    /// it could still empty an index, end a proof, declare an index complete, under the hold of the launch that
+    /// took its place. Every call a loader makes under its hold therefore bears the mark of its launch and goes
+    /// through here, in the transaction that does the work: a loader that lost its hold changes nothing.
+    /// It also writes the number of `Bulk::guard` (`renew`), as the hold does: a call that began under the
+    /// hold of its launch and ends after another launch took it over is refused by GreyCat, whole.
+    static fn held(graph: String, stamp: int, mark: int) {
+        var n = Graph::by_name(graph);
+        if (n == null) {
+            throw "${Bulk::LOST}: graph ${graph} does not exist: it is not held by this launch, nothing is done";
+        }
+        var g = n.resolve();
+        if (g.closed == null || g.closed != stamp || g.closed_mark != mark) {
+            throw "${Bulk::LOST}: graph ${graph} is not held by this launch: another launch took its hold over after a silence longer than its lease, or the graph was opened by hand. Nothing is done: this loader stops, and opens nothing";
+        }
+        Bulk::renew(g);
+    }
+
+    /// The proof of `bulk_adopt` under way must belong to the sorted set `stamp`. `start`: a first slice
+    /// starts a proof, and forgets one that was under way for another sorted set, or cancelled by an edit.
+    /// A graph bound to another sorted set may be proved too: only the proof says which sorted set it is the graph of.
+    static fn adopting(g: Graph, graph: String, stamp: int, start: bool) {
+        if (g.bulk_progress?.get("sort") == stamp) {
+            throw "graph ${graph} is already bound to this sorted set: nothing to prove";
+        }
+        var progress = Bulk::progress(g);
+        var held = progress.get("adopt_sort");
+        if (held == stamp && !start) {
+            if (!Bulk::unwritten(g)) {
+                throw "a triple was added to graph ${graph} or removed from it since the proof began: what was compared is no longer what the graph holds, the proof starts again from its first term";
+            }
+            progress.set("adopt_guard", Bulk::guard(g));
+            return;
+        }
+        if (!start) {
+            throw "graph ${graph} is not being compared with this sorted set (another one, or a triple was added or removed meanwhile): the proof starts again from its first term";
+        }
+        progress.set("adopt_sort", stamp);
+        progress.set("adopt_terms", 0);
+        progress.set("adopt_values", 0);
+        progress.set("adopt_links", 0);
+        progress.set("adopt_incoming", 0);
+        progress.set("adopt_guard", Bulk::guard(g));
+    }
+
+    /// The incoming links of a resource, by predicate then by subject: read once, then looked up.
+    static fn incoming_of(r: Resource): Map<node<Resource>, Map<node<Resource>, bool>> {
+        var found = Map<node<Resource>, Map<node<Resource>, bool>> {};
+        var inside = r.in;
+        if (inside != null) {
+            for (_, l in inside) {
+                var under = found.get(l.predicate);
+                if (under == null) {
+                    under = Map<node<Resource>, bool> {};
+                    found.set(l.predicate, under);
+                }
+                under.set(l.target, true);
+            }
+        }
+        var list = r.in_list;
+        if (list != null) {
+            for (_, l in list) {
+                var under = found.get(l.predicate);
+                if (under == null) {
+                    under = Map<node<Resource>, bool> {};
+                    found.set(l.predicate, under);
+                }
+                under.set(l.target, true);
+            }
+        }
+        return found;
+    }
+
+    /// One slice of a proof: values (`kind` 0), links (1) or incoming links (2). See `bulk_adopt_values`.
+    /// What a resource holds is read once into a table, then each line is looked up there: the time grows like
+    /// the number of lines. Reading the list of the subject again for each line would make it grow like its square.
+    static fn adopt_lines(graph: String, path: String, before: int, stamp: int, kind: int): BulkResult {
+        var file = Bulk::check(path);
+        var g = Bulk::numbered(graph);
+        Bulk::adopting(g, graph, stamp, false);
+        var by_seq = g.by_seq!!;
+        var seq = g.next_seq!!;
+        var what = "values";
+        var pass = "adopt_values";
+        var mark_of = "adopt_last";
+        if (kind == 1) {
+            what = "links";
+            pass = "adopt_links";
+            mark_of = "adopt_last_link";
+        }
+        if (kind == 2) {
+            what = "incoming links";
+            pass = "adopt_incoming";
+            mark_of = "adopt_last_incoming";
+        }
+        if (Bulk::done(g, "adopt_terms") == 0) {
+            throw "${what} of the proof: the terms come first";
+        }
+        var held = Bulk::done(g, pass);
+        if (before != held) {
+            throw "${what} of the proof: this slice comes after ${before} lines but ${held} were compared";
+        }
+        var progress = g.bulk_progress!!;
+        var last = -1;
+        if (before > 0) {
+            last = progress.get(mark_of) ?? -1;
+        }
+        var first_line = true;
+        var seen = Map<String, bool> {};
+        var subject: Resource? = null;
+        var cache = SubjectCache::new();
+        var incoming = Map<node<Resource>, Map<node<Resource>, bool>> {};
+        var lines = 0;
+        var reader = TextReader { path: file };
+        while (reader.can_read()) {
+            var line = reader.read();
+            if (line.size() > 0) {
+                var f = Bulk::fields(line);
+                var sid = int::parse(f[0]);
+                var pid = int::parse(f[1]);
+                if (sid < 0 || sid >= seq || pid < 0 || pid >= seq) {
+                    throw "${what} of the proof: a number of ${line} is outside the ${seq} terms of graph ${graph}";
+                }
+                if (sid < last || (first_line && sid == last)) {
+                    throw "${what} of the proof: resource ${sid} comes after resource ${last}, the lines must follow the resources and a slice must start on a new one";
+                }
+                if (sid != last || subject == null) {
+                    var n = by_seq.get(sid)!!;
+                    subject = n.resolve();
+                    seen = Map<String, bool> {};
+                    last = sid;
+                    if (kind == 2) {
+                        incoming = Bulk::incoming_of(subject!!);
+                    } else {
+                        cache = SubjectCache::new();
+                        cache.load(n, subject!!);
+                    }
+                }
+                first_line = false;
+                var mark = "${pid} ${f[2]}";
+                if (seen.get(mark) != null) {
+                    throw "${what} of the proof: the same line comes twice: ${line}";
+                }
+                seen.set(mark, true);
+                var predicate = by_seq.get(pid)!!;
+                if (kind == 0) {
+                    if (!cache.has_value(predicate, f[2])) {
+                        throw "graph ${graph} does not hold the value ${f[2]} of ${subject!!.term()}: this is not the sorted set it was loaded from";
+                    }
+                } else {
+                    var oid = int::parse(f[2]);
+                    if (oid < 0 || oid >= seq) {
+                        throw "${what} of the proof: a number of ${line} is outside the ${seq} terms of graph ${graph}";
+                    }
+                    var other = by_seq.get(oid)!!;
+                    var there = false;
+                    if (kind == 1) {
+                        there = cache.has_link(predicate, other);
+                    } else {
+                        there = incoming.get(predicate)?.get(other) != null;
+                    }
+                    if (!there) {
+                        throw "graph ${graph} does not hold the link between ${subject!!.term()} and ${other.resolve().term()}: this is not the sorted set it was loaded from";
+                    }
+                }
+                lines = lines + 1;
+            }
+        }
+        progress.set(mark_of, last);
+        Bulk::advance(g, pass, before + lines);
+        return BulkResult { lines: lines, next: seq };
+    }
+
+    /// The progress of a graph, created on first use.
+    static fn progress(g: Graph): nodeIndex<String, int> {
+        var progress = g.bulk_progress;
+        if (progress == null) {
+            progress = nodeIndex<String, int> {};
+            g.bulk_progress = progress;
+        }
+        return progress;
+    }
+
+    /// Refuses unless a pass holds what was announced for it. Without an announced count, nothing says
+    /// what the pass should hold: `needed` then tells whether an empty pass is refused.
+    static fn complete(g: Graph, graph: String, pass: String, needed: bool) {
+        var done = Bulk::done(g, pass);
+        var want = g.bulk_progress?.get("want_${pass}");
+        if (want != null && done != want) {
+            throw "pass ${pass} of graph ${graph} holds ${done} lines and ${want} were announced: it is not complete";
+        }
+        if (want == null && needed && done == 0) {
+            throw "pass ${pass} of graph ${graph} wrote no line, and no count was announced for it (bulk_expect): nothing says it is complete";
+        }
+    }
+
+    /// Forgets what was announced for a pass whose index is emptied.
+    static fn forget(g: Graph, pass: String) {
+        var progress = g.bulk_progress;
+        if (progress != null) {
+            if (progress.get("want_${pass}") != null) {
+                progress.remove("want_${pass}");
+            }
+            if (progress.get("made_${pass}") != null) {
+                progress.remove("made_${pass}");
+            }
+        }
+    }
+
+    static fn advance(g: Graph, pass: String, lines: int) {
+        var progress = Bulk::progress(g);
+        progress.set(pass, lines);
+        // The count alone does not keep two slices apart: GreyCat merges two transactions that write the
+        // same value under the same key, and two slices of the same size sent at the same instant would
+        // both be written. Each slice also writes a number of its own under one key: of two transactions
+        // running at once, the second is refused ("incompatible fusion").
+        progress.set("turn", Graph::drawn());
+    }
+
+    /// A term of a sorted file, read again before it is stored by the strict input parsing (`NTriples::term`, hence
+    /// `check_iri`, `check_label`, `check_lang`), the one the line-by-line loader and the SPARQL parser use. It must
+    /// come out identical: the file carries Oxigraph's canonical form, which is GreyCat's.
+    /// `literal`: a value (pass 2), otherwise an IRI or a blank node (pass 1).
+    ///
+    /// The terms of a sorted file are not stored as they are. `bulk_sort.py` (pyoxigraph, which reads RDF 1.2) lets
+    /// `"v"@en--ltr` and triple terms through, which would be stored as a false IRI `<a> <b> <c>`: the embedded Oxigraph
+    /// architecture could not read the union, nor the `/store` dump. GreyCat never stores what the embedded
+    /// Oxigraph architecture cannot read back, whatever tool wrote the file.
+    static fn stored_term(text: String, literal: bool, where: String): String {
+        var read = "";
+        try {
+            read = NTriples::term(text);
+        } catch (ex) {
+            throw "${where}: term refused by the strict reading of GreyCat (${ex.message ?? "invalid term"}): ${Bulk::shown(text)}";
+        }
+        if (read != text) {
+            throw "${where}: term not in canonical form, GreyCat reads it as ${Bulk::shown(read)}: ${Bulk::shown(text)}";
+        }
+        if (literal != text.startsWith("\"")) {
+            if (literal) {
+                throw "${where}: a value is a literal in quotes: ${Bulk::shown(text)}";
+            }
+            throw "${where}: a term of pass 1 is an IRI or a blank node, not a literal: ${Bulk::shown(text)}";
+        }
+        return text;
+    }
+
+    /// The start of a refused term, for the message.
+    static fn shown(text: String): String {
+        if (text.size() <= 200) {
+            return text;
+        }
+        var cut = 200;
+        // bounded: 200 turns at most; cut on an ASCII byte, never in the middle of a character
+        while (cut > 0 && (text.get(cut) as int) > 127) {
+            cut = cut - 1;
+        }
+        return "${text.slice(0, cut)}…";
+    }
+
+    /// The three fields of a line `a<TAB>b<TAB>rest`. `rest` may hold anything but a line break.
+    static fn fields(line: String): Array<String> {
+        var first = line.indexOf('\t');
+        var second = line.indexOfFrom('\t', first + 1);
+        if (first < 1 || second < 0) {
+            throw "expected three tab-separated fields: ${line}";
+        }
+        var f = Array<String> {};
+        f.add(line.slice(0, first));
+        f.add(line.slice(first + 1, second));
+        f.add(line.slice(second + 1, line.size()));
+        return f;
+    }
+}
+
+/// Every pass bears the number of the sorted set its file comes from (`stamp`), and is refused when the graph
+/// is bound to another: a loader still running with a former sorted set cannot write into a graph that was
+/// bound to a new one meanwhile. The graph is bound first: `bulk_stamp`, or the proof.
+///
+/// Pass 1. One term per line, in canonical N-Triples form, in term order, without duplicates.
+/// `first_number` is the number of the first term of the file: 0 for the first slice, then the
+/// `next` of the previous result. The graph must be empty at the first slice.
+fn bulk_terms(graph: String, path: String, first_number: int, stamp: int): BulkResult {
+    var file = Bulk::check(path);
+    var g = Bulk::numbered(graph);
+    Bulk::bound_to(g, graph, stamp);
+    var by_seq = g.by_seq!!;
+    if (first_number == 0) {
+        if (g.resource_count() > 0 || g.next_seq!! > 0) {
+            throw "graph ${graph} already holds resources: a bulk load needs a new graph";
+        }
+        if (g.bulk_progress?.get("trust") != null) {
+            g.bulk_progress!!.remove("trust");
+        }
+        if (g.key_mode != null && g.key_mode != KeyMode::exact) {
+            throw "a bulk load needs a graph whose keys are exact: the hashes of the terms are computed outside";
+        }
+        // the passes of a bulk load do not write the indexes as they go: passes 5 and 6 do.
+        // Until `bulk_finish`, the graph is not searched and receives nothing else.
+        g.predicates_done = false;
+        g.values_done = false;
+        // the word index is a pass of its own, asked for or not
+        g.words_done = false;
+    }
+    if (first_number > 0 && (!g.bulk_loading() || g.predicates_done == true)) {
+        throw "graph ${graph} is finished: it takes no more terms, later triples are added one by one";
+    }
+    var seq = g.next_seq!!;
+    if (seq != first_number || by_seq.size() != first_number) {
+        throw "slice starts at ${first_number} but the graph expects ${seq}";
+    }
+    var lines = 0;
+    var reader = TextReader { path: file };
+    while (reader.can_read()) {
+        var term = reader.read();
+        if (term.size() > 0) {
+            // read again by the strict parsing before it is stored: see `Bulk::stored_term`
+            Bulk::stored_term(term, false, "term number ${seq} of ${path}");
+            var n = node<Resource> {
+                Resource::of(term)
+            };
+            by_seq.add(n);
+            seq = seq + 1;
+            lines = lines + 1;
+        }
+    }
+    Bulk::advance(g, "terms", seq);
+    g.next_seq = seq;
+    return BulkResult { lines: lines, next: seq };
+}
+
+/// Pass 1, second half. Lines `hash<TAB>check<TAB>number`, sorted by hash as numbers: `Graph::term_hash`
+/// and `Graph::term_check` of the term, and its number. Writes the dictionary from front to back.
+/// A slice sent twice is refused: see `Bulk::expect`.
+fn bulk_dictionary(graph: String, path: String, before: int, stamp: int): BulkResult {
+    var file = Bulk::check(path);
+    var g = Bulk::numbered(graph);
+    Bulk::bound_to(g, graph, stamp);
+    Bulk::unfinished(g, graph);
+    Bulk::expect(g, "dictionary", before);
+    var by_seq = g.by_seq!!;
+    var lines = 0;
+    var reader = TextReader { path: file };
+    while (reader.can_read()) {
+        var line = reader.read();
+        if (line.size() > 0) {
+            var f = Bulk::fields(line);
+            var h = int::parse(f[0]);
+            var seq = int::parse(f[2]);
+            var e = Entry { n: by_seq.get(seq)!!, seq: seq, check: int::parse(f[1]) };
+            var held = g.terms.get(h);
+            if (held == null) {
+                g.terms.set(h, e);
+            } else if (held.seq != seq) {
+                // another term has this hash: this one is kept by its second hash, among the twins. A term that meets
+                // both hashes of another one would be taken for it: the slice is refused, nothing of it is written.
+                var twins = g.twins;
+                if (twins == null) {
+                    twins = nodeIndex<int, Entry> {};
+                    g.twins = twins;
+                }
+                var twin = twins.get(e.check);
+                if (held.check == e.check || (twin != null && twin.seq != seq)) {
+                    throw "${Graph::TWINS_MET}the terms numbered ${held.seq} and ${seq} of graph ${Graph::cut(g.name)} have the same two hashes (${h}, ${e.check}): refused, nothing of this slice was written";
+                }
+                twins.set(e.check, e);
+            }
+            lines = lines + 1;
+        }
+    }
+    Bulk::advance(g, "dictionary", before + lines);
+    return BulkResult { lines: lines, next: g.next_seq!! };
+}
+
+/// Pass 2. Lines `subject number<TAB>predicate number<TAB>literal`, sorted by subject number.
+fn bulk_values(graph: String, path: String, before: int, stamp: int): BulkResult {
+    var file = Bulk::check(path);
+    var g = Bulk::numbered(graph);
+    Bulk::bound_to(g, graph, stamp);
+    Bulk::unfinished(g, graph);
+    Bulk::expect(g, "values", before);
+    var by_seq = g.by_seq!!;
+    var lines = 0;
+    var reader = TextReader { path: file };
+    while (reader.can_read()) {
+        var line = reader.read();
+        if (line.size() > 0) {
+            var f = Bulk::fields(line);
+            // read again by the strict parsing before it is stored: see `Bulk::stored_term`
+            Bulk::stored_term(f[2], true, "value ${before + lines + 1} of ${path}");
+            by_seq.get(int::parse(f[0]))!!.resolve().add_value(by_seq.get(int::parse(f[1]))!!, f[2], g.content_min);
+            lines = lines + 1;
+        }
+    }
+    g.values = g.values + lines;
+    g.triples = g.triples + lines;
+    Bulk::advance(g, "values", before + lines);
+    return BulkResult { lines: lines, next: g.next_seq!! };
+}
+
+/// Pass 3. Lines `subject number<TAB>predicate number<TAB>object number`, sorted by subject number.
+fn bulk_links(graph: String, path: String, before: int, stamp: int): BulkResult {
+    var file = Bulk::check(path);
+    var g = Bulk::numbered(graph);
+    Bulk::bound_to(g, graph, stamp);
+    Bulk::unfinished(g, graph);
+    Bulk::expect(g, "links", before);
+    var by_seq = g.by_seq!!;
+    var lines = 0;
+    var reader = TextReader { path: file };
+    while (reader.can_read()) {
+        var line = reader.read();
+        if (line.size() > 0) {
+            var f = Bulk::fields(line);
+            var link = Link { predicate: by_seq.get(int::parse(f[1]))!!, target: by_seq.get(int::parse(f[2]))!! };
+            by_seq.get(int::parse(f[0]))!!.resolve().add_out(link, g.link_threshold);
+            lines = lines + 1;
+        }
+    }
+    g.links = g.links + lines;
+    g.triples = g.triples + lines;
+    Bulk::advance(g, "links", before + lines);
+    return BulkResult { lines: lines, next: g.next_seq!! };
+}
+
+/// Pass 4. Lines `object number<TAB>predicate number<TAB>subject number`, sorted by object number.
+fn bulk_incoming(graph: String, path: String, before: int, stamp: int): BulkResult {
+    var file = Bulk::check(path);
+    var g = Bulk::numbered(graph);
+    Bulk::bound_to(g, graph, stamp);
+    Bulk::unfinished(g, graph);
+    Bulk::expect(g, "incoming", before);
+    var by_seq = g.by_seq!!;
+    var lines = 0;
+    var reader = TextReader { path: file };
+    while (reader.can_read()) {
+        var line = reader.read();
+        if (line.size() > 0) {
+            var f = Bulk::fields(line);
+            var link = Link { predicate: by_seq.get(int::parse(f[1]))!!, target: by_seq.get(int::parse(f[2]))!! };
+            by_seq.get(int::parse(f[0]))!!.resolve().add_in(link, g.link_threshold);
+            lines = lines + 1;
+        }
+    }
+    g.tidied = g.tidied + lines;
+    Bulk::advance(g, "incoming", before + lines);
+    return BulkResult { lines: lines, next: g.next_seq!! };
+}
+
+/// Pass 5. Lines `predicate number<TAB>subject number`, sorted by predicate number, without duplicates.
+fn bulk_predicates(graph: String, path: String, before: int, stamp: int): BulkResult {
+    var file = Bulk::check(path);
+    var g = Bulk::numbered(graph);
+    Bulk::bound_to(g, graph, stamp);
+    Bulk::unfinished(g, graph);
+    Bulk::expect(g, "predicates", before);
+    var by_seq = g.by_seq!!;
+    var lines = 0;
+    var reader = TextReader { path: file };
+    while (reader.can_read()) {
+        var line = reader.read();
+        if (line.size() > 0) {
+            var tab = line.indexOf('\t');
+            if (tab < 1) {
+                throw "expected two tab-separated fields: ${line}";
+            }
+            g.index_predicate(by_seq.get(int::parse(line.slice(0, tab)))!!, by_seq.get(int::parse(line.slice(tab + 1, line.size())))!!);
+            lines = lines + 1;
+        }
+    }
+    Bulk::advance(g, "predicates", before + lines);
+    return BulkResult { lines: lines, next: g.next_seq!! };
+}
+
+/// Pass 6. Lines `literal hash<TAB>subject number`, sorted by hash as numbers, without duplicates.
+/// The hash is `Graph::value_hash` of the predicate and the literal.
+fn bulk_value_keys(graph: String, path: String, before: int, stamp: int): BulkResult {
+    var file = Bulk::check(path);
+    var g = Bulk::numbered(graph);
+    Bulk::bound_to(g, graph, stamp);
+    Bulk::open(g, graph);
+    Bulk::expect(g, "value_keys", before);
+    var by_seq = g.by_seq!!;
+    var lines = 0;
+    var reader = TextReader { path: file };
+    while (reader.can_read()) {
+        var line = reader.read();
+        if (line.size() > 0) {
+            var tab = line.indexOf('\t');
+            if (tab < 1) {
+                throw "expected two tab-separated fields: ${line}";
+            }
+            g.index_value(int::parse(line.slice(0, tab)), by_seq.get(int::parse(line.slice(tab + 1, line.size())))!!);
+            lines = lines + 1;
+        }
+    }
+    Bulk::advance(g, "value_keys", before + lines);
+    return BulkResult { lines: lines, next: g.next_seq!! };
+}
+
+/// Pass 7, optional. Lines `word hash<TAB>subject number`, sorted by hash as numbers, without
+/// duplicates: the word index (words.gcl). The hash is `Words::key` of the word.
+fn bulk_words(graph: String, path: String, before: int, stamp: int): BulkResult {
+    var file = Bulk::check(path);
+    var g = Bulk::numbered(graph);
+    Bulk::bound_to(g, graph, stamp);
+    if (g.words_done == true) {
+        throw "the word index of graph ${graph} is complete: empty it with bulk_reset_words before loading it again";
+    }
+    Bulk::expect(g, "words", before);
+    if (g.bulk_progress?.get("words_live") == null) {
+        // The index starts from the sorted files. From here on, a value added one by one waits in the queue of the
+        // index (`Graph.queue_words`), which the background indexing lists once the index is declared complete. A value added before is in no sorted file and would be in no list: the index
+        // would be declared complete without it. Such a graph is proved first.
+        if (g.is_edited()) {
+            throw "graph ${graph} received or lost triples one by one since its bulk load, and its word index was not following them: loaded from the sorted files, it would not hold them. It must be proved again that the graph matches its sorted set";
+        }
+        Bulk::progress(g).set("words_live", 1);
+    }
+    // A slice does not write the number of `Bulk::guard`. A write that began before the emptying is refused by the
+    // emptying itself; one that began after files its words in this very index. GreyCat refuses the second of two
+    // transactions that added to the same list of a word, and for a slice that is the whole slice: under regular
+    // writes of common words no slice would ever end. The loader therefore holds the graph, closed to one-by-one
+    // writes, while it loads (`bulk_hold`), and sends every slice under that hold (`bulk_held_slice`).
+    var by_seq = g.by_seq!!;
+    var lines = 0;
+    var reader = TextReader { path: file };
+    while (reader.can_read()) {
+        var line = reader.read();
+        if (line.size() > 0) {
+            var tab = line.indexOf('\t');
+            if (tab < 1) {
+                throw "expected two tab-separated fields: ${line}";
+            }
+            g.index_word(int::parse(line.slice(0, tab)), by_seq.get(int::parse(line.slice(tab + 1, line.size())))!!);
+            lines = lines + 1;
+        }
+    }
+    Bulk::advance(g, "words", before + lines);
+    return BulkResult { lines: lines, next: g.next_seq!! };
+}
+
+/// Holds `graph`, closed to one-by-one writes, for the loader of the sorted set `stamp` launched under `mark`: a
+/// proof, the emptying of an index and the passes that load it again need a graph that stands still. A write is
+/// refused at once, with the reason (`Graph.writable`); reads go on. False when the graph does not exist yet.
+/// A write whose transaction began before this one, and ends after, is refused by GreyCat: both write the number
+/// of `Bulk::guard`. A proof under way stays valid: nothing was written since its last slice, it takes the new number.
+/// The hold belongs to the launch that set it, and bears the time of the last heartbeat of its loader (`bulk_beat`)
+/// and how long it may stay silent (`lease`, in seconds). Without them, a loader killed outright would leave the
+/// graph held for ever: its launch again would be refused, and the only way out, opening the graph by hand, lets
+/// writes in, one of which cancels hours of proof.
+/// - an open graph is held for this launch;
+/// - the launch that holds the graph keeps its hold, and sends heartbeats;
+/// - another launch, of this sorted set or of another, is refused while the holder sends heartbeats: two loaders
+///   must not run on one graph;
+/// - another launch takes the hold over once the holder stayed silent longer than its lease: the holder is
+///   dead, or cut from GreyCat. The graph never opens meanwhile, and a proof under way stays valid. A holder that
+///   was only slow learns at its next heartbeat that the hold is no longer its own, and stops without opening.
+/// `force`: the operator says the holder is dead (TAKE_OVER_HOLD=1 for the loader). The hold is taken over at once,
+/// whatever its lease.
+/// The refusal says "held by another loader": the loader waits on it. It begins with a fixed head,
+/// `hold-taken <silence> <lease>: ` (see `Bulk::HELD`).
+@expose
+@permission("load")
+fn bulk_hold(graph: String, stamp: int, mark: int, lease: int, force: bool): bool {
+    if (lease < 1 || lease > 86400) {
+        throw "the lease of a hold must be between 1 and 86400 seconds: ${lease}";
+    }
+    var n = Graph::by_name(graph);
+    if (n == null) {
+        return false;
+    }
+    var g = n.resolve();
+    var now = time::now().to(DurationUnit::seconds);
+    if (g.closed != null && (g.closed != stamp || g.closed_mark != mark) && !force) {
+        var silent = now - g.closed_seen!!;
+        var allowed = g.closed_lease!!;
+        // A heartbeat dated in the future: the clock of GreyCat was set back since. A living holder writes the
+        // time again at its next heartbeat, a quarter of its lease later at most. Up to one lease ahead, the date is
+        // trusted: the launch that asks waits that much longer. Further ahead it says nothing, and the hold is
+        // taken over: otherwise a relaunch would wait as long as the clock was set back. A living holder robbed that
+        // way is refused at its next call (`Bulk::held`), and stops.
+        if (silent >= -allowed && silent <= allowed) {
+            throw "${Bulk::HELD} ${silent} ${allowed}: graph ${graph} is held by another loader (sorted set ${g.closed}), seen ${silent} s ago: two loaders must not run on one graph. Its hold may be taken over after ${allowed} s of silence";
+        }
+    }
+    Bulk::renew(g);
+    g.closed = stamp;
+    g.closed_mark = mark;
+    g.closed_seen = now;
+    g.closed_lease = lease;
+    return true;
+}
+
+/// A heartbeat of the loader that holds `graph`: true, and the time is noted. False, and nothing
+/// changed, when the hold no longer belongs to this launch: taken over by another loader, opened by hand,
+/// or the graph was renamed or removed. The loader then stops, and opens nothing.
+/// It writes one field and nothing else: a slice that runs at the same instant is not refused for it.
+@expose
+@permission("load")
+fn bulk_beat(graph: String, stamp: int, mark: int): bool {
+    var n = Graph::by_name(graph);
+    if (n == null) {
+        return false;
+    }
+    var g = n.resolve();
+    if (g.closed == null || g.closed != stamp || g.closed_mark != mark) {
+        return false;
+    }
+    g.closed_seen = time::now().to(DurationUnit::seconds);
+    return true;
+}
+
+/// Releases `graph`, for the launch that holds it: the loader calls it when it ends, whatever the outcome.
+/// False, and nothing changed, when the graph is not held by this very launch: opened by hand meanwhile, held
+/// by another loader, renamed or removed.
+@expose
+@permission("load")
+fn bulk_release(graph: String, stamp: int, mark: int): bool {
+    var n = Graph::by_name(graph);
+    if (n == null) {
+        return false;
+    }
+    var g = n.resolve();
+    if (g.closed == null || g.closed != stamp || g.closed_mark != mark) {
+        return false;
+    }
+    g.closed = null;
+    g.closed_mark = null;
+    g.closed_seen = null;
+    g.closed_lease = null;
+    return true;
+}
+
+/// Opens `graph` by hand, whoever holds it: the way out when a loader was killed and left the graph held
+/// (RELEASE_HOLD=1 for the loader). A loader that still runs no longer holds the graph: its next signed call
+/// is refused (`Bulk::held`), and it stops.
+/// False when the graph was open.
+@expose
+@permission("load")
+fn bulk_open(graph: String): bool {
+    var n = Graph::by_name(graph);
+    if (n == null || n.resolve().closed == null) {
+        return false;
+    }
+    n.resolve().closed = null;
+    n.resolve().closed_mark = null;
+    n.resolve().closed_seen = null;
+    n.resolve().closed_lease = null;
+    return true;
+}
+
+/// Where the bulk load of `graph` stands: for each pass, the number of lines the graph holds.
+/// A loader that starts, or starts again after being cut, reads it and goes on from there.
+/// An unknown graph has no line of any pass.
+@volatile
+type BulkProgress {
+    terms: int;
+    dictionary: int;
+    values: int;
+    links: int;
+    incoming: int;
+    predicates: int;
+    value_keys: int;
+    words: int;
+    /// true once `bulk_finish` was called: the graph takes no more slices of passes 1 to 6
+    finished: bool;
+    words_finished: bool;
+    /// true once the graph is bound to a sorted set (`bulk_stamp`, `bulk_adopt`)
+    stamped: bool;
+    /// the passes whose count is kept: the only ones that can be compared with the manifest of the sort. A graph
+    /// written triple by triple keeps none.
+    counted: Array<String>;
+    /// how the value index and the word index were made (see `bulk_expect`); 0 when nothing says it
+    value_keys_made: int;
+    words_made: int;
+    /// the proof of `bulk_adopt` under way: the stamp it is made for (0: none), terms and values compared
+    adopting: int;
+    adopt_terms: int;
+    adopt_values: int;
+    adopt_links: int;
+    adopt_incoming: int;
+    /// true once the load was declared finished: the graph holds all its terms, values and links, and only an
+    /// index can be under way (emptied to be loaded again)
+    loaded: bool;
+    /// the number of the sorted set the graph is bound to, 0 when it is bound to none
+    sort: int;
+}
+
+@expose
+@permission("load")
+fn bulk_progress(graph: String): BulkProgress {
+    var n = Graph::by_name(graph);
+    if (n == null) {
+        return BulkProgress { terms: 0, dictionary: 0, values: 0, links: 0, incoming: 0, predicates: 0, value_keys: 0, words: 0, finished: false, words_finished: false, stamped: false, counted: Array<String> {}, value_keys_made: 0, words_made: 0, adopting: 0, adopt_terms: 0, adopt_values: 0, adopt_links: 0, adopt_incoming: 0, loaded: false, sort: 0 };
+    }
+    var g = n.resolve();
+    var counted = Array<String> {};
+    for (_, pass in Bulk::passes()) {
+        if (g.bulk_progress?.get(pass) != null) {
+            counted.add(pass);
+        }
+    }
+    // a proof under way holds only while nothing was written since its last slice
+    var adopting = 0;
+    if (Bulk::unwritten(g)) {
+        adopting = g.bulk_progress?.get("adopt_sort") ?? 0;
+    }
+    return BulkProgress {
+        terms: g.next_seq!!,
+        dictionary: Bulk::done(g, "dictionary"),
+        values: Bulk::done(g, "values"),
+        links: Bulk::done(g, "links"),
+        incoming: Bulk::done(g, "incoming"),
+        predicates: Bulk::done(g, "predicates"),
+        value_keys: Bulk::done(g, "value_keys"),
+        words: Bulk::done(g, "words"),
+        // finished means loaded: a graph just created, still empty, is not being loaded either
+        finished: !g.bulk_loading() && (g.next_seq!! > 0 || g.resource_count() > 0),
+        words_finished: g.words_done == true,
+        stamped: g.bulk_progress?.get("sort") != null,
+        counted: counted,
+        value_keys_made: g.bulk_progress?.get("made_value_keys") ?? 0,
+        words_made: g.bulk_progress?.get("made_words") ?? 0,
+        adopting: adopting,
+        adopt_terms: Bulk::done(g, "adopt_terms"),
+        adopt_values: Bulk::done(g, "adopt_values"),
+        adopt_links: Bulk::done(g, "adopt_links"),
+        adopt_incoming: Bulk::done(g, "adopt_incoming"),
+        loaded: g.predicates_done == true && (g.next_seq!! > 0 || g.resource_count() > 0),
+        sort: g.bulk_progress?.get("sort") ?? 0,
+    };
+}
+
+/// Binds `graph` to the sorted set it is loaded from: `stamp` is a number computed from the manifest of the
+/// sort. The first call keeps it; a later call with another stamp is refused. Without this, a sort made
+/// again between two runs of the loader numbers the terms differently, and a resumed load would mix the two.
+/// Only a graph that holds nothing yet takes a stamp on trust. A graph that already holds resources and is bound to
+/// no sorted set (written triple by triple) is refused: `bulk_adopt` binds it, with a proof.
+fn bulk_stamp(graph: String, stamp: int): bool {
+    var g = Loader::graph(graph);
+    var held = g.bulk_progress?.get("sort");
+    if (held != null) {
+        if (held != stamp) {
+            throw "graph ${graph} is being loaded from another sorted set: the terms of this one are not numbered the same";
+        }
+        return true;
+    }
+    if (g.next_seq!! > 0 || g.resource_count() > 0) {
+        throw "graph ${graph} already holds resources and is bound to no sorted set: bulk_adopt binds it, once terms of the sorted set are checked against its own";
+    }
+    var progress = Bulk::progress(g);
+    progress.set("sort", stamp);
+    // taken on trust, because the graph holds nothing: the mark goes with the first slice of its terms, and the
+    // binding goes if a triple comes one by one before that (`Graph.note_edit`)
+    progress.set("trust", 1);
+    return true;
+}
+
+/// A graph that already holds resources is bound to a sorted set only once what it holds is proved to be what
+/// that sorted set holds: every term bears the same number, every value and every link the graph holds is
+/// found in the sorted set, line for line, and the graph holds nothing else. This is the only way for a graph bound
+/// to another sorted set, or to none.
+/// Nothing is sampled: a sorted set made from slightly different data would pass any sample that misses the
+/// difference. The links are compared like the values: a load cut during its links must not go on from a sorted
+/// set that differs by one link.
+/// A graph whose load is not finished holds the beginning of its sorted set: the proof then holds the first
+/// lines of each file, as many as the graph holds. A finished graph may hold a few terms more than the
+/// sorted set, left by triples added then removed, provided they bear nothing.
+/// The proof is sent like a load, in slices: `bulk_adopt_terms`, `bulk_adopt_values`, `bulk_adopt_links`, then
+/// `bulk_adopt`. A triple added or removed meanwhile cancels it (`Graph.note_edit`).
+///
+/// One slice of the terms of the sorted set, one per line in their order, after `before` terms already compared.
+fn bulk_adopt_terms(graph: String, path: String, before: int, stamp: int): BulkResult {
+    var file = Bulk::check(path);
+    var g = Bulk::numbered(graph);
+    Bulk::adopting(g, graph, stamp, before == 0);
+    var by_seq = g.by_seq!!;
+    var seq = g.next_seq!!;
+    if (seq == 0) {
+        throw "graph ${graph} holds no resources: there is nothing to prove, bulk_stamp binds an empty graph";
+    }
+    var held = Bulk::done(g, "adopt_terms");
+    if (before != held) {
+        throw "terms of the proof: this slice comes after ${before} terms but ${held} were compared";
+    }
+    var number = before;
+    var reader = TextReader { path: file };
+    while (reader.can_read()) {
+        var term = reader.read();
+        if (term.size() > 0) {
+            if (number >= seq) {
+                throw "the sorted set holds more than the ${seq} terms of graph ${graph}: this is not the sorted set it was loaded from";
+            }
+            var mine = by_seq.get(number)!!.resolve().term();
+            if (mine != term) {
+                throw "term number ${number} is ${mine} in graph ${graph} and ${term} in the sorted set: this is not the sorted set it was loaded from";
+            }
+            number = number + 1;
+        }
+    }
+    Bulk::advance(g, "adopt_terms", number);
+    return BulkResult { lines: number - before, next: seq };
+}
+
+/// One slice of the values of the sorted set, lines `subject number<TAB>predicate number<TAB>literal` sorted
+/// by subject, after `before` lines already compared. Each value must be held by the graph. A slice starts
+/// on a new subject, and a line written twice is refused: the lines counted are different values, so that
+/// as many lines as the graph holds values means the same values.
+fn bulk_adopt_values(graph: String, path: String, before: int, stamp: int): BulkResult {
+    return Bulk::adopt_lines(graph, path, before, stamp, 0);
+}
+
+/// One slice of the links of the sorted set, lines `subject number<TAB>predicate number<TAB>object number`
+/// sorted by subject, after `before` lines already compared: the same rules as `bulk_adopt_values`.
+fn bulk_adopt_links(graph: String, path: String, before: int, stamp: int): BulkResult {
+    return Bulk::adopt_lines(graph, path, before, stamp, 1);
+}
+
+/// One slice of the incoming links of the sorted set, lines `object number<TAB>predicate number<TAB>subject
+/// number` sorted by object, after `before` lines already compared: the same rules as `bulk_adopt_values`.
+/// Asked of a graph whose load is not finished and already wrote incoming links: they are filed by object, in
+/// another order than the links, and a sorted set that shares the beginning of its links with the one the
+/// graph was being loaded from does not share the beginning of its incoming links.
+fn bulk_adopt_incoming(graph: String, path: String, before: int, stamp: int): BulkResult {
+    return Bulk::adopt_lines(graph, path, before, stamp, 2);
+}
+
+/// Binds the graph to the sorted set `stamp`, once the whole proof is there: `terms` terms, `values` values,
+/// `links` links and `incoming` incoming links were compared, and the graph holds no other value and no other
+/// link. `terms` is how many terms of the sorted set the graph should hold: all of them for a finished load.
+/// The graph is then proved to be the graph of its sorted files: what was noted of its changes is forgotten
+/// (`Graph.proved`), and its indexes may be loaded again.
+/// What the proof does not hold is not kept on trust. The passes derived from the terms,
+/// the values and the links were written from the files of another sorted set, in another order:
+/// - the dictionary starts again from its first line (writing an entry twice changes nothing);
+/// - an index that was not declared complete (predicate index, value index, word index) is emptied, to be loaded again;
+/// - the incoming links of a load that is not finished are part of the proof.
+fn bulk_adopt(graph: String, terms: int, values: int, links: int, incoming: int, stamp: int): bool {
+    var g = Bulk::numbered(graph);
+    if (g.bulk_progress?.get("sort") == stamp) {
+        return true;
+    }
+    Bulk::adopting(g, graph, stamp, false);
+    var seq = g.next_seq!!;
+    if (Bulk::done(g, "adopt_terms") != terms || terms > seq) {
+        throw "graph ${graph} holds ${seq} terms, ${terms} are announced and ${Bulk::done(g, "adopt_terms")} were compared: the graph is not bound";
+    }
+    if (seq > terms) {
+        // terms the sorted set does not hold: left by triples added one by one then removed. They are numbered
+        // after the terms of the sorted set and must bear nothing, or the graph does not match the sorted set.
+        if (g.predicates_done != true || seq - terms > Bulk::EXTRA_MAX) {
+            throw "graph ${graph} holds ${seq} terms and the sorted set ${terms}: this is not the sorted set it was loaded from";
+        }
+        var by_seq = g.by_seq!!;
+        for (var n = terms; n < seq; n++) {
+            var extra = by_seq.get(n)!!.resolve();
+            if (extra.value_count() > 0 || extra.out_count() > 0 || extra.in_count() > 0) {
+                throw "graph ${graph} holds the term ${extra.term()}, which bears triples and is not in the sorted set: this is not the sorted set it was loaded from";
+            }
+        }
+    }
+    if (values != g.values || Bulk::done(g, "adopt_values") != g.values) {
+        throw "graph ${graph} holds ${g.values} values, ${values} are announced and ${Bulk::done(g, "adopt_values")} were compared: the graph is not bound";
+    }
+    if (links != g.links || Bulk::done(g, "adopt_links") != g.links) {
+        throw "graph ${graph} holds ${g.links} links, ${links} are announced and ${Bulk::done(g, "adopt_links")} were compared: the graph is not bound";
+    }
+    var progress = g.bulk_progress!!;
+    if (g.predicates_done != true) {
+        // a load that is not finished: its incoming links are proved too, and its dictionary starts again
+        if (incoming != g.tidied || Bulk::done(g, "adopt_incoming") != g.tidied) {
+            throw "graph ${graph} holds ${g.tidied} incoming links, ${incoming} are announced and ${Bulk::done(g, "adopt_incoming")} were compared: the graph is not bound";
+        }
+        if (progress.get("dictionary") != null) {
+            progress.set("dictionary", 0);
+        }
+        g.predicate_index = nodeIndex<node<Resource>, nodeList<node<Resource>>> {};
+        if (progress.get("predicates") != null) {
+            progress.set("predicates", 0);
+        }
+    }
+    if (g.values_done != true) {
+        g.value_hashes = nodeIndex<int, nodeList<node<Resource>>> {};
+        g.drop_value_ghosts();
+        Bulk::forget(g, "value_keys");
+        progress.set("value_keys", 0);
+    }
+    if (g.words_done != true) {
+        g.words = nodeIndex<int, nodeList<node<Resource>>> {};
+        // the sorted files hold every value the queue of the index could name
+        g.drop_word_queue();
+        Bulk::forget(g, "words");
+        progress.set("words", 0);
+        // the graph matches its sorted files, and what comes one by one from now on waits in the queue of its index
+        progress.set("words_live", 1);
+    }
+    progress.remove("adopt_sort");
+    progress.set("sort", stamp);
+    // a write that runs at the same instant also writes these: one of the two is refused (`Graph.note_edit`)
+    progress.set("turn", Graph::drawn());
+    g.proved();
+    return true;
+}
+
+/// Announces how many lines the pass `pass` must write, as the manifest of the sorted set `stamp` says.
+/// `bulk_finish` and `bulk_words_finish` then refuse a pass that holds another number of lines.
+/// `made` says how the lines of the value index or of the word index were computed (the way the key is
+/// computed, the way a text is cut into words): a number the sorter writes in its manifest. It is kept only
+/// while the index is empty, so that it always tells how the lines the index holds were made. A loader asked
+/// to empty an index and load it again reads it (`bulk_progress`) and leaves alone an index already made
+/// that way. 0 when the manifest does not say.
+fn bulk_expect(graph: String, stamp: int, pass: String, lines: int, made: int): bool {
+    var g = Bulk::numbered(graph);
+    Bulk::bound_to(g, graph, stamp);
+    if (Bulk::passes().index_of(pass) < 0) {
+        throw "unknown pass: ${pass}";
+    }
+    if (lines < 0) {
+        throw "pass ${pass}: ${lines} lines cannot be announced";
+    }
+    var progress = Bulk::progress(g);
+    progress.set("want_${pass}", lines);
+    // "empty": no line of the sorted files is in it yet (it may already list values written one by one).
+    // A graph that holds nothing yet says its indexes complete until its first terms come: it is empty too.
+    var empty = false;
+    if (pass == "value_keys") {
+        empty = Bulk::done(g, "value_keys") == 0 && (g.values_done != true || g.next_seq!! == 0);
+    }
+    if (pass == "words") {
+        empty = Bulk::done(g, "words") == 0 && (g.words_done != true || g.next_seq!! == 0);
+    }
+    if (empty && made != 0) {
+        progress.set("made_${pass}", made);
+    }
+    return true;
+}
+
+/// Empties the word index of `graph`, to load it again from the sorted set `stamp`, the one the graph
+/// is bound to: any other is refused before anything is emptied. The graph gets no word search until
+/// `bulk_words_finish`.
+fn bulk_reset_words(graph: String, stamp: int): bool {
+    var g = Bulk::numbered(graph);
+    Bulk::bound_to(g, graph, stamp);
+    Bulk::holding(g, graph);
+    // A write whose transaction began before this one would file its words in the index that is being thrown
+    // away: it is refused when it ends, or this emptying is (`Graph.note_edit`).
+    Bulk::guard(g);
+    if (g.words_done != true && Bulk::done(g, "words") == 0 && g.bulk_progress?.get("words_live") != null) {
+        // Already emptied, nothing loaded yet: a loader cut between the emptying and its first slice asks
+        // again. Nothing to empty, and nothing to refuse: the values written since are listed as they came (a
+        // refused second emptying would leave the graph without its index).
+        return true;
+    }
+    Bulk::unedited(g, graph);
+    g.words = nodeIndex<int, nodeList<node<Resource>>> {};
+    // the graph matches its sorted files (`Bulk::unedited`): they hold every value the queue could name
+    g.drop_word_queue();
+    g.words_done = false;
+    Bulk::forget(g, "words");
+    Bulk::advance(g, "words", 0);
+    // from here on, what comes one by one waits in the queue of the index: see `bulk_words`
+    g.bulk_progress!!.set("words_live", 1);
+    return true;
+}
+
+/// Declares the word index of `graph` complete, once pass 7 holds what was announced for it.
+/// Without an announced count, a pass that wrote nothing is refused: nothing says the index is complete.
+fn bulk_words_finish(graph: String, stamp: int): bool {
+    var g = Bulk::numbered(graph);
+    Bulk::bound_to(g, graph, stamp);
+    if (g.words_done == true) {
+        return true;
+    }
+    Bulk::complete(g, graph, "words", true);
+    g.words_done = true;
+    return true;
+}
+
+/// Empties the value index of `graph`, to load it again from the sorted set `stamp`, the one the graph is
+/// bound to: any other is refused before anything is emptied. This rebuilds the value index from `keys.gz`
+/// (RELOAD_VALUE_KEYS of bulk_load.py). The graph is not searched until `bulk_finish`.
+fn bulk_reset_value_keys(graph: String, stamp: int): bool {
+    var g = Bulk::numbered(graph);
+    Bulk::bound_to(g, graph, stamp);
+    Bulk::holding(g, graph);
+    // as for the word index: a write that overlaps this emptying is refused, or makes it fail
+    Bulk::guard(g);
+    Bulk::unedited(g, graph);
+    g.value_hashes = nodeIndex<int, nodeList<node<Resource>>> {};
+    // an emptied index lists nothing: no ghost of it is left
+    g.drop_value_ghosts();
+    g.values_done = false;
+    Bulk::forget(g, "value_keys");
+    Bulk::advance(g, "value_keys", 0);
+    return true;
+}
+
+/// Declares the predicate and value indexes of `graph` complete, once every pass holds what it must.
+/// - Each pass with an announced count (`bulk_expect`) must hold exactly that count.
+/// - Whatever was announced, the passes must agree with each other: as many dictionary entries as terms,
+///   as many incoming links as outgoing ones, a predicate index as soon as there is a triple, a value
+///   index as soon as there is a value, and no index longer than what it indexes.
+fn bulk_finish(graph: String, stamp: int): bool {
+    var g = Bulk::numbered(graph);
+    Bulk::bound_to(g, graph, stamp);
+    var terms = g.next_seq!!;
+    if (terms == 0) {
+        throw "graph ${graph} holds no resource: there is no load to finish";
+    }
+    if (!g.bulk_loading()) {
+        return true;
+    }
+    if (g.predicates_done == true) {
+        // The load was declared finished once: only the value index was emptied since. The graph may have
+        // received terms one by one meanwhile, which no pass counts, and a graph written triple by triple then
+        // bound by a proof counts no pass at all: the index is checked against the values the graph holds.
+        Bulk::complete(g, graph, "value_keys", g.values > 0);
+        if (Bulk::done(g, "value_keys") > g.values) {
+            throw "graph ${graph} holds ${g.values} values but ${Bulk::done(g, "value_keys")} lines of the value index: an index cannot be longer than what it indexes";
+        }
+        g.values_done = true;
+        return true;
+    }
+    if (Bulk::done(g, "dictionary") != terms) {
+        throw "graph ${graph} holds ${terms} terms but its dictionary holds ${Bulk::done(g, "dictionary")}: the load is not complete";
+    }
+    var values = Bulk::done(g, "values");
+    var links = Bulk::done(g, "links");
+    var predicates = Bulk::done(g, "predicates");
+    var value_keys = Bulk::done(g, "value_keys");
+    Bulk::complete(g, graph, "dictionary", true);
+    Bulk::complete(g, graph, "values", false);
+    Bulk::complete(g, graph, "links", false);
+    Bulk::complete(g, graph, "incoming", links > 0);
+    Bulk::complete(g, graph, "predicates", values + links > 0);
+    Bulk::complete(g, graph, "value_keys", values > 0);
+    if (Bulk::done(g, "incoming") != links) {
+        throw "graph ${graph} holds ${links} outgoing links and ${Bulk::done(g, "incoming")} incoming ones: the load is not complete";
+    }
+    if (predicates > values + links || value_keys > values) {
+        throw "graph ${graph} holds ${values} values and ${links} links, but ${predicates} lines of the predicate index and ${value_keys} of the value index: an index cannot be longer than what it indexes";
+    }
+    g.predicates_done = true;
+    g.values_done = true;
+    return true;
+}
+
+/// The calls of a loader under its hold, signed by the mark of its launch. Each does `Bulk::held` first, then
+/// what the function of the same name does, in one transaction: GreyCat refuses it, with the head `hold-lost: `,
+/// when the graph is not held for the sorted set `stamp` by the launch `mark`. They are the only way in to the passes,
+/// the proof and the steps of a bulk load: the functions they call are not exposed.
+///
+/// One slice of a pass or of a proof. `pass` is the name of the function that writes it: `bulk_terms`,
+/// `bulk_dictionary`, `bulk_values`, `bulk_links`, `bulk_incoming`, `bulk_predicates`, `bulk_value_keys`, `bulk_words`,
+/// `bulk_adopt_terms`, `bulk_adopt_values`, `bulk_adopt_links`, `bulk_adopt_incoming`. The other parameters are its own.
+@expose
+@permission("load")
+fn bulk_held_slice(pass: String, graph: String, path: String, before: int, stamp: int, mark: int): BulkResult {
+    Bulk::held(graph, stamp, mark);
+    if (pass == "bulk_terms") {
+        return bulk_terms(graph, path, before, stamp);
+    }
+    if (pass == "bulk_dictionary") {
+        return bulk_dictionary(graph, path, before, stamp);
+    }
+    if (pass == "bulk_values") {
+        return bulk_values(graph, path, before, stamp);
+    }
+    if (pass == "bulk_links") {
+        return bulk_links(graph, path, before, stamp);
+    }
+    if (pass == "bulk_incoming") {
+        return bulk_incoming(graph, path, before, stamp);
+    }
+    if (pass == "bulk_predicates") {
+        return bulk_predicates(graph, path, before, stamp);
+    }
+    if (pass == "bulk_value_keys") {
+        return bulk_value_keys(graph, path, before, stamp);
+    }
+    if (pass == "bulk_words") {
+        return bulk_words(graph, path, before, stamp);
+    }
+    if (pass == "bulk_adopt_terms") {
+        return bulk_adopt_terms(graph, path, before, stamp);
+    }
+    if (pass == "bulk_adopt_values") {
+        return bulk_adopt_values(graph, path, before, stamp);
+    }
+    if (pass == "bulk_adopt_links") {
+        return bulk_adopt_links(graph, path, before, stamp);
+    }
+    if (pass == "bulk_adopt_incoming") {
+        return bulk_adopt_incoming(graph, path, before, stamp);
+    }
+    throw "unknown pass: ${pass}";
+}
+
+/// One step that takes the graph and its sorted set, and nothing else. `step` is the name of the function that
+/// does it: `bulk_stamp`, `bulk_reset_words`, `bulk_reset_value_keys`, `bulk_finish`, `bulk_words_finish`.
+@expose
+@permission("load")
+fn bulk_held_step(step: String, graph: String, stamp: int, mark: int): bool {
+    Bulk::held(graph, stamp, mark);
+    if (step == "bulk_stamp") {
+        return bulk_stamp(graph, stamp);
+    }
+    if (step == "bulk_reset_words") {
+        return bulk_reset_words(graph, stamp);
+    }
+    if (step == "bulk_reset_value_keys") {
+        return bulk_reset_value_keys(graph, stamp);
+    }
+    if (step == "bulk_finish") {
+        return bulk_finish(graph, stamp);
+    }
+    if (step == "bulk_words_finish") {
+        return bulk_words_finish(graph, stamp);
+    }
+    throw "unknown step: ${step}";
+}
+
+/// `bulk_expect`, under the hold of the launch `mark`.
+@expose
+@permission("load")
+fn bulk_held_expect(graph: String, stamp: int, pass: String, lines: int, made: int, mark: int): bool {
+    Bulk::held(graph, stamp, mark);
+    return bulk_expect(graph, stamp, pass, lines, made);
+}
+
+/// `bulk_adopt`, under the hold of the launch `mark`.
+@expose
+@permission("load")
+fn bulk_held_adopt(graph: String, terms: int, values: int, links: int, incoming: int, stamp: int, mark: int): bool {
+    Bulk::held(graph, stamp, mark);
+    return bulk_adopt(graph, terms, values, links, incoming, stamp);
+}
+
+/// The lines of a file as the word index reads them (`Words::fold`), written line by line in the file
+/// `<path>.folded`. Returns the path of that file, under files/ like `path`.
+/// The sorter does not compute the cutting into words itself: its table (tools/word_table.tsv) is made
+/// from what this function gives for every character, and checked against it (tools/word_table.py).
+@expose
+@permission("load")
+fn bulk_fold(path: String): String {
+    var file = Bulk::check(path);
+    var reader = TextReader { path: file };
+    var writer = TextWriter<String> { path: "${file}.folded" };
+    while (reader.can_read()) {
+        writer.writeln(Words::fold(reader.read()));
+    }
+    writer.flush();
+    return "${path}.folded";
+}
+
+/// For each line of a file, a value as an N-Triples source writes it: the canonical form GreyCat gives it
+/// (`NTriples::term`), a tab, then the words it is listed under (`Words::of`), separated by spaces. `ERR` for
+/// a value GreyCat refuses. Written line by line in `<path>.forms`; returns the path of that file.
+/// The sorter stores the form Oxigraph writes: tools/test_integration_value_forms.py compares the two for every
+/// character of Unicode, so that no value loaded in bulk differs from the one GreyCat computes.
+@expose
+@permission("load")
+fn bulk_forms(path: String): String {
+    var file = Bulk::check(path);
+    var reader = TextReader { path: file };
+    var writer = TextWriter<String> { path: "${file}.forms" };
+    while (reader.can_read()) {
+        var line = reader.read();
+        var out = "ERR";
+        try {
+            var term = NTriples::term(line);
+            var words = "";
+            for (_, w in Words::of(term)) {
+                words = "${words} ${w}";
+            }
+            out = "${term}\t${words}";
+        } catch {
+            out = "ERR";
+        }
+        writer.writeln(out);
+    }
+    writer.flush();
+    return "${path}.forms";
+}

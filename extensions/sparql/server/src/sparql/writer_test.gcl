@@ -1,0 +1,109 @@
+/// A two-row answer that carries every kind of term and the characters that need an escape.
+fn written_answer(): SpAnswer {
+    var first = Map<String, String> {};
+    first.set("s", "<http://example.org/a?x=1&y=2>");
+    first.set("o", "\"Nantes, \\\"la belle\\\" <3\"@fr");
+    var second = Map<String, String> {};
+    second.set("s", "_:b0");
+    second.set("o", "\"42\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+    second.set("n", "\"line 1\\nline 2\\tend\"");
+    var solutions = Array<Map<String, String>> {};
+    solutions.add(first);
+    solutions.add(second);
+    var names = Array<String> {};
+    names.add("s");
+    names.add("o");
+    names.add("n");
+    return SpAnswer { form: "select", names: names, solutions: solutions, truth: false, graph: "", headed: false };
+}
+
+fn written_truth(truth: bool): SpAnswer {
+    return SpAnswer { form: "ask", names: Array<String> {}, solutions: Array<Map<String, String>> {}, truth: truth, graph: "", headed: false };
+}
+
+@test
+fn test_results_are_written_as_sparql_xml() {
+    Assert::equals(SpWriter::xml(written_answer()),
+        "<?xml version=\"1.0\"?>\n<sparql xmlns=\"http://www.w3.org/2005/sparql-results#\"><head><variable name=\"s\"/><variable name=\"o\"/><variable name=\"n\"/></head><results>"
+        + "<result><binding name=\"s\"><uri>http://example.org/a?x=1&amp;y=2</uri></binding><binding name=\"o\"><literal xml:lang=\"fr\">Nantes, &quot;la belle&quot; &lt;3</literal></binding></result>"
+        + "<result><binding name=\"s\"><bnode>b0</bnode></binding><binding name=\"o\"><literal datatype=\"http://www.w3.org/2001/XMLSchema#integer\">42</literal></binding><binding name=\"n\"><literal>line 1\nline 2\tend</literal></binding></result>"
+        + "</results></sparql>");
+    Assert::equals(SpWriter::xml(written_truth(true)), "<?xml version=\"1.0\"?>\n<sparql xmlns=\"http://www.w3.org/2005/sparql-results#\"><head></head><boolean>true</boolean></sparql>");
+}
+
+@test
+fn test_a_control_character_is_written_as_a_reference_in_xml() {
+    // a bare carriage return would be lost when read back: it is written as a character reference
+    Assert::equals(SpWriter::xml_text(NTriples::unescape("a\\rb\\tc\\\\d", true)), "a&#xD;b\tc\\d");
+    // any other control character has no representation in XML 1.0: the value is refused
+    var told = "";
+    try {
+        SpWriter::xml_text(NTriples::unescape("b\\u0001c", true));
+    } catch (e) {
+        told = "${e.message}";
+    }
+    Assert::isTrue(told.startsWith("format: ") && told.contains("U+0001"));
+    Assert::equals(SpWriter::xml_text("a & b < c > d \"e\""), "a &amp; b &lt; c &gt; d &quot;e&quot;");
+}
+
+@test
+fn test_results_are_written_as_csv_and_tsv() {
+    // CSV: the bare value, in double quotes when it carries a comma, a double quote or a line break
+    Assert::equals(SpWriter::csv(written_answer()),
+        "s,o,n\r\nhttp://example.org/a?x=1&y=2,\"Nantes, \"\"la belle\"\" <3\",\r\n_:b0,42,\"line 1\nline 2\tend\"\r\n");
+    // TSV: the term in its Turtle syntax, with line breaks and tabs escaped
+    Assert::equals(SpWriter::tsv(written_answer()),
+        "?s\t?o\t?n\n<http://example.org/a?x=1&y=2>\t\"Nantes, \\\"la belle\\\" <3\"@fr\t\n_:b0\t\"42\"^^<http://www.w3.org/2001/XMLSchema#integer>\t\"line 1\\nline 2\\tend\"\n");
+    Assert::equals(SpWriter::csv(written_truth(false)), "false");
+    Assert::equals(SpWriter::tsv(written_truth(true)), "true");
+}
+
+@test
+fn test_a_graph_is_written_as_rdf_xml() {
+    var lines = "<http://example.org/s> <http://example.org/ns#label> \"Nantes & co\"@fr .\n<http://example.org/s> <http://example.org/pop> \"320000\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n_:a1 <http://example.org/2024/voit> <http://example.org/o?x=1&y=2> .\n<http://example.org/s> <http://example.org/p> _:b-2 .\n<http://example.org/s> <http://example.org/p> \"simple\" .\n";
+    Assert::equals(SpWriter::rdfxml(lines),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n"
+        + "<rdf:Description rdf:about=\"http://example.org/s\"><p:label xmlns:p=\"http://example.org/ns#\" xml:lang=\"fr\">Nantes &amp; co</p:label></rdf:Description>\n"
+        + "<rdf:Description rdf:about=\"http://example.org/s\"><p:pop xmlns:p=\"http://example.org/\" rdf:datatype=\"http://www.w3.org/2001/XMLSchema#integer\">320000</p:pop></rdf:Description>\n"
+        + "<rdf:Description rdf:nodeID=\"na1\"><p:voit xmlns:p=\"http://example.org/2024/\" rdf:resource=\"http://example.org/o?x=1&amp;y=2\"/></rdf:Description>\n"
+        + "<rdf:Description rdf:about=\"http://example.org/s\"><p:p xmlns:p=\"http://example.org/\" rdf:nodeID=\"nb--2\"/></rdf:Description>\n"
+        + "<rdf:Description rdf:about=\"http://example.org/s\"><p:p xmlns:p=\"http://example.org/\">simple</p:p></rdf:Description>\n"
+        + "</rdf:RDF>\n");
+    // the local name does not start with a digit: the split comes after the digits
+    Assert::equals(SpWriter::split_name("http://example.org/ns#2024-price")!!, ["http://example.org/ns#2024-", "price"]);
+    Assert::isNull(SpWriter::split_name("http://example.org/ns#"));
+    Assert::isNull(SpWriter::split_name("http://example.org/2024"));
+    // a predicate without a local name cannot be written in RDF/XML: the error states it, and names the other formats
+    var told = "";
+    try {
+        SpWriter::rdfxml("<http://example.org/s> <http://example.org/2024> <http://example.org/o> .\n");
+    } catch (e) {
+        told = "${e.message}";
+    }
+    Assert::isTrue(told.startsWith("format: ") && told.contains("http://example.org/2024") && told.contains("text/turtle"));
+}
+
+@test
+fn test_the_answer_comes_with_its_content_type_or_a_format_error() {
+    var rights = SpRights::of(null, null, null, null, false);
+    var select = "SELECT ?a { VALUES ?a { 1 \"deux\"@fr } }";
+    Assert::equals(SpEngine::written_for(select, false, null, null, rights, 0, 0, "text/csv", ""), "text/csv\na\r\n1\r\ndeux\r\n");
+    Assert::equals(SpEngine::written_for(select, false, null, null, rights, 0, 0, "application/sparql-results+json", ""),
+        "application/sparql-results+json\n${SpEngine::json(select, false, null, null)}");
+    Assert::isTrue(SpEngine::written_for("ASK {}", false, null, null, rights, 0, 0, "application/sparql-results+xml", "").endsWith("<boolean>true</boolean></sparql>"));
+    var built = "CONSTRUCT { <http://example.org/s> <http://example.org/p> ?a } WHERE { VALUES ?a { 1 } }";
+    var lines = "<http://example.org/s> <http://example.org/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n";
+    Assert::equals(SpEngine::written_for(built, false, null, null, rights, 0, 0, "", "application/n-triples"), "application/n-triples\n${lines}");
+    Assert::equals(SpEngine::written_for(built, false, null, null, rights, 0, 0, "", "text/turtle"), "text/turtle\n${lines}");
+    Assert::isTrue(SpEngine::written_for(built, false, null, null, rights, 0, 0, "", "application/rdf+xml").contains("<p:p xmlns:p=\"http://example.org/\" rdf:datatype"));
+    // the client accepts no format for this form of query: the error starts with "format: "
+    for (_, pair in [["SELECT * {}", "", "text/turtle"], ["ASK {}", "image/png", ""], [built, "text/csv", ""], [built, "", "text/html"]]) {
+        var told = "";
+        try {
+            SpEngine::written_for(pair[0], false, null, null, rights, 0, 0, pair[1], pair[2]);
+        } catch (e) {
+            told = "${e.message}";
+        }
+        Assert::isTrue(told.startsWith("format: "));
+    }
+}

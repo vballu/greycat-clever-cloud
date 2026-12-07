@@ -1,0 +1,218 @@
+// The cost of grouped removals: two removal loops that do not cost "triples times the size of a list", and the
+// deadline of the write of the embedded Oxigraph architecture (`apply_within`). The cost tests compare two batches of
+// the same size, one of the shape that would be costly, the other of a shape for comparison, rather than an absolute
+// threshold: the measure holds on a loaded machine. Each test prints what it observes first.
+
+fn grouped_ms(): int {
+    return time::now().to(DurationUnit::milliseconds);
+}
+
+fn grouped_one(item: String): Array<String> {
+    var a = Array<String> {};
+    a.add(item);
+    return a;
+}
+
+/// Duration in milliseconds of a removal through `apply`, which must remove `expected` triples.
+fn grouped_remove_ms(graph: String, text: String, expected: int): int {
+    var started = grouped_ms();
+    var r = apply(grouped_one("remove"), grouped_one(graph), grouped_one(text));
+    var spent = grouped_ms() - started;
+    Assert::equals(r.removed, expected);
+    return spent;
+}
+
+fn grouped_ghosts(graph: String): int {
+    return Graph::by_name(graph)!!.resolve().ghosts!!;
+}
+
+/// A subject `<e:s>` with `size` values of the predicate `<e:p>`, and `batch` triples `<e:s> <e:qJ> "1"`, one predicate
+/// each.
+fn grouped_subject(graph: String, size: int, batch: int) {
+    var lines = Array<String> {};
+    for (var i = 0; i < size; i++) {
+        lines.add("<e:s> <e:p> \"v${i}\" .");
+    }
+    for (var j = 0; j < batch; j++) {
+        lines.add("<e:s> <e:q${j}> \"1\" .");
+    }
+    Assert::equals(ingest(graph, lines).added, size + batch);
+}
+
+/// After a grouped removal, the subject is read once for all the predicates touched (`Resource.used_among`). Asking
+/// `Resource.uses`, once per predicate touched, whether the subject still carries it would read the subject to the end
+/// for every predicate removed: removing K distinct predicates from a subject of N values would read K times N values
+/// (`DELETE WHERE { e:s ?p 1 }`, 82 bytes, would hold the bridge's lock for a long time).
+/// Compared with as many removals of a single predicate in a subject of the same size.
+@test
+fn test_removing_distinct_predicates_costs_what_one_predicate_costs() {
+    var size = 60000;
+    var batch = 3000;
+    grouped_subject("rgr_distinct", size, batch);
+    grouped_subject("rgr_one", size, batch);
+    var distinct = Buffer {};
+    var one = Buffer {};
+    for (var j = 0; j < batch; j++) {
+        distinct.add("<e:s> <e:q${j}> \"1\" .\n");
+        one.add("<e:s> <e:p> \"v${j * 7}\" .\n");
+    }
+    var ghosts_distinct = grouped_ghosts("rgr_distinct");
+    var ghosts_one = grouped_ghosts("rgr_one");
+    var to = grouped_remove_ms("rgr_one", one.toString(), batch);
+    var td = grouped_remove_ms("rgr_distinct", distinct.toString(), batch);
+    println("grouped removals by predicate: ${batch} removals from a subject of ${size + batch} values: ${batch} distinct predicates ${td} ms, a single predicate ${to} ms");
+    Assert::equals(count("rgr_distinct"), size);
+    Assert::equals(count("rgr_one"), size + batch - batch);
+    // each predicate gone is noted as a ghost of the predicate index, and its value too; `e:p` is still used
+    Assert::equals(grouped_ghosts("rgr_distinct") - ghosts_distinct, 2 * batch);
+    Assert::equals(grouped_ghosts("rgr_one") - ghosts_one, batch);
+    Assert::equals(match("rgr_distinct", null, "<e:q5>", null, 0, 10).rows.size(), 0);
+    Assert::equals(match("rgr_distinct", "<e:s>", "<e:p>", "\"v5\"", 0, 10).rows.size(), 1);
+    Assert::equals(match("rgr_one", null, "<e:q5>", null, 0, 10).rows.size(), 1);
+    // a predicate taken off together with others, but still used by the subject, is not a ghost
+    Assert::equals(apply(grouped_one("remove"), grouped_one("rgr_one"), grouped_one("<e:s> <e:q1> \"1\" .\n<e:s> <e:p> \"v1\" .")).removed, 2);
+    Assert::equals(match("rgr_one", null, "<e:p>", null, 0, 10).rows.size(), 10);
+    Assert::isTrue(td <= 3 * to + 300);
+    drop_graph("rgr_distinct");
+    drop_graph("rgr_one");
+}
+
+/// An object `<e:O>` with `incoming` stored incoming links (`<e:iN> <e:t> <e:O>`), and `subjects` subjects `<e:bJ>`
+/// linked to it, each carrying `width - 1` more values.
+fn grouped_object(graph: String, incoming: int, subjects: int, width: int) {
+    var lines = Array<String> {};
+    for (var i = 0; i < incoming; i++) {
+        lines.add("<e:i${i}> <e:t> <e:O> .");
+    }
+    for (var j = 0; j < subjects; j++) {
+        lines.add("<e:b${j}> <e:t> <e:O> .");
+        for (var k = 1; k < width; k++) {
+            lines.add("<e:b${j}> <e:v> \"${k}\" .");
+        }
+    }
+    Assert::equals(ingest(graph, lines).added, incoming + subjects * width);
+    while (tidy(graph) > 0) {
+    }
+}
+
+fn grouped_incoming(graph: String): int {
+    var g = Graph::by_name(graph)!!.resolve();
+    return g.find("<e:O>")!!.resolve().in_count();
+}
+
+/// The incoming sides wait for the end of the removal loop (`Removals.flush_subject`): the object is read once.
+/// Flushing the removal batch at every change of a subject of 64 values and links or more would read again every
+/// incoming link of each waiting object: removing the link of S medium subjects to an object of M incoming links would
+/// read S times M links (2,500 subjects and 302,500 links would hold the bridge's lock for over a minute). Compared with
+/// the same links, from subjects that carry only this link.
+@test
+fn test_removing_links_of_medium_subjects_costs_what_small_subjects_cost() {
+    var incoming = 20000;
+    var subjects = 1000;
+    grouped_object("rgr_medium", incoming, subjects, 64);
+    grouped_object("rgr_small", incoming, subjects, 1);
+    Assert::equals(grouped_incoming("rgr_medium"), incoming + subjects);
+    var links = Buffer {};
+    for (var j = 0; j < subjects; j++) {
+        links.add("<e:b${j}> <e:t> <e:O> .\n");
+    }
+    var ts = grouped_remove_ms("rgr_small", links.toString(), subjects);
+    var tm = grouped_remove_ms("rgr_medium", links.toString(), subjects);
+    println("grouped removals by subject: ${subjects} links removed to an object of ${incoming + subjects} incoming links: subjects of 64 triples ${tm} ms, subjects of one triple ${ts} ms");
+    // the incoming side of the object follows: exactly the links removed are gone
+    Assert::equals(grouped_incoming("rgr_medium"), incoming);
+    Assert::equals(grouped_incoming("rgr_small"), incoming);
+    Assert::equals(count("rgr_medium"), incoming + subjects * 63);
+    Assert::equals(match("rgr_medium", null, "<e:t>", "<e:O>", 0, incoming + subjects).rows.size(), incoming);
+    Assert::equals(match("rgr_medium", "<e:b7>", null, null, 0, 100).rows.size(), 63);
+    Assert::isTrue(tm <= 3 * ts + 300);
+    drop_graph("rgr_medium");
+    drop_graph("rgr_small");
+}
+
+/// The deadline of the write of the embedded Oxigraph architecture: `apply_within` past its deadline stops with
+/// `Loader::LATE`, which the bridge recognises (413). The loop over the lines reads the clock: an addition of 30,000
+/// lines in 1 ms is stopped. Without a deadline (0), or with enough time, the same write goes through. That nothing is
+/// left of a stopped write shows through a running GreyCat, one write per call (`tools/test_integration_writes.py`): here the
+/// test and the write share one transaction.
+@test
+fn test_apply_within_stops_at_its_deadline() {
+    var lines = Buffer {};
+    for (var i = 0; i < 30000; i++) {
+        lines.add("<e:s${i % 50}> <e:v> \"${i}\" .\n");
+    }
+    var told = "";
+    try {
+        apply_within(grouped_one("add"), grouped_one("rgr_late"), grouped_one(lines.toString()), 1, 1000000000000);
+        told = "passed";
+    } catch (ex) {
+        told = ex.message ?? "";
+    }
+    println("grouped removals, deadline: 30,000 lines in 1 ms: ${told}");
+    Assert::equals(told, Loader::LATE);
+    try {
+        apply_within(grouped_one("add"), grouped_one("rgr_late"), grouped_one(lines.toString()), -1, 1000000000000);
+        told = "passed";
+    } catch (ex) {
+        told = ex.message ?? "";
+    }
+    Assert::equals(told, "ms must be 0 (no deadline) or more");
+    drop_graph("rgr_late");
+    Assert::equals(apply_within(grouped_one("add"), grouped_one("rgr_late"), grouped_one(lines.toString()), 0, 1000000000000).added, 30000);
+    Assert::equals(apply_within(grouped_one("remove"), grouped_one("rgr_late"), grouped_one(lines.toString()), 600000, 1000000000000).removed, 30000);
+    drop_graph("rgr_late");
+}
+
+/// The loops that read a list of a subject or an object under the write read its clock: reading the predicates
+/// still carried (`Resource.used_among`), reading the incoming links of an object (`detach_group`), and the
+/// removal of the incoming sides when the write changes graph (`detach_later`).
+@test
+fn test_the_loops_of_a_removal_read_the_clock() {
+    grouped_subject("rgr_clock", 40000, 1);
+    grouped_object("rgr_clock_o", 20000, 0, 1);
+    grouped_object("rgr_clock_o2", 2000, 0, 1);
+    var late = Clock::until_saying(time::now() - 1s, "late");
+    var stopped = Array<String> {};
+    var g = Graph::by_name("rgr_clock")!!.resolve();
+    var s = g.find("<e:s>")!!.resolve();
+    var absent = Map<node<Resource>, bool> {};
+    absent.set(g.find("<e:q0>")!!, true);
+    absent.set(g.find("<e:s>")!!, true);
+    try {
+        s.used_among(absent, late);
+        stopped.add("passed");
+    } catch (ex) {
+        stopped.add(ex.message ?? "");
+    }
+    // without a clock the same reading finds what is used, and only that
+    var found = s.used_among(absent, null);
+    Assert::equals(found.size(), 1);
+    Assert::isTrue(found.get(g.find("<e:q0>")!!) != null);
+    var o = Graph::by_name("rgr_clock_o")!!.resolve();
+    try {
+        var batch = Removals::new();
+        o.remove_grouped("<e:i3>", "<e:t>", "<e:O>", batch, null);
+        batch.flush(late);
+        stopped.add("passed");
+    } catch (ex) {
+        stopped.add(ex.message ?? "");
+    }
+    try {
+        var batch = Removals::new();
+        o.remove_grouped("<e:i4>", "<e:t>", "<e:O>", batch, null);
+        // a link of another graph to another object of many incoming links: the incoming sides of the first graph
+        // are taken off first, under the clock
+        Graph::by_name("rgr_clock_o2")!!.resolve().remove_with("<e:i5>", "<e:t>", "<e:O>", batch, late);
+        stopped.add("passed");
+    } catch (ex) {
+        stopped.add(ex.message ?? "");
+    }
+    println("grouped removals, clock: ${stopped}");
+    Assert::equals(stopped.size(), 3);
+    for (_, said in stopped) {
+        Assert::equals(said, "late");
+    }
+    drop_graph("rgr_clock");
+    drop_graph("rgr_clock_o");
+    drop_graph("rgr_clock_o2");
+}

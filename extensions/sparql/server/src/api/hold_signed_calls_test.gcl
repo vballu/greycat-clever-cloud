@@ -1,0 +1,312 @@
+/// The hold with a lease (`bulk_hold`, `bulk_beat`), and the calls a loader makes under it, signed by the mark of
+/// its launch (`bulk_held_slice`, `bulk_held_step`, `bulk_held_expect`, `bulk_held_adopt`). A launch that does not
+/// hold the graph writes nothing.
+
+fn signed_hold(graph: String, stamp: int, mark: int, lease: int, force: bool): String {
+    try {
+        if (bulk_hold(graph, stamp, mark, lease, force)) {
+            return "held";
+        }
+        return "no graph";
+    } catch (ex) {
+        return ex.message ?? "error";
+    }
+}
+
+/// The Nantes example bulk loaded, its word index complete.
+fn signed_loaded(graph: String): int {
+    drop_graph(graph);
+    bulk_nantes(graph);
+    var stamp = held_stamp(graph);
+    bulk_words(graph, put("${graph}_w", ["${Words::key("nantes")}\t3", "${Words::key("paris")}\t4"]), 0, stamp);
+    Assert::isTrue(bulk_words_finish(graph, stamp));
+    return stamp;
+}
+
+/// What a signed step returns: "done", or the refusal.
+fn signed_step(step: String, graph: String, stamp: int, mark: int): String {
+    try {
+        bulk_held_step(step, graph, stamp, mark);
+        return "done";
+    } catch (ex) {
+        return ex.message ?? "error";
+    }
+}
+
+/// What a signed slice returns: its number of lines, or the refusal.
+fn signed_slice(pass: String, graph: String, path: String, before: int, stamp: int, mark: int): String {
+    try {
+        return "${bulk_held_slice(pass, graph, path, before, stamp, mark).lines}";
+    } catch (ex) {
+        return ex.message ?? "error";
+    }
+}
+
+/// A launch that lost its hold, the side of GreyCat. Launch 11 stayed silent longer than its lease, launch 12 took its hold over.
+/// The heartbeat of launch 11 returns false: GreyCat knows the hold is not its own. Launch 11 then asks
+/// what its loader asks between two slices: the emptying of the word index. What cannot be undone is refused to
+/// a launch that does not hold the graph: the emptying bears the mark of its launch.
+/// The emptying is asked signed: that is what the loader sends.
+@test
+fn test_an_emptying_asked_by_a_launch_that_lost_the_hold_empties_nothing() {
+    var graph = "fas_empty";
+    var stamp = signed_loaded(graph);
+    var g = Graph::by_name(graph)!!.resolve();
+    Assert::equals(signed_hold(graph, stamp, 11, 60, false), "held");
+    g.closed_seen = time::now().to(DurationUnit::seconds) - 600;
+    Assert::equals(signed_hold(graph, stamp, 12, 60, false), "held");
+    Assert::isFalse(bulk_beat(graph, stamp, 11));
+    Assert::isTrue(g.words_done == true);
+    var said = signed_step("bulk_reset_words", graph, stamp, 11);
+    var complete = g.words_done == true;
+    var lines = bulk_progress(graph).words;
+    println("lost hold, GreyCat side: emptying asked by the launch that lost the hold: ${said}; word index complete afterwards: ${complete}, ${lines} lines");
+    Assert::isTrue(said.startsWith("hold-lost: "));
+    Assert::isTrue(complete);
+    Assert::equals(lines, 2);
+    // the launch that holds the graph empties, and loads again
+    Assert::equals(signed_step("bulk_reset_words", graph, stamp, 12), "done");
+    Assert::isTrue(g.words_done == false);
+    Assert::equals(signed_slice("bulk_words", graph, put("${graph}_w2", ["${Words::key("nantes")}\t3", "${Words::key("paris")}\t4"]), 0, stamp, 12), "2");
+    Assert::equals(signed_step("bulk_words_finish", graph, stamp, 12), "done");
+    Assert::isTrue(g.words_done == true);
+    Assert::isTrue(bulk_release(graph, stamp, 12));
+    drop_graph(graph);
+}
+
+/// A hold with a lease is taken over by a loader of another sorted set once the lease is over, and its own launch gets
+/// it again with another lease.
+@test
+fn test_a_hold_is_taken_over_after_its_lease_and_asked_again_with_a_new_lease() {
+    var graph = "fas_lease";
+    var stamp = signed_loaded(graph);
+    var g = Graph::by_name(graph)!!.resolve();
+    Assert::equals(signed_hold(graph, stamp, 11, 60, false), "held");
+    g.closed_seen = time::now().to(DurationUnit::seconds) - 600;
+    // a loader of another sorted set takes it over once the lease is over: its passes are refused, the graph stays bound
+    Assert::equals(signed_hold(graph, stamp + 1, 13, 60, false), "held");
+    Assert::equals(g.closed, stamp + 1);
+    Assert::equals(held_stamp(graph), stamp);
+    var other = "emptied";
+    try {
+        bulk_reset_words(graph, stamp + 1);
+    } catch (ex) {
+        other = ex.message ?? "error";
+    }
+    Assert::isTrue(other.contains("bound to another sorted set"));
+    Assert::isTrue(g.words_done == true);
+    // the release and the heartbeat of launch 11 open nothing
+    Assert::isFalse(bulk_release(graph, stamp, 11));
+    Assert::isFalse(bulk_beat(graph, stamp, 11));
+    Assert::isTrue(bulk_release(graph, stamp + 1, 13));
+    Assert::isTrue(g.closed == null && g.closed_mark == null && g.closed_seen == null && g.closed_lease == null);
+    // the same launch asks again with another lease: it gets it
+    Assert::equals(signed_hold(graph, stamp, 21, 60, false), "held");
+    Assert::equals(g.closed_lease, 60);
+    Assert::equals(signed_hold(graph, stamp, 21, 5, false), "held");
+    Assert::equals(g.closed_lease, 5);
+    // from then on another launch takes it after 5 s of silence: the holder must send heartbeats (see the tests of the loader)
+    g.closed_seen = time::now().to(DurationUnit::seconds) - 6;
+    Assert::equals(signed_hold(graph, stamp, 22, 60, false), "held");
+    Assert::isTrue(bulk_open(graph));
+    Assert::isTrue(g.closed == null && g.closed_seen == null && g.closed_lease == null);
+    drop_graph(graph);
+}
+
+/// Every signed call is refused, with the same head, to whoever does not hold the graph:
+/// a graph that is open, a graph held by another launch, a graph held for another sorted set, a graph that does
+/// not exist. Nothing is written: the counts of the graph and its indexes stay as they were.
+@test
+fn test_every_signed_call_is_refused_to_a_launch_that_does_not_hold_the_graph() {
+    var graph = "fas_refusal";
+    var stamp = signed_loaded(graph);
+    var g = Graph::by_name(graph)!!.resolve();
+    var file = put("${graph}_x", ["${Words::key("nantes")}\t3"]);
+    var slices = ["bulk_terms", "bulk_dictionary", "bulk_values", "bulk_links", "bulk_incoming", "bulk_predicates", "bulk_value_keys", "bulk_words", "bulk_adopt_terms", "bulk_adopt_values", "bulk_adopt_links", "bulk_adopt_incoming"];
+    var steps = ["bulk_stamp", "bulk_reset_words", "bulk_reset_value_keys", "bulk_finish", "bulk_words_finish"];
+    // turn 0: the graph is open. Turn 1: held by launch 12. Turn 2: held by launch 11 for another sorted set.
+    for (var turn = 0; turn < 3; turn++) {
+        if (turn == 1) {
+            Assert::equals(signed_hold(graph, stamp, 12, 60, false), "held");
+        }
+        if (turn == 2) {
+            Assert::isTrue(bulk_release(graph, stamp, 12));
+            Assert::equals(signed_hold(graph, stamp + 1, 11, 60, false), "held");
+        }
+        var guard = g.guard;
+        for (_, pass in slices) {
+            Assert::isTrue(signed_slice(pass, graph, file, 0, stamp, 11).startsWith("hold-lost: "));
+        }
+        for (_, step in steps) {
+            Assert::isTrue(signed_step(step, graph, stamp, 11).startsWith("hold-lost: "));
+        }
+        var said = "done";
+        try {
+            bulk_held_expect(graph, stamp, "words", 7, 0, 11);
+        } catch (ex) {
+            said = ex.message ?? "error";
+        }
+        Assert::isTrue(said.startsWith("hold-lost: "));
+        said = "done";
+        try {
+            bulk_held_adopt(graph, 9, 3, 6, 0, stamp, 11);
+        } catch (ex) {
+            said = ex.message ?? "error";
+        }
+        Assert::isTrue(said.startsWith("hold-lost: "));
+        // a refused call wrote nothing, not even the number that makes two overlapping transactions collide
+        Assert::equals(g.guard, guard);
+        Assert::isTrue(g.words_done == true && g.values_done == true && g.predicates_done == true);
+        Assert::equals(bulk_progress(graph).words, 2);
+        Assert::isTrue(g.bulk_progress?.get("want_words") == null);
+    }
+    Assert::isTrue(signed_step("bulk_finish", "fas_absent", stamp, 11).startsWith("hold-lost: "));
+    Assert::isTrue(Graph::by_name("fas_absent") == null);
+    // a name that matches no function is refused, for the holder too
+    Assert::isTrue(bulk_release(graph, stamp + 1, 11));
+    Assert::equals(signed_hold(graph, stamp, 11, 60, false), "held");
+    Assert::isTrue(signed_slice("bulk_fold", graph, file, 0, stamp, 11).contains("unknown pass"));
+    Assert::isTrue(signed_step("bulk_open", graph, stamp, 11).contains("unknown step"));
+    Assert::equals(g.closed_mark, 11);
+    Assert::isTrue(bulk_release(graph, stamp, 11));
+    drop_graph(graph);
+}
+
+/// A whole load made of signed calls gives the graph the direct calls give: same triples, same counts, same
+/// indexes. The mark changes who may write, not what is written.
+@test
+fn test_a_load_made_of_signed_calls_gives_the_same_graph() {
+    var graph = "fas_signed";
+    var plain = "fas_signed_plain";
+    drop_graph(graph);
+    drop_graph(plain);
+    bulk_nantes(plain);
+    var stamp = nantes_stamp();
+    Loader::graph(graph);
+    Assert::equals(signed_hold(graph, stamp, 31, 60, false), "held");
+    Assert::equals(signed_step("bulk_stamp", graph, stamp, 31), "done");
+    Assert::isTrue(bulk_held_expect(graph, stamp, "values", 3, 0, 31));
+    var terms = ["<e:City>", "<e:Country>", "<e:France>", "<e:Nantes>", "<e:Paris>", "<e:capital>", "<e:country>", "<e:label>", "<e:type>"];
+    var entries = Array<String> {};
+    for (i, t in terms) {
+        entries.add("${Graph::term_hash(t)}\t${Graph::term_check(t)}\t${i}");
+    }
+    Assert::equals(signed_slice("bulk_terms", graph, put("${graph}_terms", terms), 0, stamp, 31), "9");
+    Assert::equals(signed_slice("bulk_dictionary", graph, put("${graph}_dictionary", entries), 0, stamp, 31), "9");
+    Assert::equals(signed_slice("bulk_values", graph, put("${graph}_values", ["3\t7\t\"Nantes\"@fr", "3\t7\t\"Naoned\"@br", "4\t7\t\"Paris\"@fr"]), 0, stamp, 31), "3");
+    Assert::equals(signed_slice("bulk_links", graph, put("${graph}_links", ["2\t5\t4", "2\t8\t1", "3\t6\t2", "3\t8\t0", "4\t6\t2", "4\t8\t0"]), 0, stamp, 31), "6");
+    Assert::equals(signed_slice("bulk_incoming", graph, put("${graph}_incoming", ["0\t8\t3", "0\t8\t4", "1\t8\t2", "2\t6\t3", "2\t6\t4", "4\t5\t2"]), 0, stamp, 31), "6");
+    Assert::equals(signed_slice("bulk_predicates", graph, put("${graph}_predicates", ["5\t2", "6\t3", "6\t4", "7\t3", "7\t4", "8\t2", "8\t3", "8\t4"]), 0, stamp, 31), "8");
+    Assert::equals(signed_slice("bulk_value_keys", graph, put("${graph}_keys", [
+        "${Graph::value_hash("<e:label>", "\"Nantes\"@fr")}\t3", "${Graph::value_hash("<e:label>", "\"Naoned\"@br")}\t3", "${Graph::value_hash("<e:label>", "\"Paris\"@fr")}\t4",
+    ]), 0, stamp, 31), "3");
+    // a slice sent twice is refused, for the launch that holds the graph too
+    Assert::isTrue(signed_slice("bulk_values", graph, put("${graph}_values", ["3\t7\t\"Nantes\"@fr"]), 0, stamp, 31).contains("this slice comes after 0 lines but the graph holds 3"));
+    Assert::equals(signed_step("bulk_finish", graph, stamp, 31), "done");
+    Assert::equals(signed_slice("bulk_words", graph, put("${graph}_w", ["${Words::key("nantes")}\t3", "${Words::key("paris")}\t4"]), 0, stamp, 31), "2");
+    Assert::equals(signed_step("bulk_words_finish", graph, stamp, 31), "done");
+    Assert::isTrue(bulk_release(graph, stamp, 31));
+    Assert::equals(sorted_rows(graph, null, null, null), sorted_rows(plain, null, null, null));
+    var mine = stats(graph)!!;
+    var theirs = stats(plain)!!;
+    Assert::equals(mine.triples, theirs.triples);
+    Assert::equals(mine.values, theirs.values);
+    Assert::equals(mine.links, theirs.links);
+    Assert::equals(mine.tidied, theirs.tidied);
+    Assert::isTrue(mine.predicates_indexed && mine.values_indexed && mine.words_indexed);
+    Assert::equals(sorted_rows(graph, null, "<e:label>", "\"Naoned\"@br"), ["<e:Nantes> <e:label> \"Naoned\"@br"]);
+    drop_graph(graph);
+    drop_graph(plain);
+}
+
+/// A proof under way stays valid under signed calls: each writes a new number of `Bulk::guard`, and the proof takes
+/// it. The signed end of the proof binds the graph.
+@test
+fn test_a_proof_goes_on_and_ends_under_signed_calls() {
+    var graph = "fas_proof";
+    var stamp = signed_loaded(graph);
+    var other = stamp + 5;
+    var g = Graph::by_name(graph)!!.resolve();
+    Assert::equals(signed_hold(graph, other, 41, 60, false), "held");
+    var terms = ["<e:City>", "<e:Country>", "<e:France>", "<e:Nantes>", "<e:Paris>", "<e:capital>", "<e:country>", "<e:label>", "<e:type>"];
+    var head = Array<String> {};
+    var tail = Array<String> {};
+    for (i, t in terms) {
+        if (i < 4) {
+            head.add(t);
+        } else {
+            tail.add(t);
+        }
+    }
+    Assert::equals(signed_slice("bulk_adopt_terms", graph, put("${graph}_pa", head), 0, other, 41), "4");
+    Assert::equals(bulk_progress(graph).adopting, other);
+    // the hold is asked for again by its launch (GreyCat came back), then the proof goes on where it was
+    Assert::equals(signed_hold(graph, other, 41, 60, false), "held");
+    Assert::equals(bulk_progress(graph).adopting, other);
+    Assert::equals(signed_slice("bulk_adopt_terms", graph, put("${graph}_pb", tail), 4, other, 41), "5");
+    Assert::equals(signed_slice("bulk_adopt_values", graph, put("${graph}_pv", ["3\t7\t\"Nantes\"@fr", "3\t7\t\"Naoned\"@br", "4\t7\t\"Paris\"@fr"]), 0, other, 41), "3");
+    Assert::equals(signed_slice("bulk_adopt_links", graph, put("${graph}_pl", ["2\t5\t4", "2\t8\t1", "3\t6\t2", "3\t8\t0", "4\t6\t2", "4\t8\t0"]), 0, other, 41), "6");
+    Assert::equals(bulk_progress(graph).adopting, other);
+    // a launch that does not hold the graph cannot end the proof of another
+    var said = "done";
+    try {
+        bulk_held_adopt(graph, 9, 3, 6, 0, other, 42);
+    } catch (ex) {
+        said = ex.message ?? "error";
+    }
+    Assert::isTrue(said.startsWith("hold-lost: "));
+    Assert::equals(held_stamp(graph), stamp);
+    Assert::isTrue(bulk_held_adopt(graph, 9, 3, 6, 0, other, 41));
+    Assert::equals(held_stamp(graph), other);
+    Assert::isTrue(g.words_done == true);
+    Assert::isTrue(bulk_release(graph, other, 41));
+    drop_graph(graph);
+}
+
+/// The refusals a loader acts upon begin with a fixed head, before the name of the graph: the silence and
+/// the lease are read there, whatever the length of the name. The sentence the operator reads follows.
+@test
+fn test_the_refusals_of_a_hold_begin_with_a_fixed_head() {
+    var graph = "<http://example.org/graph/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa>";
+    drop_graph(graph);
+    ingest(graph, ["<e:a> <e:p> \"alpha\" ."]);
+    var g = Graph::by_name(graph)!!.resolve();
+    Assert::equals(signed_hold(graph, 1, 11, 300, false), "held");
+    g.closed_seen = time::now().to(DurationUnit::seconds) - 40;
+    var held = signed_hold(graph, 1, 12, 60, false);
+    Assert::isTrue(held.startsWith("hold-taken 40 300: ") || held.startsWith("hold-taken 41 300: "));
+    Assert::isTrue(held.contains("held by another loader") && held.contains("after 300 s of silence"));
+    Assert::isTrue(bulk_open(graph));
+    drop_graph(graph);
+}
+
+/// A heartbeat dated in the future (the clock of GreyCat was set back after it).
+/// Up to one lease ahead the date is trusted, and the refusal says how far (a negative silence): the launch that
+/// asks waits that much longer. Further ahead it says nothing: the hold is taken over, instead of a relaunch
+/// that waits as long as the clock was set back.
+@test
+fn test_a_heartbeat_dated_far_in_the_future_does_not_keep_the_hold() {
+    var graph = "fas_future";
+    drop_graph(graph);
+    ingest(graph, ["<e:a> <e:p> \"alpha\" ."]);
+    var g = Graph::by_name(graph)!!.resolve();
+    Assert::equals(signed_hold(graph, 1, 11, 60, false), "held");
+    var now = time::now().to(DurationUnit::seconds);
+    g.closed_seen = now + 30;
+    var near = signed_hold(graph, 1, 12, 60, false);
+    Assert::isTrue(near.startsWith("hold-taken -30 60: ") || near.startsWith("hold-taken -29 60: "));
+    Assert::equals(g.closed_mark, 11);
+    // the holder lives: its heartbeat writes the current time, and the hold stays its own
+    Assert::isTrue(bulk_beat(graph, 1, 11));
+    Assert::isTrue(g.closed_seen!! <= time::now().to(DurationUnit::seconds));
+    Assert::isTrue(signed_hold(graph, 1, 12, 60, false).startsWith("hold-taken"));
+    // far ahead: more than one lease
+    g.closed_seen = now + 100000;
+    Assert::equals(signed_hold(graph, 1, 12, 60, false), "held");
+    Assert::equals(g.closed_mark, 12);
+    Assert::isTrue(g.closed_seen!! <= time::now().to(DurationUnit::seconds));
+    Assert::isFalse(bulk_beat(graph, 1, 11));
+    Assert::isTrue(signed_step("bulk_finish", graph, 1, 11).startsWith("hold-lost: "));
+    Assert::isTrue(bulk_release(graph, 1, 12));
+    drop_graph(graph);
+}
