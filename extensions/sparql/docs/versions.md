@@ -18,9 +18,12 @@ A version title is `Version <major>`, then the release date for later releases o
 
 Newest first.
 
-## Next version
+## Version 1, 8 December 2026
+
+Tag `v1.0.1`.
 
 - Fixed: on a busy Linux machine, the launcher's check that GreyCat holds its port no longer slows its start.
+- Fixed: the Explorer section of [greycat.md](../../../docs/greycat.md) shows screenshots from a deployment, and says what the Performance page needs to show figures.
 
 ## Version 1
 
