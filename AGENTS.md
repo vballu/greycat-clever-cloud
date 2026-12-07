@@ -19,3 +19,11 @@ The full tier runs on the continuous integration. On a workstation, run the step
 - GreyCat programs follow the GreyCat rules of [CONTRIBUTING.md](CONTRIBUTING.md#greycat-programs).
 - A change users can see has its line in [versions.md](extensions/sparql/docs/versions.md).
 - Pull requests go into `develop` and are merged by rebase; `main` moves to `develop` by fast-forward and holds signed release tags.
+
+## Working with GreyCat
+
+- Stop a GreyCat application before deploying it ([Limits](extensions/sparql/docs/overview.md#limits)).
+- Never call `runtime::Runtime::store_stats` in a loop, in code or from the Explorer ([The Explorer](docs/greycat.md#the-explorer)).
+- A write trial writes into a graph of its own under `urn:trial:`, never into a loaded dataset such as EuroVoc or DBpedia. It ends by removing what it opened (graphs, accounts, tokens, settings that allow writes) and checks that they are gone.
+- Load full datasets and take measurements on a Clever Cloud deployment, never on a workstation.
+- The known limits are in [overview.md](extensions/sparql/docs/overview.md#limits) for the triple store and in [operations.md](examples/sparql/compare-oxigraph/docs/operations.md) for standalone Oxigraph. Check them before reporting a limit as new.

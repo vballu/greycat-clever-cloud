@@ -6,6 +6,8 @@ This page is for anyone who changes this repository: it covers branches, commits
 
 You need Rust with `cargo-nextest`, `rustfmt` and `clippy`, [uv](https://docs.astral.sh/uv/), curl, gitleaks and OpenTofu. Some suites also need GreyCat in a program folder: run `scripts/link_launcher.sh FOLDER`, then `./scripts/install_greycat.sh` in it. The versions the continuous integration installs are pinned in `scripts/platform/verify_on_platform.sh`; GreyCat's is in the `project.gcl` of each program.
 
+Pin every tool and dependency (GreyCat and the Explorer, Rust and its crates, Python and its packages, uv, OpenTofu and its providers) to its latest stable release. A pin below it states its reason beside it.
+
 Install the git hooks once: `scripts/hooks/install.sh`. They run gitleaks before each commit and push. Never bypass them with `--no-verify`.
 
 ## Branches and commits
@@ -14,6 +16,7 @@ Install the git hooks once: `scripts/hooks/install.sh`. They run gitleaks before
 - Open a pull request into `develop`. Say what changed, why, and how you tested it.
 - `main` holds released versions, each a signed, annotated tag ([versions.md](extensions/sparql/docs/versions.md)). Never move a published tag or rewrite published history.
 - Sign every commit with an SSH key (`git commit -S`, with `gpg.format=ssh`). Write the message in English, in the imperative. One change per commit.
+- Put neither `token` nor `secret` in the name of a new file, and give none the `.log` extension: global gitignores often drop such files silently, so the commit misses them and the CI fails.
 
 Never commit a secret, a value of a real installation (an ID, a domain, an IP address, a machine name, a workstation path), output from a real machine, a real dataset, generated files, or a `.gitleaksignore`. Use `example.org`, `.network.example`, `192.0.2.0/24` and `203.0.113.0/24` in examples. `tests/test_guard.py` checks this.
 
@@ -42,6 +45,7 @@ Tests fail fast: each suite stops at its first failure, each test has a timeout,
 - The documents say exactly what the code does.
 - A new or changed setting is in [settings.md](extensions/sparql/docs/settings.md), with its default from the code.
 - A change users can see has its line in [versions.md](extensions/sparql/docs/versions.md).
+- A change to a security rule that touches the platform (network filters, proxy addresses, accounts) has run on a real deployment, checked as in [Verifying a deployment](docs/verification.md#verifying-a-deployment).
 
 ## Writing documentation
 
