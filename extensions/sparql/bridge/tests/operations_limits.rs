@@ -870,12 +870,16 @@ fn an_account_of_the_bridge_that_holds_more_than_its_trade_stops_the_start() {
 #[test]
 fn the_accounts_are_checked_at_the_first_answer_of_greycat() {
     let run = |reader: &'static str| {
-        // GreyCat's port, closed when the bridge starts
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // GreyCat's port, held from the start: until GreyCat starts, the system takes the connections and nobody
+        // answers them, so each check of the bridge waits its 1 s deadline. A port drawn then released, for a closed
+        // port, could be taken by a server of another test running beside this one before GreyCat starts on it.
+        // Another process that tries to take it fails.
+        let greycat = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = greycat.local_addr().unwrap().port();
+        assert!(
+            std::net::TcpListener::bind(("127.0.0.1", port)).is_err(),
+            "port {port} can be taken"
+        );
         let mut child = Command::new(env!("CARGO_BIN_EXE_oxigraph-bridge"))
             .env_clear()
             .env("GREYCAT_URL", format!("http://127.0.0.1:{port}"))
@@ -909,11 +913,7 @@ fn the_accounts_are_checked_at_the_first_answer_of_greycat() {
             503
         );
         // GreyCat starts: the bridge reads the permissions at its first response
-        greycat_with_permissions_on(
-            std::net::TcpListener::bind(("127.0.0.1", port)).unwrap(),
-            reader,
-            "[]",
-        );
+        greycat_with_permissions_on(greycat, reader, "[]");
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut seen = Vec::new();
         while Instant::now() < deadline {

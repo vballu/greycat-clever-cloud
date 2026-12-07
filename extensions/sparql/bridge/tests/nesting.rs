@@ -1479,15 +1479,14 @@ fn a_failed_load_never_shows_the_account_or_the_signature_of_its_address() {
     });
     let compressed = gzipped_document(vec![b' '; 1024], "application/n-triples");
     let unreadable = document(b"not RDF at all\n".to_vec(), "application/n-triples");
-    // a port nobody listens on: the connection is refused
-    let closed = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    // a server that resets each connection: the document never comes. It keeps its port: another process that tries
+    // to take it, as a server of a test running beside this one could, fails
+    let resets = resetting();
+    assert!(TcpListener::bind(resets).is_err(), "{resets} can be taken");
     let signed = "?sig=signature-mark#fragment-mark";
     let malformed =
         redirecting("https://storage.example/my file.nt?X-Signature=signature-mark".into());
-    let to_closed = redirecting(format!("http://{closed}/doc.nt?sig=signature-mark"));
+    let to_resets = redirecting(format!("http://{resets}/doc.nt?sig=signature-mark"));
     let cases = [
         (
             "http://user:account-mark@127.0.0.1:9/doc.nt".to_owned(),
@@ -1538,13 +1537,13 @@ fn a_failed_load_never_shows_the_account_or_the_signature_of_its_address() {
             "update applied",
         ),
         (
-            format!("http://{closed}/doc.nt{signed}"),
+            format!("http://{resets}/doc.nt{signed}"),
             "",
             502,
             "unreachable or refused",
         ),
         (
-            format!("http://{closed}/doc.nt{signed}"),
+            format!("http://{resets}/doc.nt{signed}"),
             "SILENT ",
             200,
             "update applied",
@@ -1564,13 +1563,13 @@ fn a_failed_load_never_shows_the_account_or_the_signature_of_its_address() {
         ),
         // a redirect to a signed address that does not answer
         (
-            format!("{to_closed}/doc.nt"),
+            format!("{to_resets}/doc.nt"),
             "",
             502,
             "unreachable or refused",
         ),
         (
-            format!("{to_closed}/doc.nt"),
+            format!("{to_resets}/doc.nt"),
             "SILENT ",
             200,
             "update applied",
@@ -1632,6 +1631,24 @@ fn redirecting(location: String) -> String {
         }
     });
     url
+}
+
+/// A server that resets each connection once its request has arrived, unread: the `LOAD` gets no response. Returns
+/// its address, which it keeps while the test lasts. A port drawn then closed, for a refused connection, could be
+/// taken by a server of another test running beside this one, whose answer would replace the failure ("unknown
+/// document format"). No port can be both kept and refused on Linux and on macOS alike: macOS answers a connection to
+/// a port bound without listening with silence, not a refusal, and the `LOAD` then waits 10 s.
+fn resetting() -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            // closed with its request unread: the system sends a reset, not an end of stream
+            let _ = stream.peek(&mut [0]);
+        }
+    });
+    address
 }
 
 /// Sends each `LOAD` of `cases` (address, `SILENT ` or not, expected status, text of the response), then stops the
