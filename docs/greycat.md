@@ -112,7 +112,7 @@ GreyCat never has a public address: reach the Explorer over the private network 
 
 | Page | Shows | Permission |
 |---|---|---|
-| Dashboard | Workers, memory, host, scheduled tasks | `debug` |
+| Dashboard | Workers, memory, host; scheduled tasks for an account that can read them | `debug` |
 | Graph | Module variables, nodes and their values; functions to call | |
 | Tasks | Running tasks and history, with logs | `admin` for other accounts' tasks |
 | Performance | Memory, evictions and duration of each function over time, with findings | `debug` |
@@ -124,19 +124,19 @@ GreyCat never has a public address: reach the Explorer over the private network 
 
 ![Explorer Tasks page](images/explorer-tasks.jpg)
 
-Tasks show who created them. `root` is GreyCat's own scheduler (tidying, word indexing, file sweeping), `automate` is the tools, and `admin` is a person using the Explorer.
+Tasks show who created them. `root` is GreyCat's own scheduler (tidying, word indexing, file sweeping), `automate` is the tools, and `admin` is a person using the Explorer. An account sees only its own tasks unless its role lets it read others': this capture uses the `admin` account's default role, so it shows only its own tasks.
 
 By default the `admin` account has a read-only role (`GC_ADMIN_ROLE=viewer` on the triple store). To see the Scheduler, Users and Logs pages and other accounts' tasks, set `GC_ADMIN_ROLE=full_admin` and restart GreyCat. Set it back once you are done.
 
 <details>
 <summary>Turning on the Performance page</summary>
 
-The page stays empty until both are in place (the triple store does both):
+The page stays empty until both are in place:
 
-- `main` calls `explorer::Monitor::start()` at every start;
-- the application sets `GREYCAT_METRICS=host,task,http`.
+- `main` calls `explorer::Monitor::start()` at every start (the triple store and `examples/metrics` do);
+- `GREYCAT_METRICS=host,task,http` is set in `greycat_settings` of the deployment.
 
-Figures are kept for a year.
+Figures are kept for a year. The findings depend on the server: the one in this capture is an example.
 
 ![Explorer Performance page](images/explorer-performance.jpg)
 
