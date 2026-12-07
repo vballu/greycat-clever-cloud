@@ -1917,35 +1917,44 @@ esac
 # is also listening on this port (macOS lets 127.0.0.1 listen alongside 0.0.0.0, and the connection goes to the most
 # specific), the start wait would see an answer, and the root token would go to that other program.
 # `ours` returns true only if every socket listening on the port belongs to process `$1`. On Linux (Clever Cloud, the
-# pod), /proc is enough, with no tool at all: the sockets listening on this port (/proc/net/tcp and tcp6, state 0A),
-# for all users, compared with those the process holds open (/proc/PID/fd). Elsewhere (macOS), lsof says which
-# processes listen on this port. If nothing can tell, the answer is no.
-# Each table is read in one go, then walked in memory. Read line by line with `read`, byte by byte, it would be rebuilt
-# by the kernel on every read: with thousands of sockets waiting to close (TIME_WAIT), the accounts would not be set up
-# in time.
+# pod), /proc says it: the sockets listening on this port (/proc/net/tcp and tcp6, state 0A), for all users, compared
+# with those the process holds open (/proc/PID/fd). Elsewhere (macOS), lsof says which processes listen on this port.
+# If nothing can tell, the answer is no.
+# On Linux, the commands and processes bash starts for one check do not grow in number with the sockets of the machine
+# nor with the files the process holds open: grep picks the listening lines out of the tables, and find looks for each
+# listening socket among the process's descriptors (grep and find still read them all). find must know `-lname` (GNU or
+# BSD find; BusyBox's does not). A find that fails for another reason than a descriptor or a process that vanished
+# while it read them stops the start with its message: otherwise it would read as a port held by another program. A
+# table is never read with `read`: byte by byte, the kernel would rebuild it on every read.
 ours() {
-  local pid="$1" hex table rows local_address state inode listening="" held=" " fd link
+  local pid="$1" hex table tables=() rows code=0 inode listening="" said line
   if [ -r /proc/net/tcp ]; then
     printf -v hex '%04X' "$PORT"
     for table in /proc/net/tcp /proc/net/tcp6; do
-      [ -r "$table" ] || continue
-      rows="$(< "$table")"
-      while read -r _ local_address _ state _ _ _ _ _ inode _; do
-        if [ "$state" = 0A ] && [ "${local_address##*:}" = "$hex" ]; then listening="$listening $inode"; fi
-      done <<< "$rows"
+      if [ -r "$table" ]; then tables+=("$table"); fi
     done
-    [ -n "$listening" ] || return 1
-    for fd in "/proc/$pid/fd/"*; do
-      link="$(readlink "$fd" 2>/dev/null)" || continue
-      case "$link" in
-        "socket:["*"]") link="${link#socket:[}"; held="$held${link%]} " ;;
-      esac
-    done
+    # "  sl: local_address rem_address st": a local address ending in this port, in state 0A (LISTEN). Code 1: no
+    # socket listens on the port; 2: a table could not be read. Either way, the answer is no.
+    rows="$(grep -h -E "^ *[0-9]+: [0-9A-F]+:$hex [0-9A-F]+:[0-9A-F]+ 0A " "${tables[@]}")" || code=$?
+    [ "$code" = 0 ] || return 1
+    while read -r _ _ _ _ _ _ _ _ _ inode _; do listening="$listening $inode"; done <<< "$rows"
     for inode in $listening; do
-      case "$held" in
-        *" $inode "*) ;;
-        *) return 1 ;;
+      # a found descriptor is a line of its own; find starts each of its errors with "find:"
+      code=0
+      said="$(find "/proc/$pid/fd" -lname "socket:\[$inode\]" -print 2>&1)" || code=$?
+      case $'\n'"$said" in
+        *$'\n'"/proc/$pid/fd/"*) continue ;;
       esac
+      if [ "$code" != 0 ] && [ -d "/proc/$pid" ]; then
+        while IFS= read -r line; do
+          case "$line" in
+            *"No such file or directory") ;;
+            *) echo "the check of port $PORT cannot read the descriptors of process $pid with find ($line). It needs a find that knows -lname (GNU or BSD find): stopping" >&2
+               exit 1 ;;
+          esac
+        done <<< "$said"
+      fi
+      return 1
     done
     return 0
   fi

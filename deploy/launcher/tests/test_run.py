@@ -1921,9 +1921,9 @@ def test_the_accounts_are_set_when_greycat_holds_its_port(app):
     (["777"], 1),
 ], ids=["only GreyCat listens", "another also listens", "nobody listens", "only another listens"])
 def test_the_port_check_reads_proc_under_linux(tmp_path, listening, expected):
-    """On Linux (Clever Cloud, the pod), `ours` reads /proc, with no tool at all: the sockets listening on the port
-    (/proc/net/tcp and tcp6, state 0A) must all be held by the GreyCat process (/proc/PID/fd). This test machine has no
-    /proc: the function is run as written in run.sh, on a fake /proc."""
+    """On Linux (Clever Cloud, the pod), `ours` reads /proc: the sockets listening on the port (/proc/net/tcp and tcp6,
+    state 0A) must all be held by the GreyCat process (/proc/PID/fd). This test machine has no /proc: the function is
+    run as written in run.sh, on a fake /proc."""
     text = (HERE / "run.sh").read_text()
     body = text[text.index("ours() {"):]
     body = body[:body.index("\n}\n") + 3]
@@ -1948,6 +1948,75 @@ def test_the_port_check_reads_proc_under_linux(tmp_path, listening, expected):
     script = body.replace("/proc/", f"{proc}/") + "\nPORT=8080\nours 4242\n"
     done = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
     assert done.returncode == expected, done.stderr
+
+
+def busy_proc(root, closing, descriptors):
+    """A fake /proc of a Linux machine where GreyCat (process 4242) listens on port 8080 on every IPv6 address (inode
+    12345). `closing` other sockets wait to close (TIME_WAIT, state 06), half of them on that port, as the connections
+    of the tests leave them; GreyCat holds `descriptors` files of its storage open beside its socket."""
+    proc = root / "proc"
+    (proc / "net").mkdir(parents=True)
+    header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+    rows = [f"{n:4d}: 0100007F:{0x1F90 if n % 2 else 0x4E20 + n % 1000:04X} 0100007F:{0xC000 + n % 16000:04X} 06 "
+            "00000000:00000000 03:00001234 00000000     0        0 0 3 0000000000000000\n" for n in range(closing)]
+    (proc / "net" / "tcp").write_text(header + "".join(rows))
+    (proc / "net" / "tcp6").write_text(header + "   0: 00000000000000000000000000000000:1F90 00000000000000000000000000000000:0000 "
+                                       "0A 00000000:00000000 00:00000000 00000000  1000        0 12345 1 0 100 0 0 10 0\n")
+    fd = proc / "4242" / "fd"
+    fd.mkdir(parents=True)
+    os.symlink("socket:[12345]", fd / "3")
+    for n in range(descriptors):
+        os.symlink(f"/storage/gcdata/data_{n}.bin", fd / str(n + 4))
+    return proc
+
+
+def ours_function():
+    """The `ours` function of run.sh, as written."""
+    text = (HERE / "run.sh").read_text()
+    start = text.index("\nours() {\n")
+    return text[start:text.index("\n}\n", start) + 3]
+
+
+def test_the_work_of_the_port_check_does_not_grow_with_the_sockets_and_descriptors_of_the_machine(tmp_path):
+    """On Linux, `ours` runs the same commands, few of them, whether the machine holds 10 sockets and GreyCat 2 open
+    files, or 20,000 sockets waiting to close and 90 open files: counted in the trace of bash, line by line. It finds
+    the port held by GreyCat either way."""
+    function = ours_function()
+
+    def commands(closing, descriptors):
+        proc = busy_proc(tmp_path / f"{closing}-{descriptors}", closing, descriptors)
+        script = function.replace("/proc/", f"{proc}/") + "\nPORT=8080\nset -x\nours 4242\n"
+        done = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60,
+                              env={**os.environ, "PS4": "+ "})
+        assert done.returncode == 0, done.stderr[-2000:]
+        return sum(1 for line in done.stderr.splitlines() if line.startswith("+"))
+
+    quiet = commands(10, 2)
+    assert 0 < quiet <= 40, quiet
+    assert commands(20000, 90) == quiet
+
+
+@pytest.mark.parametrize("said, expected", [
+    ("find: unrecognized: -lname", "stopped"),
+    ("find: 'PROC/4242/fd/9': No such file or directory", "free"),
+], ids=["find without -lname", "a descriptor closed during the search"])
+def test_a_find_that_cannot_search_the_descriptors_stops_the_start_with_its_message(tmp_path, said, expected):
+    """A find that cannot run its search (BusyBox's knows no -lname) stops the start and says why, instead of reading
+    as a port held by another program. A descriptor that closes while find reads them is ordinary: the answer is no,
+    and nothing is said."""
+    proc = busy_proc(tmp_path, 0, 2)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "find").write_text(f"#!/bin/sh\necho \"{said.replace('PROC', str(proc))}\" >&2\nexit 1\n")
+    (tools / "find").chmod(0o755)
+    script = ours_function().replace("/proc/", f"{proc}/") + "\nPORT=8080\nif ours 4242; then echo held; else echo free; fi\n"
+    done = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60,
+                          env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}"})
+    if expected == "stopped":
+        assert done.returncode == 1 and done.stdout == "", (done.stdout, done.stderr)
+        assert "find: unrecognized: -lname" in done.stderr and "-lname (GNU or BSD find): stopping" in done.stderr
+    else:
+        assert (done.returncode, done.stdout.strip(), done.stderr) == (0, "free", "")
 
 
 def test_the_port_of_a_test_is_outside_the_ephemeral_ports():

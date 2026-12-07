@@ -18,6 +18,10 @@ A version title is `Version <major>`, then the release date for later releases o
 
 Newest first.
 
+## Next version
+
+- Fixed: on a busy Linux machine, the launcher's check that GreyCat holds its port no longer slows its start.
+
 ## Version 1
 
 Tag `v1.0.0`.
