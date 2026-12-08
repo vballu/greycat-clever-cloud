@@ -52,6 +52,8 @@ module "sparql" {
   bridge_build_flavor = var.bridge_build_flavor
   bridge_settings     = local.bridge_settings
   reader_username     = var.reader_username
+  writer_username     = var.writer_username
+  editor              = var.editor
   program_settings    = var.triplestore_settings
   automate = var.automate == null ? null : merge(var.automate, {
     settings               = merge(var.automate.settings, local.benchmark_settings)

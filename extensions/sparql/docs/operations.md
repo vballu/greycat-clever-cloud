@@ -179,9 +179,10 @@ Never reuse the mark of a launch or another call: two holders with one mark take
 | Add a client account | Add it to `SPARQL_ACCOUNTS`, restart the bridge. |
 | Change a GreyCat password | Change the variable (32 characters at least), restart GreyCat, then the bridge if it is `reader` or `writer`. Open sessions stay valid. |
 | After a stolen GreyCat session | 1. On the instance: `bin/greycat call runtime::Identity::remove <account>` (for `automate`, once no load runs). 2. Change its password variable. 3. Restart GreyCat, which recreates the account. 4. Restart the bridge if the account is `reader` or `writer`. |
+| Remove an account turned off (`writer_username` back to null, `editor = false`) | GreyCat no longer sets it up at start, but keeps it with its password and sessions. On the instance: `bin/greycat call runtime::Identity::remove <account>`. For `editor`, first list the accounts with `bin/greycat call runtime::Identity::all`, and remove the same way every account it created. |
 | Revoke a token | See [security.md](security.md#revoking-a-token). |
 
-A stolen session lasts until it expires: one day by default, and up to ten years for `admin` with the `viewer` role, which can extend its own. Only removing the account closes it.
+A stolen session lasts until it expires: one day by default, and up to ten years for `admin` with the `viewer` role and for `editor`, which can extend their own. Only removing the account closes it.
 
 ### Calling GreyCat from the private network
 
@@ -254,7 +255,7 @@ A deleted graph keeps its disk space, even after compaction ([data-model.md](dat
 
 ### The safety net against disk exhaustion
 
-Each client may write `BRIDGE_WRITE_MIB_PER_MINUTE` (64 MiB) per sliding minute, counted on what GreyCat really writes or removes for it. At the default, one write account can grow the disk by at most about 1.2 GiB a minute: 2 h 48 min to fill 200 GiB. Set the quota from what clients really write, and the disk from the number of write accounts. Not covered: several accounts (each adds its quota), the `automate` account, temporary peaks given back at rest, a GreyCat stopped before that space came back (only `defrag` reclaims it).
+Each client may write `BRIDGE_WRITE_MIB_PER_MINUTE` (64 MiB) per sliding minute, counted on what GreyCat really writes or removes for it. At the default, one write account can grow the disk by at most about 1.2 GiB a minute: 2 h 48 min to fill 200 GiB. Set the quota from what clients really write, and the disk from the number of write accounts. Not covered: several accounts (each adds its quota), the `automate` and `editor` accounts (their loads through `load` are not counted), temporary peaks given back at rest, a GreyCat stopped before that space came back (only `defrag` reclaims it).
 
 When the storage grows fast:
 

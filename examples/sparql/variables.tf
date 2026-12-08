@@ -173,6 +173,19 @@ variable "reader_username" {
   default     = "reader"
 }
 
+variable "writer_username" {
+  description = "Client account of the bridge that writes, such as writer: SPARQL updates are then accepted on /sparql with it, and GreyCat gets its writer account. Null (default): the bridge refuses every write. Its password: tofu output -raw writer_password. extensions/sparql/deploy checks its form."
+  type        = string
+  default     = null
+}
+
+variable "editor" {
+  description = "An Explorer account editor in GreyCat, role full_admin: every permission of the triple store (read, write, load, maintenance, revoke) and GreyCat's admin and world. It can create, change and remove accounts and reset their passwords (writer's included, which writes without the bridge quota), back up and export the whole store, and give itself a ten-year session. Its password: tofu output -json account_passwords | jq -r .editor. false (default): the account is not set up; one set up earlier stays in GreyCat, with any account it created, until removed with runtime::Identity::remove (README.md, Write, and the editor account). admin keeps the read-only viewer role either way."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
 # --- Backups ----------------------------------------------------------------------------------------------------------
 
 variable "backup" {

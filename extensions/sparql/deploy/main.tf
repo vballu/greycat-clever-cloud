@@ -28,11 +28,14 @@ locals {
   # which deploy/linux reads in a for_each. The answer itself holds no secret. nonsensitive refuses a value that is not
   # sensitive on some releases: try then keeps the plain comparison.
   automate_on = try(nonsensitive(var.automate != null), var.automate != null)
-  # The accounts of the triple store, each with the role of its name (account:password setting in project.sh): the
-  # writer only when writes are on, automate only with the automation application.
+  # The accounts of the triple store, account => role, from project.sh: account:password setting (the role is the
+  # account name) or account:role:password setting. The optional ones are kept only when on: the writer when writes
+  # are on, automate with the automation application, editor when editor is true.
+  declared_accounts = [for a in local.words["PROJECT_ACCOUNTS"] : split(":", a)]
+  optional_accounts = { writer = local.writes, automate = local.automate_on, editor = var.editor }
   accounts = {
-    for a in local.words["PROJECT_ACCOUNTS"] : split(":", a)[0] => split(":", a)[0]
-    if(split(":", a)[0] != "writer" || local.writes) && (split(":", a)[0] != "automate" || local.automate_on)
+    for p in local.declared_accounts : p[0] => length(p) == 3 ? p[1] : p[0]
+    if lookup(local.optional_accounts, p[0], true)
   }
 
   # The ceilings that the bridge and GreyCat each read under a name of their own, bridge name => GreyCat name.

@@ -26,6 +26,17 @@ output "reader_password" {
   sensitive   = true
 }
 
+output "writer_username" {
+  description = "Client account of the bridge that writes, or null when writes are off."
+  value       = module.sparql.writer_username
+}
+
+output "writer_password" {
+  description = "Password of the writer account of the bridge, or null when writes are off: tofu output -raw writer_password"
+  value       = module.sparql.writer_password
+  sensitive   = true
+}
+
 output "greycat_url" {
   description = "Public address of GreyCat with public_domain, or null. The Explorer is at <address>/explorer/."
   value       = module.linux.greycat_url
@@ -42,7 +53,7 @@ output "admin_password" {
 }
 
 output "account_passwords" {
-  description = "Password of each account of the triple store in GreyCat: tofu output -json account_passwords"
+  description = "Password of each account of the triple store in GreyCat, editor included when editor is true: tofu output -json account_passwords"
   value       = module.linux.account_passwords
   sensitive   = true
 }

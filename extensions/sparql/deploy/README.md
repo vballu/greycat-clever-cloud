@@ -9,6 +9,10 @@ It creates:
 
 It gives back `program`, the triple store's declaration for `deploy/linux` (folder, accounts, roles, start check, launcher declarations from `server/hooks/project.sh`, engine settings). SPARQL needs a Network Group.
 
+The GreyCat accounts in `program` are `reader`, plus `writer` when `writer_username` is set, `automate` when `automate` is set, and `editor` when `editor = true`. `deploy/linux` generates their passwords and gives them back in its `account_passwords` output.
+
+`editor` is an Explorer account of role `full_admin`: every permission of the triple store and GreyCat's `admin` and `world`. It can create, change and remove accounts and reset their passwords (the `writer` password included, which writes without the bridge quota), back up and export the whole store, and give itself a ten-year session ([security.md](../docs/security.md#greycat-roles-and-their-permissions)). Turning an optional account off stops it being set up at start; one set up earlier stays in GreyCat until removed with `runtime::Identity::remove` ([operations.md](../docs/operations.md#accounts-and-sessions)), together with any account `editor` created.
+
 Engine settings go in `program_settings`, bridge settings in `bridge_settings`, and the three ceilings both read in `twin_ceilings` ([settings.md](../docs/settings.md)).
 
 ```hcl

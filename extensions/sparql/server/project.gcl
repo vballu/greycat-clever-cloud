@@ -52,8 +52,10 @@
 /// held graph, create a graph with a loose key), no loading, no compaction, no diagnostic pages, no power over
 /// revoked tokens.
 @role("writer", "public", "read", "write");
-/// Role of the human administrator while administering: everything the GreyCat `admin` role allows, plus the
-/// project's permissions. The GreyCat `admin` role does not hold the permissions declared here.
+/// Role of the human administrator while administering (admin with GC_ADMIN_ROLE=full_admin), and of the optional
+/// editor account (GC_EDITOR_PASSWORD, hooks/project.sh): everything the GreyCat `admin` role allows, account
+/// administration included, plus the project's permissions. The GreyCat `admin` role does not hold the permissions
+/// declared here.
 @role("full_admin", "public", "admin", "api", "debug", "world", "read", "write", "load", "maintenance", "revoke");
 /// Role of the read account of the SPARQL bridge: read, and nothing else.
 @role("reader", "public", "read");

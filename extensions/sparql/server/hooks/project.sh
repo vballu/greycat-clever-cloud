@@ -37,10 +37,12 @@ PROJECT_START_CHECK="load_api::missing_registrations"
 #   triple store has none beyond those of the accounts and the warm-up.
 PROJECT_SECRETS=""
 # PROJECT_ACCOUNTS: the accounts set up at every start, in addition to the admin account, "account:password setting"
-#   (the role is the account name) or "account:role:password setting". Here, each one has the role of its name.
-#   writer: the bridge's write account (GREYCAT_WRITE_USER), with no power over revoked tokens; reader: the bridge's
-#   account, read-only.
-PROJECT_ACCOUNTS="automate:GC_AUTOMATE_PASSWORD reader:GC_READER_PASSWORD writer:GC_WRITER_PASSWORD"
+#   (the role is the account name) or "account:role:password setting". An account whose password setting is not set
+#   is not set up. writer: the bridge's write account (GREYCAT_WRITE_USER), with no power over revoked tokens; reader:
+#   the bridge's account, read-only; editor: an Explorer account of role full_admin, every permission of the triple
+#   store and GreyCat's account administration, for an installation that wants one beside the read-only admin. An
+#   account set up once stays in the storage when its password setting goes: runtime::Identity::remove removes it.
+PROJECT_ACCOUNTS="automate:GC_AUTOMATE_PASSWORD editor:full_admin:GC_EDITOR_PASSWORD reader:GC_READER_PASSWORD writer:GC_WRITER_PASSWORD"
 # PROJECT_ADMIN_ROLE: the role of the operator's admin account when GC_ADMIN_ROLE is not set. viewer: read and
 #   open the Explorer, with no power over accounts or revoked tokens.
 PROJECT_ADMIN_ROLE="viewer"

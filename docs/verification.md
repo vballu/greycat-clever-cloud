@@ -145,11 +145,11 @@ Never paste a reading of your machine (`ps`, `env`, logs) into the repository: i
 
 ## Verifying a deployment
 
-`scripts/smoke_test.sh` sends a few requests to a deployed bridge and stops at the first deviation:
+`scripts/smoke_test.sh` sends a few requests to a deployed bridge and stops at the first deviation. Here, from the root of the repository, for an installation of [examples/sparql](../examples/sparql/README.md) with writes on (`writer_username = "writer"`):
 
 ```bash
-SMOKE_TEST_READER_USER=client SMOKE_TEST_READER_PASSWORD="$CLIENT_PASSWORD" \
-SMOKE_TEST_WRITER_USER=editor SMOKE_TEST_WRITER_PASSWORD="$EDITOR_PASSWORD" \
+SMOKE_TEST_READER_USER=reader SMOKE_TEST_READER_PASSWORD="$(tofu -chdir=examples/sparql output -raw reader_password)" \
+SMOKE_TEST_WRITER_USER=writer SMOKE_TEST_WRITER_PASSWORD="$(tofu -chdir=examples/sparql output -raw writer_password)" \
   scripts/smoke_test.sh https://sparql.example.org
 ```
 

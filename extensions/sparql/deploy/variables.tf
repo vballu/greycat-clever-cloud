@@ -90,12 +90,19 @@ variable "network_group" {
 }
 
 variable "account_passwords" {
-  description = "Passwords of the GreyCat accounts: the account_passwords output of deploy/linux, fed with the accounts of the program output of this module (reader, and writer and automate when they are on)."
+  description = "Passwords of the GreyCat accounts: the account_passwords output of deploy/linux, fed with the accounts of the program output of this module (reader, and writer, automate and editor when they are on)."
   type        = map(string)
   sensitive   = true
 }
 
 # --- What this module hands to deploy/linux -----------------------------------------------------------------------------
+
+variable "editor" {
+  description = "An Explorer account editor in GreyCat, role full_admin: every permission of the triple store (read, write, load, maintenance, revoke) and GreyCat's admin and world. It can create, change and remove accounts and reset their passwords (writer's included, which writes without the bridge quota), back up and export the whole store, and give itself a ten-year session. Its password is the editor key of the account_passwords output of deploy/linux. false (default): the account is not set up; one set up earlier stays in GreyCat, with any account it created, until removed with runtime::Identity::remove (extensions/sparql/docs/operations.md, Accounts and sessions). The admin account keeps the read-only viewer role either way."
+  type        = bool
+  default     = false
+  nullable    = false
+}
 
 variable "program_settings" {
   description = "Further settings of the GCL engine, TRIPLESTORE_* (extensions/sparql/docs/settings.md), which the program output carries to deploy/linux. A ceiling shared with the bridge is set in twin_ceilings instead."

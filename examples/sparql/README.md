@@ -40,6 +40,8 @@ tofu apply -var target=linux                   # cke is refused
 | `public_domain`, `bridge_domain` | null | Public domains of GreyCat and the bridge. |
 | `network_group` | `{}` | A new group, or `{ id = "ng_..." }`. |
 | `backup` | off | Restic backups ([Backups](../../deploy/linux/docs/backups.md)). |
+| `writer_username` | null | The bridge's write client account, such as `writer`: SPARQL updates on `/sparql` ([Write](#write-and-the-editor-account)). |
+| `editor` | `false` | An Explorer account `editor` of role `full_admin`: every right of the triple store and of account administration ([Write](#write-and-the-editor-account)). |
 
 ## Query
 
@@ -49,6 +51,25 @@ printf 'user = "%s:%s"\n' "$(tofu output -raw reader_username)" "$(tofu output -
 ```
 
 `/sparql` runs Oxigraph's engine in the bridge; `/greycat/sparql` the engine written in GreyCat. The Explorer is at `<greycat_url>/explorer/`, as `admin` with `tofu output -raw admin_password`.
+
+## Write, and the editor account
+
+Both are off by default: the bridge refuses every update, and `admin` only reads in the Explorer. Turning writes on or off changes the settings of GreyCat and the bridge, so `tofu apply` restarts both; turning `editor` on or off restarts GreyCat.
+
+To accept SPARQL updates, set `writer_username = "writer"` in `terraform.tfvars` and apply. The bridge takes updates from that account, and `tofu output -raw writer_password` gives its password. Whoever holds it can clear or drop any graph, the loaded datasets included. Its writes count against the bridge's write quota, 64 MiB a minute per client by default (`BRIDGE_WRITE_MIB_PER_MINUTE`).
+
+```bash
+printf 'user = "%s:%s"\n' "$(tofu output -raw writer_username)" "$(tofu output -raw writer_password)" | curl -sS --fail --max-time 60 -K - \
+  -H 'Content-Type: application/sparql-update' \
+  --data-binary 'INSERT DATA { GRAPH <urn:trial:notes> { <http://example.org/nantes> <http://example.org/note> "port city" } }' \
+  "$(tofu output -raw sparql_endpoint)"
+```
+
+To get an Explorer account with every right, set `editor = true` and apply. Log in to the Explorer as `editor`, with the password from `tofu output -json account_passwords | jq -r .editor`. `admin` keeps its read-only `viewer` role.
+
+`editor` has the role `full_admin`: every permission of the triple store (read, write, load, maintenance, revoke) and GreyCat's `admin` and `world`. It can create, change and remove accounts and reset their passwords (the `writer` password included, which writes without the bridge quota), load without any quota, back up and export the whole store, and give itself a session of up to ten years.
+
+Setting either back to its default stops GreyCat from setting the account up at start, but leaves it in the storage with its last password and open sessions. Remove it on the instance with `bin/greycat call runtime::Identity::remove <account>`, along with any account `editor` created ("Remove an account turned off" in [operations.md](../../extensions/sparql/docs/operations.md#accounts-and-sessions)).
 
 ## Load a dataset
 

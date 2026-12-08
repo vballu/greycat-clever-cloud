@@ -35,6 +35,7 @@ variables {
     reader   = "test-reader-password-0123456789abcdef"
     writer   = "test-writer-password-0123456789abcdef"
     automate = "test-automate-password-0123456789abcd"
+    editor   = "test-editor-password-0123456789abcdef"
   }
 }
 
@@ -146,7 +147,7 @@ run "writes_on" {
   }
   assert {
     condition     = jsonencode(output.program.accounts) == jsonencode({ reader = "reader", writer = "writer" })
-    error_message = "GreyCat gets its writer account once writes are on."
+    error_message = "GreyCat gets its writer account once writes are on, with the role of its name."
   }
   assert {
     condition     = clevercloud_rust.bridge.environment["GREYCAT_WRITE_USER"] == "writer" && clevercloud_rust.bridge.environment["GREYCAT_WRITE_PASSWORD"] == "test-writer-password-0123456789abcdef"
@@ -162,6 +163,43 @@ run "a_missing_account_password_refused" {
   command = plan
   variables {
     writer_username   = "writer"
+    account_passwords = { reader = "test-reader-password-0123456789abcdef" }
+  }
+  expect_failures = [clevercloud_rust.bridge]
+}
+
+run "editor_on" {
+  command = plan
+  variables {
+    editor = true
+  }
+  assert {
+    condition     = jsonencode(output.program.accounts) == jsonencode({ editor = "full_admin", reader = "reader" })
+    error_message = "editor = true gives GreyCat an editor account with the role project.sh declares for it, full_admin."
+  }
+  assert {
+    condition     = output.program.admin_role == "viewer" && output.writer_password == null && !contains(keys(clevercloud_rust.bridge.environment), "SPARQL_WRITE_USER")
+    error_message = "The editor account changes neither the admin role nor the bridge, which stays read-only."
+  }
+}
+
+run "every_optional_account_on" {
+  command = plan
+  variables {
+    editor          = true
+    writer_username = "writer"
+    automate        = {}
+  }
+  assert {
+    condition     = jsonencode(output.program.accounts) == jsonencode({ automate = "automate", editor = "full_admin", reader = "reader", writer = "writer" })
+    error_message = "Each account of project.sh reaches GreyCat with its declared role, or the role of its name."
+  }
+}
+
+run "editor_without_its_password_refused" {
+  command = plan
+  variables {
+    editor            = true
     account_passwords = { reader = "test-reader-password-0123456789abcdef" }
   }
   expect_failures = [clevercloud_rust.bridge]
@@ -331,6 +369,14 @@ run "same_reader_and_writer_refused" {
   command = plan
   variables {
     writer_username = "reader"
+  }
+  expect_failures = [var.writer_username]
+}
+
+run "writer_username_with_a_wrong_form_refused" {
+  command = plan
+  variables {
+    writer_username = "Writer"
   }
   expect_failures = [var.writer_username]
 }

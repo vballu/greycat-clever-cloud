@@ -75,6 +75,48 @@ run "greycat_passwords_for_the_explorer" {
   }
 }
 
+run "read_only_and_without_editor_by_default" {
+  command = plan
+  assert {
+    condition     = output.writer_username == null && output.writer_password == null
+    error_message = "Writes are off by default: no write client account on the bridge."
+  }
+  assert {
+    condition     = jsonencode(module.sparql.program.accounts) == jsonencode({ reader = "reader" }) && jsonencode(keys(output.account_passwords)) == jsonencode(["reader"])
+    error_message = "By default GreyCat gets the reader account alone: no writer and no editor."
+  }
+}
+
+run "writer_username_opens_writes" {
+  command = plan
+  variables {
+    writer_username = "writer"
+  }
+  assert {
+    condition     = output.writer_username == "writer" && output.writer_password == "testgeneratedvalue0123456789abcdefghijklmnopqrstu"
+    error_message = "writer_username reaches the bridge, which gives back the password of its write client account."
+  }
+  assert {
+    condition     = jsonencode(module.sparql.program.accounts) == jsonencode({ reader = "reader", writer = "writer" }) && contains(keys(output.account_passwords), "writer")
+    error_message = "With writes on, GreyCat gets its writer account and deploy/linux generates its password."
+  }
+}
+
+run "editor_gets_every_right" {
+  command = plan
+  variables {
+    editor = true
+  }
+  assert {
+    condition     = jsonencode(module.sparql.program.accounts) == jsonencode({ editor = "full_admin", reader = "reader" }) && module.sparql.program.admin_role == "viewer"
+    error_message = "editor = true gives GreyCat an editor account of role full_admin; admin stays viewer."
+  }
+  assert {
+    condition     = output.account_passwords["editor"] == "testgeneratedvalue0123456789abcdefghijklmnopqrstu" && output.writer_password == null
+    error_message = "The password of the editor account comes out through account_passwords; the bridge stays read-only."
+  }
+}
+
 run "greycat_url_with_a_public_domain" {
   command = plan
   variables {

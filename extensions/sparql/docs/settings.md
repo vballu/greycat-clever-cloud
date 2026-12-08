@@ -11,7 +11,7 @@ Every setting is an environment variable. Most keep their default. To get starte
 | `GREYCAT_USER`, `GREYCAT_PASSWORD` | `reader` | The bridge's read account in GreyCat. |
 | `GREYCAT_WRITE_USER`, `GREYCAT_WRITE_PASSWORD` | None: read-only bridge | The bridge's write account, `writer`. |
 | `SPARQL_USER`, `SPARQL_PASSWORD`, `SPARQL_WRITE_USER`, `SPARQL_WRITE_PASSWORD` or `SPARQL_ACCOUNTS` | None: **open access** | The accounts clients use. |
-| `GC_ADMIN_PASSWORD`, `GC_AUTOMATE_PASSWORD`, `GC_READER_PASSWORD`, `GC_WRITER_PASSWORD` | None | The GreyCat accounts. At least 32 characters. |
+| `GC_ADMIN_PASSWORD`, `GC_AUTOMATE_PASSWORD`, `GC_READER_PASSWORD`, `GC_WRITER_PASSWORD`, `GC_EDITOR_PASSWORD` | None | The GreyCat accounts. At least 32 characters. `editor` (role `full_admin`) exists only with its password. |
 | `GC_STORE_DIR` | `store` | The storage folder, on the persistent volume. |
 | `GC_CACHE` | `1GB` | GreyCat's cache: set it from the machine's memory. |
 | `GREYCAT_REQUEST_TTL` | `7200s` | GreyCat's last-resort deadline: set it from the bridge's timeouts ([Timeouts](#timeouts-from-the-outside-in)). |
@@ -221,7 +221,7 @@ Read by `run.sh` at start-up.
 | `GC_RESTORE_URL` | None | Link to the archive `restore` downloads. A secret. | With `restore` |
 | `GC_WARM_UP` | Off | `1`: run the queries of `GC_WARM_UP_FILE` (`hooks/warmup.txt`) after each start, as `GC_WARM_UP_ACCOUNT` (`reader`). A failure stops nothing. | To speed up first reads |
 | `GC_WARM_UP_QUERY_TIMEOUT_SECONDS` | 120 | Time per warm-up query. 1 to 86,400. | |
-| `GC_ADMIN_PASSWORD`, `GC_AUTOMATE_PASSWORD`, `GC_READER_PASSWORD`, `GC_WRITER_PASSWORD` | None | Account passwords, at least 32 characters and 8 distinct. No account without a password. | |
+| `GC_ADMIN_PASSWORD`, `GC_AUTOMATE_PASSWORD`, `GC_READER_PASSWORD`, `GC_WRITER_PASSWORD`, `GC_EDITOR_PASSWORD` | None | Account passwords, at least 32 characters and 8 distinct. No account without a password. `GC_EDITOR_PASSWORD` sets up `editor`, an Explorer account of role `full_admin`. | For an Explorer account that writes |
 | `GC_ADMIN_ROLE` | `viewer` | Role of `admin`. `full_admin` to revoke tokens and see every task in the Explorer. | To revoke a token |
 | `GREYCAT_REQUEST_TTL` | `7200s` | GreyCat cancels a direct request after this. | In production ([Timeouts](#timeouts-from-the-outside-in)) |
 | `GREYCAT_WORKERS` | GreyCat's | Number of workers. | For a load: 3 |

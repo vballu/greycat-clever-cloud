@@ -43,6 +43,12 @@ code = {
 #   max_age_hours        = 18
 # }
 
+# Off by default (README.md, Write, and the editor account): SPARQL updates through the bridge (password: tofu output
+# -raw writer_password), and an Explorer account of role full_admin, with every right of the triple store and of
+# account administration (password: tofu output -json account_passwords | jq -r .editor).
+# writer_username = "writer"
+# editor          = true
+
 # Build sizes, and an existing Network Group.
 # greycat_build_flavor = "M"
 # bridge_build_flavor  = "XL"

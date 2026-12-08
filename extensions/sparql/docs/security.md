@@ -29,15 +29,17 @@ Roles are declared in `server/project.gcl`. Every exposed function of the projec
 | `writer` | `writer`, the bridge's `GREYCAT_WRITE_USER` | `public`, `read`, `write` | Reads, and writes through the bridge's counted write functions only. |
 | `automate` | `automate`, used by the loading tools | `public`, `debug`, `maintenance`, `read`, `write`, `load` | Loads, imports, clears and deletes graphs, follows its tasks, compacts, measures reads. |
 | `viewer` | `admin`, by default | `public`, `api`, `debug`, `read` | Reads and opens the Explorer. |
-| `full_admin` | `admin` with `GC_ADMIN_ROLE=full_admin` | Those of `viewer`, plus every project permission, `revoke` included | Administers, revokes tokens. |
+| `full_admin` | `editor`, only when `GC_EDITOR_PASSWORD` is set (`editor = true` in the deployment module); `admin` with `GC_ADMIN_ROLE=full_admin` | `public`, `admin`, `api`, `debug`, `world`, `read`, `write`, `load`, `maintenance`, `revoke`: GreyCat's `admin` role and every permission of the project | Everything: manages accounts and passwords, backs up and exports the store, reads, writes and loads from the Explorer, revokes tokens. |
 | `admin` (GreyCat's, with `maintenance` added) | `root` and its token | `public`, `admin`, `api`, `debug`, `world`, `maintenance` | Manages accounts, backs up, compacts. Cannot read graphs or revoke tokens. |
 
 Keep the `writer` password for the bridge alone. The write quota is enforced by the bridge: anyone who holds this password and reaches GreyCat on the private network can write without it.
 
-<details>
-<summary>Accepted risk: the <code>viewer</code> role keeps <code>api</code></summary>
+Keep the `editor` password as you would the `root` one. Through GreyCat's `admin` permission, `editor` can create, change and remove accounts and reset any password (the `writer` one included, which then writes without the bridge quota), back up and export the whole store; its loads count against no quota. Setting `editor` back to `false` stops GreyCat from setting it up at start but does not remove it: remove it with `runtime::Identity::remove`, together with any account it created ("Remove an account turned off" in [operations.md](operations.md#accounts-and-sessions)).
 
-The Explorer needs GreyCat's `api` permission, which also lets the account give itself a session of up to ten years (`runtime::Identity::token`) and a short password until the next start (`runtime::Identity::set_password`). A stolen `admin` session can therefore read every graph until the account is removed: follow "After a stolen GreyCat session" in [operations.md](operations.md#accounts-and-sessions). The bridge accounts and `automate` do not have `api`.
+<details>
+<summary>Accepted risk: the <code>viewer</code> and <code>full_admin</code> roles keep <code>api</code></summary>
+
+The Explorer needs GreyCat's `api` permission, which also lets the account give itself a session of up to ten years (`runtime::Identity::token`) and a short password until the next start (`runtime::Identity::set_password`). A stolen `admin` session can therefore read every graph, and a stolen `editor` session can also write, load and administer accounts, until the account is removed: follow "After a stolen GreyCat session" in [operations.md](operations.md#accounts-and-sessions). The bridge accounts and `automate` do not have `api`.
 
 </details>
 
@@ -79,7 +81,7 @@ The private key comes from `BRIDGE_BISCUIT_PRIVATE_KEY` and never goes on the br
 
 ### Revoking a token
 
-Only the `full_admin` role can revoke, and by default nobody has it. Prepare this before you need it:
+Only the `full_admin` role can revoke, and by default nobody has it. Prepare this before you need it, or use the `editor` account if the installation has one:
 
 1. Set `GC_ADMIN_ROLE=full_admin` on GreyCat and restart it.
 2. Log in as `admin` (`runtime::Identity::login`).

@@ -84,7 +84,7 @@ GC_READER_PASSWORD="$(openssl rand -hex 24)"
 GC_WRITER_PASSWORD="$(openssl rand -hex 24)"
 export GC_READER_PASSWORD GC_WRITER_PASSWORD
 CLIENT_PASSWORD="$(openssl rand -hex 24)"
-EDITOR_PASSWORD="$(openssl rand -hex 24)"
+WRITER_PASSWORD="$(openssl rand -hex 24)"
 mkdir -p "$HOME/triplestore-local"
 ```
 
@@ -121,7 +121,7 @@ PORT="$bridge_port" GREYCAT_URL="http://127.0.0.1:$greycat_port" \
   GREYCAT_USER=reader GREYCAT_PASSWORD="$GC_READER_PASSWORD" \
   GREYCAT_WRITE_USER=writer GREYCAT_WRITE_PASSWORD="$GC_WRITER_PASSWORD" \
   SPARQL_USER=client SPARQL_PASSWORD="$CLIENT_PASSWORD" \
-  SPARQL_WRITE_USER=editor SPARQL_WRITE_PASSWORD="$EDITOR_PASSWORD" \
+  SPARQL_WRITE_USER=writer SPARQL_WRITE_PASSWORD="$WRITER_PASSWORD" \
   BRIDGE_PUBLIC_URL="http://127.0.0.1:$bridge_port/sparql" BRIDGE_UNION_DEFAULT_GRAPH=1 BRIDGE_LOG_FORMAT=text \
   target/release/oxigraph-bridge > "$HOME/triplestore-local/bridge.log" 2>&1 &
 bridge_pid=$!
@@ -139,7 +139,7 @@ curl -q --noproxy '*' -s "http://127.0.0.1:$bridge_port/health"
 
 <!-- walkthrough -->
 ```bash
-curl -q --noproxy '*' -s -o /dev/null -w '%{http_code}\n' -u "editor:$EDITOR_PASSWORD" \
+curl -q --noproxy '*' -s -o /dev/null -w '%{http_code}\n' -u "writer:$WRITER_PASSWORD" \
   -X PUT -H 'Content-Type: text/turtle' --data-binary @extensions/sparql/docs/examples/example.ttl \
   "http://127.0.0.1:$bridge_port/store?graph=http://example.org/graph/cities"
 # 201
@@ -231,7 +231,7 @@ The launcher is described in [deploy/launcher/README.md](../../../deploy/launche
 
 [examples/sparql](../../../examples/sparql/README.md) installs everything in one `tofu apply`: start there. It runs GreyCat with `deploy/linux` on an FS Bucket inside a Network Group, and adds the bridge and, optionally, the automation application with the module in [extensions/sparql/deploy](../deploy/README.md).
 
-That module also gives `deploy/linux` the triple store's program declaration, the same as `hooks/project.sh`: the accounts `automate`, `reader` and `writer`, `viewer` as the role of `admin`, the `TRIPLESTORE_` settings and their limits, the start check `load_api::missing_registrations`, the warm-up list `hooks/warmup.txt`, backups on, and `files/` kept on the local disk.
+That module also gives `deploy/linux` the triple store's program declaration, the same as `hooks/project.sh`: the accounts `automate`, `reader` and `writer`, and `editor` (role `full_admin`) when `editor = true`, `viewer` as the role of `admin`, the `TRIPLESTORE_` settings and their limits, the start check `load_api::missing_registrations`, the warm-up list `hooks/warmup.txt`, backups on, and `files/` kept on the local disk.
 
 Behind the platform's load balancer, the bridge listens on `0.0.0.0` with `BRIDGE_TRUSTED_PROXIES=1` and reads the load balancers' addresses from `CC_REVERSE_PROXY_IPS`. Do not set `BRIDGE_TRUSTED_PROXY_ADDRESSES` there, and do not turn on Request Flow. After each deployment or bridge restart, check that the `client` field of the bridge log holds a client's address, not a load balancer's; otherwise restart the bridge.
 
@@ -239,13 +239,21 @@ To check a deployment:
 
 1. `curl -s https://<bridge domain>/health` answers `SPARQL bridge running, GreyCat reachable`. A 503 means the bridge cannot reach GreyCat.
 2. GreyCat has no public domain.
-3. The smoke test passes:
+3. The smoke test passes, run from the root of the repository:
 
    ```bash
-   SMOKE_TEST_READER_USER=client SMOKE_TEST_READER_PASSWORD="$CLIENT_PASSWORD" \
-   SMOKE_TEST_WRITER_USER=editor SMOKE_TEST_WRITER_PASSWORD="$EDITOR_PASSWORD" \
+   SMOKE_TEST_READER_USER=reader SMOKE_TEST_READER_PASSWORD="$(tofu -chdir=examples/sparql output -raw reader_password)" \
      scripts/smoke_test.sh https://<bridge domain>
    # smoke test passed
    ```
 
-To open the Explorer, join the Network Group from your workstation as a WireGuard peer, open `http://<GreyCat private address>:8080/explorer/` as `admin`, then remove the peer.
+   With writes on (`writer_username = "writer"`), give it the write account too, and it also writes, reads back and drops a test graph:
+
+   ```bash
+   SMOKE_TEST_READER_USER=reader SMOKE_TEST_READER_PASSWORD="$(tofu -chdir=examples/sparql output -raw reader_password)" \
+   SMOKE_TEST_WRITER_USER=writer SMOKE_TEST_WRITER_PASSWORD="$(tofu -chdir=examples/sparql output -raw writer_password)" \
+     scripts/smoke_test.sh https://<bridge domain>
+   # smoke test passed
+   ```
+
+To open the Explorer, join the Network Group from your workstation as a WireGuard peer, open `http://<GreyCat private address>:8080/explorer/` as `admin` (or `editor`, when it is on), then remove the peer.
