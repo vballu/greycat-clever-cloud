@@ -18,7 +18,9 @@ A version title is `Version <major>`, then the release date for later releases o
 
 Newest first.
 
-## Next version
+## Version 1, 8 December 2026, second release
+
+Tag `v1.1.0`.
 
 - Added: in `examples/sparql`, `writer_username` opens SPARQL updates through the bridge, with the password in the `writer_password` output.
 - Added: an Explorer account `editor` of role `full_admin` (every permission of the triple store and GreyCat's account administration), set up by `editor = true` in `examples/sparql` and `extensions/sparql/deploy`, its password then in the `account_passwords` output, or by the setting `GC_EDITOR_PASSWORD` for a run with `hooks/project.sh`; `admin` keeps its read-only role.
