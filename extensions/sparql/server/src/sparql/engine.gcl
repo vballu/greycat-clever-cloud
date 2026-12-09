@@ -4093,6 +4093,11 @@ abstract type SpEngine {
             // later pattern is read for each solution it extends, and a cut there would stop each one at its first
             // triples, which would only make more rounds.
             var capped = first != null && path == null && (t.p.variable || t.p.value != Words::PREDICATE);
+            if (first != null && !capped) {
+                // a path or a word search read whole under the cut is read again whole in each round (`rounds`), also
+                // when it is all of a UNION branch read before the one cut
+                first!!.prefixed = true;
+            }
             var taken = 0;
             var stopped = false;
             var list_1507 = solutions;
@@ -4148,8 +4153,6 @@ abstract type SpEngine {
                 limits.live = base + held_before + own;
                 if (stopped) {
                     first!!.cut = true;
-                    // (the patterns read before this one are read again whole in each round: `rounds`)
-                    first!!.prefixed = first!!.prefixed || step > 0;
                     break;
                 }
             }
@@ -5253,9 +5256,9 @@ abstract type SpEngine {
     /// query has fewer rows than its LIMIT, the rounds go to the end of the matches: two to three times the work of
     /// one reading of all of them, the same memory at its highest. The risk is the time limit.
     ///
-    /// A path or a word search read before the pattern cut would be read whole again in each round: with a word search
-    /// of 40,000 subjects first, five to six times the work of one whole reading. After a first round that falls short,
-    /// such a query is read once more without a cut, and that round is the last.
+    /// A path or a word search read before the pattern cut, in its group or in a UNION branch before it, would be read
+    /// whole again in each round: with a word search of 40,000 subjects first, five to seven times the work of one whole
+    /// reading. After a first round that falls short, such a query is read once more without a cut, the last round.
     static fn rounds(q: SpQuery, input: Array<Map<String, String>>, ctx: SpContext): Array<Map<String, String>> {
         var limits = ctx.limits;
         var live = limits.live;

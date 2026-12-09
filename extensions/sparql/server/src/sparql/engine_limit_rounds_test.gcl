@@ -33,13 +33,16 @@ fn rounds_ticks(query: String): int {
 
 @test
 fn test_a_path_or_a_word_search_before_the_cut_is_read_twice_at_most() {
-    // No row, so fewer than the LIMIT, behind a word search of 4,000 subjects and behind a path to 1,000 classes: a
-    // round that falls short is followed by one reading without a cut. Read again in each round, the word search or
-    // the path would cost their work as many times as there are rounds.
+    // No row, so fewer than the LIMIT, behind a word search of 4,000 subjects and behind a path to 1,000 classes, in the
+    // group of the pattern cut or as the whole of a UNION branch before it: a round that falls short is followed by one
+    // reading without a cut. Read again in each round, the word search or the path would cost their work as many times
+    // as there are rounds.
     word_search_frequent_word(4000);
     rounds_classes("default", "K", 1000, 2);
     for (_, query in ["SELECT ?s { ?s <urn:greycat:words> \"fr\"@fr . ?s <search:l> ?l FILTER(lang(?l) = \"de\") }",
-        "SELECT ?x { ?c <e:sub>* <e:K> . ?x a ?c FILTER(?x = <e:none>) }"]) {
+        "SELECT ?x { ?c <e:sub>* <e:K> . ?x a ?c FILTER(?x = <e:none>) }",
+        "SELECT DISTINCT ?s { { ?s <urn:greycat:words> \"fr\"@fr FILTER(?s = <search:none>) } UNION { ?s <search:l> ?l FILTER(lang(?l) = \"de\") } }",
+        "SELECT DISTINCT ?x { { ?x <e:sub>* <e:K> FILTER(?x = <e:none>) } UNION { ?x a ?c FILTER(?x = <e:none>) } }"]) {
         var whole = rounds_ticks(query);
         var rounds = rounds_ticks("${query} LIMIT 10");
         Assert::isTrue(rounds <= 2 * whole);
