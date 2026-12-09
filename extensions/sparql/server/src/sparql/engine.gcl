@@ -3586,7 +3586,6 @@ abstract type SpEngine {
         var ledger = limits.ledger();
         if (ledger != null) {
             ledger.block(n);
-            ledger.reach(members, members.size());
         }
         var first = into.size();
         // bounded: `Graph::OBJECTS_MAX` objects at most
@@ -3605,6 +3604,11 @@ abstract type SpEngine {
             }
             into.add(TripleRow { g: name, s: "", p: p, o: term });
             limits.hold(SpLimits::ROW + p.size() + term.size());
+        }
+        if (ledger != null) {
+            // the list as far as it was walked: a round cut by a LIMIT counts the objects it returned, the next round
+            // only those beyond them
+            ledger.reach(members, into.size() - first);
         }
         limits.load();
         limits.check(into.size());

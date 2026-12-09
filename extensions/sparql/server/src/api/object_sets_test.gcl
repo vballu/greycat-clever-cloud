@@ -455,6 +455,13 @@ fn test_the_shapes_the_set_does_not_answer_read_the_triples() {
         Assert::isFalse(answer.contains("ERR"));
         Assert::equals(answer, os_shape(q, plain, variables));
     }
+    // The same leak through the rounds of a LIMIT: the subquery reads the set in rounds, and the nested group after it
+    // reads the same predicate with nothing known. Each of its 3 (then 1) objects joins the 100 tag triples.
+    for (_, k in Array<int> {3, 1}) {
+        var counted = "SELECT (COUNT(*) AS ?n) WHERE { { SELECT DISTINCT ?o WHERE { GRAPH %G% { ?x <e:tag> ?o } } LIMIT ${k} } { GRAPH %G% { ?s <e:tag> ?y } } }";
+        Assert::equals(os_values(os_answer(counted.replace("%G%", kept), os_limits(0)), "n"), Array<String> {"${100 * k}"});
+        Assert::equals(os_shape(counted, kept, Array<String> {"n"}), os_shape(counted, plain, Array<String> {"n"}));
+    }
     drop_graph(kept);
     drop_graph(plain);
 }
@@ -502,6 +509,18 @@ fn test_under_a_limit_the_rounds_read_a_graph_with_a_set_and_one_without() {
     // the two graphs named by FROM, in both orders: the same count
     for (_, from in Array<String> {"FROM ${kept} FROM ${plain}", "FROM ${plain} FROM ${kept}"}) {
         Assert::equals(os_values(os_answer("SELECT DISTINCT ?o ${from} WHERE { ?s <e:cut> ?o } LIMIT 45", os_limits(0)), "o").size(), 45);
+    }
+    // every read counted: a round cut by the LIMIT counts the objects of the set it returned, not the whole set
+    for (_, k in Array<int> {5, 40}) {
+        var limits = SpLimits::of(60, 0);
+        limits.made_max = 1099511627776;
+        limits.read_share = 100;
+        var expected = k;
+        if (expected > 30) {
+            expected = 30;
+        }
+        Assert::equals(os_values(os_answer("SELECT DISTINCT ?o FROM ${kept} WHERE { ?s <e:cut> ?o } LIMIT ${k}", limits), "o").size(), expected);
+        Assert::equals(limits.reads!!.elements, expected);
     }
     drop_graph(kept);
     drop_graph(plain);
