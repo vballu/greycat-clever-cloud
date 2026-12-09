@@ -4364,26 +4364,27 @@ abstract type SpEngine {
     }
 
     /// True when what `input` binds narrows the reading of a pattern of this shape: it holds one solution at most, or
-    /// each of its solutions binds a variable that narrows the first part the pattern reads (`SpShape.narrowing`).
-    /// Asked with a solution that binds none of them, that part would be read whole, once for each such solution.
+    /// one variable that narrows the first part the pattern reads (`SpShape.narrowing`) is bound in every solution.
+    /// Asked with a solution that binds none of them, that part would be read whole, once for each such solution; and
+    /// the patterns of a group are ordered for the first solution (`bgp_raw`), so solutions that bind different
+    /// variables (after a UNION, or a VALUES with UNDEF) would read them in an order made for another solution.
     static fn narrows(s: SpShape, input: Array<Map<String, String>>, limits: SpLimits): bool {
         if (input.size() <= 1) {
             return true;
         }
         var names = s.narrowing;
-        for (var i = 0; i < input.size(); i++) {
-            limits.work(names.size() + 1);
-            var solution = input[i];
-            var bound = false;
-            // counted: the names, just above, in a single call
-            for (var j = 0; j < names.size() && !bound; j++) {
-                bound = solution.get(names[j]) != null;
+        for (var j = 0; j < names.size(); j++) {
+            limits.work(input.size() + 1);
+            var every = true;
+            // counted: the solutions, just above, in a single call
+            for (var i = 0; i < input.size() && every; i++) {
+                every = input[i].get(names[j]) != null;
             }
-            if (!bound) {
-                return false;
+            if (every) {
+                return true;
             }
         }
-        return true;
+        return false;
     }
 
     /// True when a group nested in another one, a branch of a UNION or the group of a GRAPH is asked with what
@@ -4889,28 +4890,28 @@ abstract type SpEngine {
         }
     }
 
-    /// True when each row of a VALUES binds one of the variables of `narrowing`, and it has `VALUES_FIRST_MAX` rows at
-    /// most: joined before the part they narrow, each row then asks it for less than all its matches. A row that binds
-    /// none of them would read it whole, and many rows would read it as many times.
+    /// True when a VALUES has `VALUES_FIRST_MAX` rows at most and a column of `narrowing` without UNDEF: joined before
+    /// the part this column narrows, each row then asks it for less than all its matches. A row that binds none of
+    /// these variables would read the part whole, and rows that bind different ones would read it in an order made
+    /// for the first row (`bgp_raw`).
     static fn leads(values: SpPattern, narrowing: Map<String, bool>, limits: SpLimits): bool {
         var rows = values.rows!!;
         if (rows.size() > SpEngine::VALUES_FIRST_MAX) {
             return false;
         }
         var names = values.names!!;
-        for (var r = 0; r < rows.size(); r++) {
-            limits.work(names.size() + 1);
-            var row = rows[r];
-            var shared = false;
-            // counted: the names, just above, in a single call
-            for (var i = 0; i < names.size() && !shared; i++) {
-                shared = row[i] != null && narrowing.get(names[i]) != null;
+        for (var i = 0; i < names.size(); i++) {
+            limits.work(rows.size() + 1);
+            var full = narrowing.get(names[i]) != null;
+            // counted: the rows, just above, in a single call
+            for (var r = 0; r < rows.size() && full; r++) {
+                full = rows[r][i] != null;
             }
-            if (!shared) {
-                return false;
+            if (full) {
+                return true;
             }
         }
-        return true;
+        return false;
     }
 
     /// The solutions of `a` and `b` that agree on the variables they share, merged.

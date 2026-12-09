@@ -181,6 +181,30 @@ fn test_values_joined_first_stay_under_their_cap() {
 }
 
 @test
+fn test_rows_that_bind_different_variables_do_not_ask_a_group_row_by_row() {
+    cost_graph(600);
+    // The rows of a UNION bind ?a or ?k, never both. The patterns of a group are ordered for the first row: asked row
+    // by row, the rows that bind ?k would read every `?a <e:p> ?m`. Read once, the group gives 600 solutions.
+    var union = "SELECT ?a ?k ?m WHERE { { ?a a <e:T0> } UNION { ?k <e:q> ?o2 } { ?a <e:p> ?m . ?k <e:q> ?m FILTER(isIRI(?m)) } }";
+    Assert::equals(cost_error(union, 2000), "none");
+    Assert::equals(cost_values(union, "m").size(), 800);
+    // the same rows from a VALUES with UNDEF, after the query or in the group: it stays after the pattern
+    var rows = Buffer {};
+    for (var i = 0; i < 300; i++) {
+        rows.add(" (<e:r${i}> UNDEF) (UNDEF <e:k${i}>)");
+    }
+    var pattern = "?a <e:p> ?m . ?k <e:q> ?m";
+    for (_, query in [
+        "SELECT ?a ?k ?m WHERE { ${pattern} } VALUES (?a ?k) {${rows.toString()} }",
+        "SELECT ?a ?k ?m WHERE { ${pattern} VALUES (?a ?k) {${rows.toString()} } }",
+    ]) {
+        Assert::equals(cost_error(query, 2000), "none");
+        Assert::equals(cost_values(query, "m").size(), 600);
+    }
+    drop_graph("<e:cost>");
+}
+
+@test
 fn test_a_bind_in_exists_replaces_a_value_bound_outside_as_in_1_1_0() {
     drop_graph("<e:trap>");
     var typed = "^^<http://www.w3.org/2001/XMLSchema#integer>";
