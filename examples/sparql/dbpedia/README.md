@@ -1,6 +1,6 @@
 # French DBpedia
 
-For anyone who has done the [EuroVoc tutorial](../eurovoc/README.md) and wants a large dataset: this tutorial loads the French DBpedia (about 343 million triples) into the graph `dbpedia`. On GreyCat 8.4.665 and a Clever Cloud 3XL instance (16 cores, 32 GB), sorting and loading take about 3 hours, and the data take 35 GB of storage: plan for that much.
+For anyone who has done the [EuroVoc tutorial](../eurovoc/README.md) and wants a large dataset: this tutorial loads the French DBpedia (about 343 million triples) into the graph `dbpedia`. On GreyCat 8.4.665 and a Clever Cloud 3XL instance (16 cores, 32 GB), sorting and loading take about 3 hours, plus about 3 minutes for the object sets, and the data take 35 GB of storage: plan for that much.
 
 You need the same as for EuroVoc. `<dump>` is the date of the dump, such as 2022-03-01.
 

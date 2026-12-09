@@ -58,7 +58,7 @@ A set is exact or not used, never a ghost:
 | `exact` | Every distinct resource object of the predicate, and no literal object | Yes |
 | `overflow` | More than 4,096 distinct objects | No: the triples are read |
 | `mixed` | The predicate has a literal object | No |
-| `stale` | A triple of the predicate was removed one by one | No, until the sets are loaded again (`RELOAD_OBJECTS=1`) |
+| `stale` | A triple of the predicate was removed one by one | No. In a graph loaded in bulk, until the sets are loaded again (`RELOAD_OBJECTS=1`, after a proof); in a graph written one by one, until `CLEAR` |
 
 | Event | What it writes |
 |---|---|

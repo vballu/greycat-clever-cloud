@@ -139,18 +139,23 @@ Test GreyCat, `GC_CACHE=1GB`.
 
 ## Object sets
 
-Counts by construction and from the tests (`object_sets_test.gcl`); durations and storage on French DBpedia are measured on a deployment by the procedure below.
+Counts by construction and from the tests (`object_sets_test.gcl`), then the sort and the pass measured on a deployment of the Linux example: French DBpedia of 2022-03-01, 343,136,799 triples, GreyCat 8.4.666.
 
 | Item | Value |
 |---|---|
 | Writes to the sets of one predicate, over the life of a graph | 4,097 at most: the set with its first object, 4,095 more objects, then one change of state |
 | Work a triple adds to a write | One lookup of the set of its predicate, and of its object in an `exact` set |
-| Sort of the object sets | One more reading of `values.gz` and `links.gz`, 4,097 objects held per predicate at most: on French DBpedia, about 15 to 20 minutes and up to several GB for tens of thousands of predicates with resource objects only, both estimates |
+| Memory of the sort of the object sets | At most 4,097 objects held per predicate with resource objects only: the number of such predicates times 4,097 entries at its peak; not measured |
 | `SELECT DISTINCT ?t WHERE { ?s a ?t }`, 200 subjects of 3 types, every read counted | 3 list elements read: the set, not the 200 type triples |
 | The same over 2,000 subjects, ceiling of 20 solutions a step | Answers from the set; read from the triples, refused |
 | Size of a set | One reference per object (4,096 at most), and a node holding its state |
 
-To measure on a deployment, around `SORT_OBJECTS_ONLY=1` then `LOAD_OBJECTS=1` ([operations.md](operations.md)): `diagnostic::storage_bytes` before and after, the durations of the sort and of the pass from their logs (the graph is closed to one-by-one writes for the pass only), the distribution the sort prints, and `diagnostic::reads` of `SELECT DISTINCT ?t WHERE { ?s a ?t }` with and without `LIMIT`. Write them here with the GreyCat version and the machine.
+| French DBpedia, on a deployment | Value |
+|---|---|
+| Sort of the object sets alone (`SORT_OBJECTS_ONLY=1`), on an L instance of the automation application | 171 s; `objects.gz` of 321,747 lines, 1.4 MB |
+| Predicates | 1,859 with an exact set, 131 beyond 4,096 objects, 25,289 with a literal object |
+| Pass of the object sets (`bulk_load`, `LOAD_OBJECTS=1`) | One slice of 321,747 lines in 110 s; the graph closed to one-by-one writes for about 111 s, queries served meanwhile |
+| `rdf:type` | An exact set of 757 types |
 
 ## Storage taken by writes
 

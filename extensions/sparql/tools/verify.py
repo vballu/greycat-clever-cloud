@@ -14,7 +14,9 @@ Runs in the automation application. The checks:
    (loader stopped after emptying it) is not "complete": the report names it, and the tool does not exit with 0.
    NO_WORD_INDEX=1 states that a graph deliberately has no word index: its absence is then not a gap;
 7. when the graph keeps object sets (the distinct resource objects of each predicate), the sets of the predicates of
-   the sample are compared with the triples (`by_objects`). A graph without them is not a gap: they are optional.
+   the sample are compared with the triples (`by_objects`). A graph without them is not a gap: they are optional. An
+   object of a set that receives more than INCOMING_LINKS_MAX links is not looked up among the triples: the report
+   counts it (`objects_members_not_probed`).
 The result goes to results/<TARGET_NAME>/verification_<TARGET_GRAPH>.json in the Cellar.
 
 Every probe is a read: when it fails on a transient fault (outage, timeout, 5xx), it is replayed for
@@ -158,8 +160,8 @@ def by_objects(sample, graph, objects_of, match, crowded, predicates=OBJECT_PRED
     predicate and object would read them all, up to the first of the predicate: it is not looked up, and counted.
     Returns (probed, missing, not probed, objects not looked up): sample triples probed, what differs, sample triples
     beyond `predicates`, objects of the sets left out because they receive too many links.
-    Cost: `predicates` calls to objects_of, and `members` lookups per exact set at most, each after a count of the
-    links of the object bounded by INCOMING_LINKS_MAX."""
+    Cost: `predicates` calls to objects_of, and `members` lookups per exact set at most. Before each lookup, `crowded`
+    asks has_incoming, which reads up to INCOMING_LINKS_MAX links of the object when it has no more than that."""
     by_predicate = {}
     for s, p, o in sample:
         by_predicate.setdefault(p, []).append((s, p, o))

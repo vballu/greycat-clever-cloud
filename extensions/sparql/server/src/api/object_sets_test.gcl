@@ -336,6 +336,11 @@ fn test_after_a_way_back_to_an_older_version_the_pass_runs_again() {
     os_unkept(graph);
     Assert::equals(bulk_progress(graph).objects, 0);
     Assert::isFalse(bulk_progress(graph).objects_finished);
+    // the former count and its announcement say nothing of sets that are gone: the end alone is refused, and so is a
+    // slice that comes after the lines of the former pass
+    Assert::isTrue(os_finish_refused(graph));
+    Assert::isTrue(os_refused(graph, os_nantes_objects(), 5));
+    Assert::isFalse(stats(graph)!!.objects_indexed);
     Assert::isTrue(bulk_reset_objects(graph, held_stamp(graph)));
     bulk_expect(graph, held_stamp(graph), "objects", 5, Graph::OBJECTS_MAX);
     Assert::equals(os_pass(graph, os_nantes_objects(), 0).lines, 5);
@@ -346,6 +351,16 @@ fn test_after_a_way_back_to_an_older_version_the_pass_runs_again() {
     bulk_objects_finish(graph, held_stamp(graph));
     Assert::isTrue(stats(graph)!!.objects_indexed);
     Assert::equals(os_state(graph, "<e:type>"), "exact");
+    // a way back in the middle of a pass: the lines it wrote are gone with the sets, and the pass starts again
+    bulk_reset_objects(graph, held_stamp(graph));
+    var all = os_nantes_objects();
+    Assert::equals(os_pass(graph, Array<String> {all[0], all[1], all[2]}, 0).lines, 3);
+    os_unkept(graph);
+    Assert::isTrue(os_refused(graph, Array<String> {all[3], all[4]}, 3));
+    Assert::equals(os_pass(graph, Array<String> {all[0], all[1], all[2]}, 0).lines, 3);
+    Assert::equals(os_pass(graph, Array<String> {all[3], all[4]}, 3).lines, 2);
+    bulk_objects_finish(graph, held_stamp(graph));
+    Assert::equals(objects_of(graph, "<e:type>")!!.members, ["<e:City>", "<e:Country>"]);
     drop_graph(graph);
 }
 

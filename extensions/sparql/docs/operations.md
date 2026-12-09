@@ -68,7 +68,7 @@ A graph written one by one, never loaded in bulk, is bound to no sorted set and 
 
 A set left `stale` by removals is made again by `RELOAD_OBJECTS=1`, which is refused while `edited` is `true`: a removal one by one sets it. The graph is then proved first as in step 1; when the removal left a term without a triple, the proof fails, and only a new graph loaded from the new sort gets its sets back.
 
-Going back to version 1.2.0 (whose store is that of 1.1.0) means deploying it on the same store: it reads and writes the store, and drops the sets of every graph. Opened again by this version, every graph answers from its triples, and a graph loaded in bulk gets its sets back by steps 1, 3 and 4, with step 2 first when its sorted set has no `objects.gz`.
+Going back to version 1.2.0 (whose store is that of 1.1.0) means deploying it on the same store: it reads and writes the store, and drops the sets of every graph. Opened again by this version, every graph answers from its triples, and a graph loaded in bulk gets its sets back by the steps above; step 2 is needed only when its sorted set has no `objects.gz`.
 
 ## Exit codes of `verify`
 

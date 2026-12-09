@@ -412,10 +412,9 @@ def objects_file(values_path, links_path, out_path):
     """The object sets, objects.gz: for each predicate, its distinct resource objects when it has OBJECTS_MAX of them at
     most and no literal object; otherwise one line, `predicate<TAB>-1` beyond OBJECTS_MAX objects, `predicate<TAB>-2`
     for a predicate with a literal object. In predicate then object order, as numbers. One reading of each file.
-    Memory: OBJECTS_MAX + 1 objects held per predicate at most, so predicates x 4,097 entries in the worst case: several
-    GB for tens of thousands of predicates with resource objects only. Time: one more Python reading of the links and
-    the values, about 15 to 20 minutes on French DBpedia (266 million links) [estimate]. Returns (lines, sizes): for
-    each predicate, its number of objects, or -1, or -2."""
+    Memory: OBJECTS_MAX + 1 objects held per predicate at most, so predicates x 4,097 entries in the worst case (not
+    measured). Time: one more reading of the links and the values, 171 s on French DBpedia with SORT_OBJECTS_ONLY
+    (measurements.md). Returns (lines, sizes): for each predicate, its number of objects, or -1, or -2."""
     mixed = {line.split(b"\t", 2)[1] for line in read_gz(values_path)}
     kept, over = {}, set()
     for line in read_gz(links_path):
