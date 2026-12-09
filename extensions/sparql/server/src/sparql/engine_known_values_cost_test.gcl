@@ -127,12 +127,27 @@ fn test_an_optional_or_a_graph_whose_first_part_no_solution_narrows_is_read_once
 @test
 fn test_an_optional_whose_filters_hold_exists_is_read_once_when_no_solution_narrows_it() {
     cost_graph(600);
-    // the filters of the OPTIONAL hold a NOT EXISTS; no row binds ?w, so its group is read once, alone, then joined
+    // the filters of the OPTIONAL hold a NOT EXISTS; its group holds two patterns, and no row binds ?w: it is read
+    // once, alone, then joined
     var body = "{ ?w a <e:T0> . ?w <e:id> \"id6\" FILTER NOT EXISTS { ?w <e:note> \"none\" } }";
     var once = cost_work("SELECT ?w WHERE ${body}");
     var optional = cost_work("SELECT ?x ?w WHERE { VALUES ?x {${cost_list(1, 50, false)} } OPTIONAL ${body} }");
     Assert::isTrue(optional < 3 * once);
     Assert::equals(cost_values("SELECT ?x ?w WHERE { VALUES ?x {${cost_list(1, 50, false)} } OPTIONAL ${body} }", "w").size(), 50);
+    drop_graph("<e:cost>");
+}
+
+@test
+fn test_an_optional_whose_filters_hold_exists_is_asked_row_by_row_only_as_one_pattern() {
+    cost_graph(600);
+    // Two patterns and a NOT EXISTS: read once, the group starts with `?y <e:id> "id6"`, one triple. Asked row by row,
+    // it would start with `?y a ?t`, bound by the row: the 200 resources of each type.
+    var query = "SELECT ?t ?y WHERE { VALUES ?t { <e:T0> <e:T1> } OPTIONAL { ?y a ?t . ?y <e:id> \"id6\" FILTER NOT EXISTS { ?y <e:note> \"none\" } } }";
+    Assert::equals(cost_error(query, 20), "none");
+    Assert::equals(cost_values(query, "y"), ["e:r6"]);
+    // a word search whose words come from outside, with an EXISTS: read alone, as before, where its words are unbound
+    var words = "SELECT ?s WHERE { VALUES ?w { \"note\" } ?s <e:id> \"id6\" OPTIONAL { ?s <urn:greycat:words> ?w FILTER EXISTS { ?s <e:next> ?n } } }";
+    Assert::isTrue(cost_error(words, 0).startsWith("ERR execution: <urn:greycat:words> needs the words asked for as its object"));
     drop_graph("<e:cost>");
 }
 

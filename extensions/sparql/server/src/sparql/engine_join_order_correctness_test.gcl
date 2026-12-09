@@ -345,6 +345,11 @@ fn test_an_exists_among_the_filters_of_an_optional_sees_both_sides() {
         ["SELECT ?x ?y WHERE { ?x <e:v> ?v OPTIONAL { ?x <e:w> ?y FILTER (EXISTS { ?x <e:name> ?n } || ?y > ?v) } } ORDER BY ?x ?y", "e:a e:a e:b e:c", "0 2"],
         // a BIND in the EXISTS replaces ?v, bound outside, as in 1.1.0 and pyoxigraph
         ["SELECT ?x ?y WHERE { ?x <e:v> ?v OPTIONAL { ?x <e:w> ?y FILTER EXISTS { ?x <e:w> ?y2 BIND(?y2 AS ?v) } } } ORDER BY ?x ?y", "e:a e:a e:b e:c", "0 2 3"],
+        // a BIND in the group of the OPTIONAL, beside an EXISTS: its value is compared with the one bound outside
+        ["SELECT ?x ?y WHERE { ?x <e:v> ?v OPTIONAL { ?x <e:w> ?y BIND(?y - 1 AS ?v) FILTER EXISTS { ?x <e:w> ?k } } } ORDER BY ?x ?y", "e:a e:b e:c", "2"],
+        ["SELECT ?x ?y WHERE { VALUES (?x ?v) { (<e:a> 2) (<e:b> 5) } OPTIONAL { ?x <e:w> ?y BIND(?y AS ?v) FILTER EXISTS { ?x <e:v> ?vv } } } ORDER BY ?x ?y", "e:a e:b", "2"],
+        // after an OPTIONAL asked row by row whose EXISTS ran, a later group asked with ?v compares its BIND too
+        ["SELECT ?x ?y ?z WHERE { ?x <e:v> ?v OPTIONAL { ?x <e:w> ?y FILTER EXISTS { ?x <e:w> ?k } } { ?x <e:w> ?z BIND(?z - 1 AS ?v) } } ORDER BY ?x ?y ?z", "e:a e:a", "0 2"],
     ];
     for (_, c in cases) {
         Assert::equals(trap_column(c[0], "x"), c[1].split(' '));

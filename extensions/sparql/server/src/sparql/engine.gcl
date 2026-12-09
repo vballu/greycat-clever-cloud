@@ -4645,8 +4645,12 @@ abstract type SpEngine {
             // same solutions so (`shape`, its own filters left aside), runs no word search whose words come from a
             // variable, and whose reading each solution narrows (`narrows`). Its own filters then see the two sides
             // together, as the condition of the left join, an EXISTS among them too: evaluated alone then joined, they
-            // are judged on the same merged solution.
-            if ((!body_shape.exists && body_shape.triples_only) || (!body_shape.words && body_shape.joins && SpEngine::narrows(body_shape, input, limits))) {
+            // are judged on the same merged solution. A body whose filters hold EXISTS is asked so only when it is one
+            // triple pattern: with several, the pattern a solution binds is read first, even when its value has many
+            // matches, where the body read once starts with its rarest pattern.
+            var single = body.kind == "group" && body.parts.size() == 1 && body.parts[0].kind == "bgp" && body.parts[0].triples.size() == 1;
+            if ((!body_shape.exists && body_shape.triples_only)
+                || ((!body_shape.exists || single) && !body_shape.words && body_shape.joins && SpEngine::narrows(body_shape, input, limits))) {
                 var list_1624 = input;
                 for (var at_1624 = 0; at_1624 < list_1624.size(); at_1624++) {
                     var solution = list_1624[at_1624];
