@@ -1,6 +1,6 @@
 /// Tests of the sets of the distinct resource objects of each predicate (`Graph.objects`): kept by the writes, filled
 /// by the bulk pass of a loaded graph, read by `SELECT DISTINCT ?o WHERE { ?s <p> ?o }` within the rights of a token,
-/// and absent from a graph of version 1, which answers from its triples.
+/// and absent from a graph stored by version 1.2.0 or earlier, which answers from its triples.
 
 fn os_type(): String {
     return "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>";
@@ -63,7 +63,7 @@ fn os_state(graph: String, predicate: String): String {
     return objects_of(graph, predicate)!!.state;
 }
 
-/// A graph as version 1 left it: no sets, and nothing that keeps them.
+/// A graph as version 1.2.0 or earlier leaves it: no sets, and nothing that keeps them.
 fn os_unkept(graph: String) {
     var g = Graph::by_name(graph)!!.resolve();
     g.objects = null;
@@ -320,6 +320,32 @@ fn test_the_pass_is_refused_on_an_edited_graph_and_made_again_once_emptied() {
     bound_elsewhere(graph);
     Assert::isTrue(stats(graph)!!.objects_indexed);
     Assert::equals(bulk_progress(graph).counted.index_of("objects"), -1);
+    drop_graph(graph);
+}
+
+@test
+fn test_after_a_way_back_to_an_older_version_the_pass_runs_again() {
+    // Version 1.2.0 or earlier drops the sets of a graph and keeps its bulk progress, the count of the finished pass
+    // included: the pass runs again from its first line, with an emptying first (RELOAD_OBJECTS) or without (LOAD_OBJECTS)
+    var graph = "os_bulk_back";
+    drop_graph(graph);
+    bulk_nantes(graph);
+    bulk_expect(graph, held_stamp(graph), "objects", 5, Graph::OBJECTS_MAX);
+    os_pass(graph, os_nantes_objects(), 0);
+    bulk_objects_finish(graph, held_stamp(graph));
+    os_unkept(graph);
+    Assert::equals(bulk_progress(graph).objects, 0);
+    Assert::isFalse(bulk_progress(graph).objects_finished);
+    Assert::isTrue(bulk_reset_objects(graph, held_stamp(graph)));
+    bulk_expect(graph, held_stamp(graph), "objects", 5, Graph::OBJECTS_MAX);
+    Assert::equals(os_pass(graph, os_nantes_objects(), 0).lines, 5);
+    bulk_objects_finish(graph, held_stamp(graph));
+    Assert::equals(objects_of(graph, "<e:type>")!!.members, ["<e:City>", "<e:Country>"]);
+    os_unkept(graph);
+    Assert::equals(os_pass(graph, os_nantes_objects(), 0).lines, 5);
+    bulk_objects_finish(graph, held_stamp(graph));
+    Assert::isTrue(stats(graph)!!.objects_indexed);
+    Assert::equals(os_state(graph, "<e:type>"), "exact");
     drop_graph(graph);
 }
 

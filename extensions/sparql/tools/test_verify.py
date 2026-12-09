@@ -264,17 +264,25 @@ def test_the_object_sets_are_compared_with_the_triples_of_the_sample():
     def match(graph, s, p, o):
         return {"rows": [{"s": t[0]} for t in stored if t[1:] == (p, o) and s in (None, t[0])]}
 
+    def calm(graph, p, o):
+        return False
+
     sample = sorted(stored)
-    assert verify.by_objects(sample, "g", objects_of, match) == (2, [], 0)
+    assert verify.by_objects(sample, "g", objects_of, match, calm) == (2, [], 0, 0)
     # an object missing from its set, an object no triple has, a predicate without a set
     sets["<type>"] = {"state": "exact", "members": ["<C>", "<Ghost>"]}
-    probed, wrong, skipped = verify.by_objects([*sample, ("<c>", "<other>", "<y>")], "g", objects_of, match)
-    assert (probed, skipped) == (3, 0)
+    probed, wrong, skipped, unread = verify.by_objects([*sample, ("<c>", "<other>", "<y>")], "g", objects_of, match, calm)
+    assert (probed, skipped, unread) == (3, 0, 0)
     assert sorted(w[3] for w in wrong) == ["an object missing from its set", "an object of the set that no triple has",
                                           "no object set for a predicate of the graph"]
+    # an object with too many links is not looked up, and is counted: the one no triple has goes unseen
+    assert verify.by_objects(sample, "g", objects_of, match, lambda g, p, o: o == "<Ghost>")[1:] == (
+        [("<b>", "<type>", "<D>", "an object missing from its set")], 0, 1)
     # beyond the predicates compared: not probed, and the report says so
-    assert verify.by_objects(sample, "g", objects_of, match, predicates=1)[2] == 3
-    out = verify.report("k", "g", 4, 4, {**STATS, "objects_indexed": True}, sample, [], (2, [], 0), objects=(3, wrong, 1))
+    assert verify.by_objects(sample, "g", objects_of, match, calm, predicates=1)[2] == 3
+    out = verify.report("k", "g", 4, 4, {**STATS, "objects_indexed": True}, sample, [], (2, [], 0), objects=(3, wrong, 1, 2))
     assert not out["complete"] and "object sets: 1 sample triples not probed (beyond 100 predicates)" in out["unchecked"]
+    assert out["objects_members_not_probed"] == 2
+    assert f"object sets: 2 objects of the sets not looked up (more than {verify.MAX_INCOMING} incoming links)" in out["unchecked"]
     # a graph without object sets is complete: they are optional
     assert verify.report("k", "g", 4, 4, STATS, sample, [], (2, [], 0))["object_sets"] is False

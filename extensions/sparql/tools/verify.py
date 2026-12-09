@@ -147,19 +147,23 @@ OBJECT_PREDICATES = 100  # how many predicates of the sample have their object s
 OBJECT_MEMBERS = 200     # how many objects of each set are looked for among the triples
 
 
-def by_objects(sample, graph, objects_of, match, predicates=OBJECT_PREDICATES, members=OBJECT_MEMBERS):
+def by_objects(sample, graph, objects_of, match, crowded, predicates=OBJECT_PREDICATES, members=OBJECT_MEMBERS):
     """Checks the object sets (`Graph.objects`): what `SELECT DISTINCT ?o WHERE { ?s <p> ?o }` answers without reading
     the triples. For the first predicates of the sample, a set that says it is exact must name the object of every
     sample triple of its predicate, which must not be a literal, and each of its first objects must be the object of
     a triple (looked up by predicate and object). A predicate of the sample without a set is missing one. A set given
     up (beyond the ceiling, a literal object, stale after a removal) is not used by queries: nothing to compare, and
     its triples are neither probed nor counted as not probed.
-    Returns (probed, missing, not probed): sample triples probed, what differs, sample triples beyond `predicates`.
-    Cost: `predicates` calls to objects_of, and `members` lookups per exact set at most."""
+    `crowded(graph, predicate, object)`: whether the object receives more than INCOMING_LINKS_MAX links. Its lookup by
+    predicate and object would read them all, up to the first of the predicate: it is not looked up, and counted.
+    Returns (probed, missing, not probed, objects not looked up): sample triples probed, what differs, sample triples
+    beyond `predicates`, objects of the sets left out because they receive too many links.
+    Cost: `predicates` calls to objects_of, and `members` lookups per exact set at most, each after a count of the
+    links of the object bounded by INCOMING_LINKS_MAX."""
     by_predicate = {}
     for s, p, o in sample:
         by_predicate.setdefault(p, []).append((s, p, o))
-    probed, absent, skipped = 0, [], 0
+    probed, absent, skipped, unread = 0, [], 0, 0
     for at, (p, triples) in enumerate(by_predicate.items()):
         if at >= predicates:
             skipped += len(triples)
@@ -176,9 +180,11 @@ def by_objects(sample, graph, objects_of, match, predicates=OBJECT_PREDICATES, m
         absent.extend((s, p, o, "a literal object in a set said exact") for s, p, o in triples if o.startswith('"'))
         absent.extend((s, p, o, "an object missing from its set") for s, p, o in triples if not o.startswith('"') and o not in held)
         for o in sorted(held)[:members]:
-            if not asked(match, graph, None, p, o)["rows"]:
+            if asked(crowded, graph, p, o):
+                unread += 1
+            elif not asked(match, graph, None, p, o)["rows"]:
                 absent.append((None, p, o, "an object of the set that no triple has"))
-    return probed, absent, skipped
+    return probed, absent, skipped, unread
 
 
 ALL_STOP_WORDS = frozenset().union(*bulk_sort.STOP_WORDS.values())
@@ -316,8 +322,12 @@ def report(source, graph, total, expected, stats, sample, absent, incoming_resul
     out["object_sets"] = stats["objects_indexed"]
     if stats["objects_indexed"] and objects is None:
         unchecked.append("object sets not probed")
-    elif objects is not None and objects[2]:
-        unchecked.append(f"object sets: {objects[2]} sample triples not probed (beyond {OBJECT_PREDICATES} predicates)")
+    elif objects is not None:
+        if objects[2]:
+            unchecked.append(f"object sets: {objects[2]} sample triples not probed (beyond {OBJECT_PREDICATES} predicates)")
+        out["objects_members_not_probed"] = objects[3]
+        if objects[3]:
+            unchecked.append(f"object sets: {objects[3]} objects of the sets not looked up (more than {MAX_INCOMING} incoming links)")
     out["unchecked"] = unchecked
     # a failed lookup is not "not probed": nothing says the value is there
     wrong = list(getattr(words, "errors", ()) or ())
@@ -554,11 +564,14 @@ def main():
     lost = probe("incoming links without a triple", lambda: orphans(sample, graph, lambda g, s, p, o, limit: gc.call("sparql_api::match", [g, s, p, o, 0, limit], 600)), None)
     objects = None
     if stats["objects_indexed"]:
+        # has_incoming answers null when the object receives more than MAX_INCOMING links, whichever subject is asked
         objects = probe("object sets", lambda: by_objects(sample, graph, lambda g, p: gc.call("load_api::objects_of", [g, p], 600),
-                                                          lambda g, s, p, o: gc.call("sparql_api::match", [g, s, p, o, 0, 1], 600)), None)
+                                                          lambda g, s, p, o: gc.call("sparql_api::match", [g, s, p, o, 0, 1], 600),
+                                                          lambda g, p, o: gc.call("load_api::has_incoming", [g, o, p, o, MAX_INCOMING], 600) is None),
+                         None)
     else:
-        print(f"object sets: graph {graph} keeps none (loaded without them, or by version 1): SELECT DISTINCT ?o WHERE "
-              "{ ?s <p> ?o } reads every triple of the predicate. Not a gap", flush=True)
+        print(f"object sets: graph {graph} keeps none (loaded without them, or stored by version 1.2.0 or earlier): SELECT "
+              "DISTINCT ?o WHERE { ?s <p> ?o } reads every triple of the predicate. Not a gap", flush=True)
     out = report(source, graph, total, expected, stats, sample, absent, checked, load_log, values, words, lost, no_words, refused, failed,
                  objects)
     code = verdict(out)

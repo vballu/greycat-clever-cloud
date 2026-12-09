@@ -70,6 +70,12 @@ abstract type Bulk {
 
     /// How many lines of a pass the graph already holds.
     static fn done(g: Graph, pass: String): int {
+        // The count of pass 8 says how many lines the object sets hold: no set, no line. A store gone back to version
+        // 1.2.0 or earlier, then up again, keeps that count in `bulk_progress`, which those versions keep, without the
+        // sets, which they drop: the pass, its emptying and its end then start again from nothing.
+        if (pass == "objects" && g.objects == null) {
+            return 0;
+        }
         return g.bulk_progress?.get(pass) ?? 0;
     }
 
