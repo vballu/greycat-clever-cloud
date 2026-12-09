@@ -1436,8 +1436,8 @@ type Graph {
     ghosts: int?;
     /// The distinct resource objects of each predicate (`ObjectSet`), by the node of the predicate. Kept by the writes
     /// while `objects_done` is true: one lookup per triple added, a write only when the object is new for an `exact`
-    /// set, `OBJECTS_MAX + 1` writes per predicate at most over the life of the graph. Null on a graph of version 1,
-    /// and on a graph loaded in bulk until its pass of object sets (bulk_api.gcl, `bulk_objects`).
+    /// set, `OBJECTS_MAX + 1` writes per predicate at most over the life of the graph. Null on a graph stored by version
+    /// 1.2.0 or earlier, and on a graph loaded in bulk until its pass of object sets (bulk_api.gcl, `bulk_objects`).
     objects: nodeIndex<node<Resource>, node<ObjectSet>>?;
     /// True when every predicate of the graph has its set: a set `exact` may then answer for it. False or null: the
     /// writes leave the sets alone, and a query reads the triples.

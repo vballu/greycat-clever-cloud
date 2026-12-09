@@ -76,11 +76,12 @@ On `/greycat/sparql`, a `SELECT` under a `LIMIT` reads only as far as the rows i
 
 | Query under a `LIMIT` | How it is read |
 |---|---|
+| `SELECT DISTINCT ?o WHERE { ?s <p> ?o }`, alone or under `GRAPH <iri>`, on a graph that keeps the object sets | From the set of the distinct objects of `<p>`, up to 4,096, without reading the triples of the predicate, with or without `LIMIT` ([data-model.md](data-model.md#object-sets)). A graph without an exact set reads its triples as in the next rows. Without `ORDER BY`, the rows come in the order of the set |
 | One triple pattern, also under `GRAPH ?g`, without `DISTINCT`, without `FILTER`, and without a variable written twice | The pattern stops after `OFFSET` + `LIMIT` triples, in each graph under `GRAPH ?g` |
 | Triple patterns; a group of them followed by `BIND` only, with or without `FILTER`; `GRAPH <iri>` over such a group; a `UNION` of such groups. With or without `DISTINCT` and `OFFSET` | In rounds. The first pattern that reads triples, after any path, stops after `OFFSET` + `LIMIT` triples, then twice as many each round, until the query has its rows or the pattern has no more triples. A `UNION` reads its branches in turn and stops after the branch whose reading was cut. When a path is read before the pattern cut, in its group or in an earlier `UNION` branch, a round that falls short is followed by one reading without a cut, the last. When a word search is read before it, in the same places, the query is read whole, once |
-| Anything else, such as `GROUP BY`, aggregates, `ORDER BY`, `HAVING`, `VALUES` anywhere in the query, `GRAPH ?g` other than over one triple pattern as in the first row, `OPTIONAL`, `MINUS`, `SERVICE`, a subquery, a `BIND` before the first pattern, two groups side by side. Every `CONSTRUCT` and `DESCRIBE` | Every solution, then the `LIMIT` |
+| Anything else, such as `GROUP BY`, aggregates, `ORDER BY`, `HAVING`, `VALUES` anywhere in the query, `GRAPH ?g` other than over one triple pattern as in the second row, `OPTIONAL`, `MINUS`, `SERVICE`, a subquery, a `BIND` before the first pattern, two groups side by side. Every `CONSTRUCT` and `DESCRIBE` | Every solution, then the `LIMIT` |
 
-A subquery with its own `LIMIT` follows the same rules. When a query has fewer rows than its `LIMIT` (few distinct values under `DISTINCT`, a `FILTER` that keeps few rows, an `ASK` that answers false), the rounds go to the end of the triples: two to three times the work of one reading, the same memory at its highest. The risk is the time limit.
+A subquery with its own `LIMIT` follows the same rules. When a query has fewer rows than its `LIMIT` (few distinct values under `DISTINCT` outside the shape of the first row, a `FILTER` that keeps few rows, an `ASK` that answers false), the rounds go to the end of the triples: two to three times the work of one reading, the same memory at its highest. The risk is the time limit.
 
 ### Word search
 

@@ -1,6 +1,6 @@
 # Tool: Sparklis, the direct superclass ("image") of each class shown, for the class hierarchy
 # Shape: OPTIONAL over rdfs:subClassOf with two FILTER NOT EXISTS, after a VALUES of the classes shown
-# What this version does: asks the OPTIONAL, one triple pattern, with each class shown, and judges its filters on the merged solution
+# What the native engine does: asks the OPTIONAL, one triple pattern, with each class shown, and judges its filters on the merged solution
 # Test: engine_refused_shapes_test::test_sparklis_class_images_read_the_classes_shown_alone
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 PREFIX skos: <http://www.w3.org/2004/02/skos/core#>

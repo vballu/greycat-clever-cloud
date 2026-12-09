@@ -37,7 +37,7 @@ A run limited by `--step` or `--from` that passes returns exit code 3 and says `
 On a failure, the script prints the command to run the step again, the failure lines and the end of the output.
 The log of each step, and `summary.txt`, stay in the folder printed at the start (`VERIFY_LOGS_DIR` sets it).
 
-Prerequisites are checked before any step, and the message says what to install: Rust with `cargo-nextest`, `rustfmt` and `clippy`, then `uv`, `curl`, `gitleaks`, `tofu`, and GreyCat in each program folder. The full tier also needs the W3C suites (`extensions/sparql/w3c-conformance/fetch_suites.sh`).
+Prerequisites are checked before any step, and the message says what to install: Rust with `cargo-nextest`, `rustfmt` and `clippy`, then `uv`, `curl`, `gitleaks`, `tofu`, and GreyCat in each program folder. The full tier also needs the W3C suites (`extensions/sparql/w3c-conformance/fetch_suites.sh`). The `tools` step needs the tags of the repository (`git fetch --tags`): the store test builds the program of the previous release from its tag (`extensions/sparql/tools/test_integration_store_of_version_1_2.py`).
 `VERIFY_PROCESSES` sets the processes of the parallel suites (8 by default, 1 for series): lower it when timing tests fail on a busy machine.
 
 ### Groups of steps

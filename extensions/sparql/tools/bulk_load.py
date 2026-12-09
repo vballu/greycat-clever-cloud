@@ -26,8 +26,8 @@ The object sets (the distinct resource objects of each predicate, bulk_api::bulk
 after the other passes, by default when the manifest counts them (a set sorted with them), or with LOAD_OBJECTS=1, which
 stops the loader if it does not; LOAD_OBJECTS=0 leaves them out. On a graph that is already loaded, only this pass runs.
 With RELOAD_OBJECTS=1, the sets are emptied then reloaded from objects.gz, unless their reload is under way: the sets
-left stale by removals one by one are made again. Left in place, it empties and reloads them at every launch, a pass
-of a few minutes on DBpedia.
+left stale by removals one by one are made again. Left in place, it empties and reloads them at every launch, and each
+emptying leaves the former sets in the store as dead space.
 
 Nothing is emptied or declared complete without a check, and the checks cover content, not counts:
 1. the manifest carries the fingerprint of the content of each sorted file. The loader recomputes it on the file it
@@ -414,8 +414,9 @@ def final_message(seconds, compared, skipped, words, edited=False):
 
 def stamp_of(manifest):
     """The stamp that binds a graph to its sorted set: computed from the content fingerprint of its addresses, values
-    and links (bulk_sort.data_of), and from nothing else. Two sorts of the same data give the same stamp. An index
-    rebuilt with another number of lines (SORT_INDEXES_ONLY, SORT_WORDS_ONLY) does not change it.
+    and links (bulk_sort.data_of), and from nothing else. Two sorts of the same data give the same stamp. An index or
+    the object sets rebuilt with another number of lines (SORT_INDEXES_ONLY, SORT_WORDS_ONLY, SORT_OBJECTS_ONLY) do not
+    change it.
     A manifest that does not carry these fingerprints cannot be used: `need_digests` stops it first."""
     return int(hashlib.sha256(manifest["fingerprint"].encode()).hexdigest()[:15], 16)
 

@@ -57,15 +57,18 @@ GreyCat holds the graph during a load and refuses every other write, a second lo
 
 ### Object sets on a graph already loaded
 
-A graph loaded before the object sets existed, or loaded with `LOAD_OBJECTS=0`, answers `SELECT DISTINCT ?o WHERE { ?s <p> ?o }` by reading every triple of the predicate (see [data-model.md](data-model.md#object-sets)). To give it its sets:
+A graph loaded in bulk by version 1.2.0 or earlier, or loaded with `LOAD_OBJECTS=0`, answers `SELECT DISTINCT ?o WHERE { ?s <p> ?o }` by reading every triple of the predicate (see [data-model.md](data-model.md#object-sets)). Take a backup ([Backup and restore](#backup-and-restore)) before the upgrade that brings the sets, not after. To give such a graph its sets:
 
-1. Read `edited` in `load_api::stats` for the graph. If it is `true`, the graph received or lost triples one by one since its sorted set, which no longer says what it holds: the pass is refused. The graph must first be proved against a sorted set of what it holds now (`bulk_api::bulk_adopt`, run by `bulk_load` on that sorted set). The proof compares terms number by number, so it passes only when the edits brought no new term; otherwise load the new sort into a new graph.
-2. Take a backup ([Backup and restore](#backup-and-restore)) before upgrading. Going back to version 1.1 works on the same store: it reads and writes it and drops the sets, and this version, opened again, answers from the triples. The sets are then lost until the next pass.
-3. Run the `bulk_sort` task with `SORT_OBJECTS_ONLY=1` on the sorted set of the graph: it writes `objects.gz` and prints how many distinct objects the predicates have.
-4. Run `bulk_load` with `LOAD_OBJECTS=1`: only this pass runs. The graph is closed to one-by-one writes for the pass, queries go on and read the triples until it ends.
-5. Run `verify`: it compares the sets of the predicates of its sample with the triples.
+1. Read `edited` in `load_api::stats` for the graph. If it is `true`, the graph received or lost triples one by one since its sorted set, which then does not say what it holds: the pass is refused. The graph must first be proved against a sorted set of what it holds now (`bulk_api::bulk_adopt`, run by `bulk_load` on that sorted set). The proof compares terms number by number, so it passes only when the edits brought no new term and left no term without a triple (a resource whose last triple was removed); otherwise load the new sort into a new graph.
+2. Run the `bulk_sort` task with `SORT_OBJECTS_ONLY=1` on the sorted set of the graph: it writes `objects.gz` and prints how many distinct objects the predicates have.
+3. Run `bulk_load` with `LOAD_OBJECTS=1`: only this pass runs. The graph is closed to one-by-one writes for the pass, queries go on and read the triples until it ends.
+4. Run `verify`: it compares the sets of the predicates of its sample with the triples.
 
-A set left `stale` by removals is made again by `RELOAD_OBJECTS=1`, on a graph whose `edited` is `false`.
+A graph written one by one, never loaded in bulk, is bound to no sorted set and cannot take the pass: it gets sets once cleared (`CLEAR`) and written again, or copied into a new graph.
+
+A set left `stale` by removals is made again by `RELOAD_OBJECTS=1`, which is refused while `edited` is `true`: a removal one by one sets it. The graph is then proved first as in step 1; when the removal left a term without a triple, the proof fails, and only a new graph loaded from the new sort gets its sets back.
+
+Going back to version 1.2.0 (whose store is that of 1.1.0) means deploying it on the same store: it reads and writes the store, and drops the sets of every graph. Opened again by this version, every graph answers from its triples, and a graph loaded in bulk gets its sets back by steps 1, 3 and 4, with step 2 first when its sorted set has no `objects.gz`.
 
 ## Exit codes of `verify`
 

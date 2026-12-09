@@ -379,7 +379,8 @@ def gz_digest(path):
 def data_of(digests):
     """The fingerprint of a dataset, from those of its addresses, values and links.
     Two sorts of the same data give the same one; two sets with the same counts and different contents do not.
-    The indexes are not part of it: rebuilt (SORT_INDEXES_ONLY, SORT_WORDS_ONLY), they leave the dataset as it is."""
+    The indexes and the object sets are not part of it: rebuilt (SORT_INDEXES_ONLY, SORT_WORDS_ONLY, SORT_OBJECTS_ONLY),
+    they leave the dataset as it is."""
     return hashlib.sha256(" ".join(digests[name] for name in DATA_FILES).encode()).hexdigest()[:32]
 
 

@@ -49,7 +49,7 @@ Removals do not clean the indexes. An entry that no longer matches is a "ghost".
 
 ### Object sets
 
-Each graph also keeps, for each predicate, the set of its distinct resource objects, up to 4,096 of them (`Graph::OBJECTS_MAX`). `SELECT DISTINCT ?o WHERE { ?s <p> ?o }` is answered from the set, without reading the triples of the predicate: the first query of many tools on an unknown endpoint, `SELECT DISTINCT ?t WHERE { ?s a ?t }`, reads a few thousand nodes instead of every type triple. Only the native engine reads the sets, on the bridge route `/greycat/sparql`: on `/sparql`, the embedded Oxigraph reads every triple as before.
+Each graph also keeps, for each predicate, the set of its distinct resource objects, up to 4,096 of them (`Graph::OBJECTS_MAX`). `SELECT DISTINCT ?o WHERE { ?s <p> ?o }` is answered from the set, without reading the triples of the predicate: the first query of many tools on an unknown endpoint, `SELECT DISTINCT ?t WHERE { ?s a ?t }`, reads a few thousand nodes instead of every type triple. Only the native engine reads the sets, on the bridge route `/greycat/sparql`: on `/sparql`, the embedded Oxigraph reads every triple of the predicate.
 
 A set is exact or not used, never a ghost:
 
@@ -75,10 +75,11 @@ On a graph edited every day, sets go stale one after the other: they help on gra
 |---|---|
 | Created or cleared by this version, written one by one | From its creation, kept by every write |
 | Loaded in bulk | From the pass of object sets, then kept by every write |
-| Stored by version 1.1 | None, whatever is written to it, until the pass; it answers from its triples |
-| Edited since its sorted set (`edited` in `load_api::stats`) | The pass is refused until the graph is proved against a sorted set of what it holds now (`bulk_api::bulk_adopt`). The proof compares terms number by number: it passes when the edits brought no new term; otherwise the new sort is loaded into a new graph ([operations.md](operations.md#object-sets-on-a-graph-already-loaded)) |
+| Written one by one and stored by version 1.2.0 or earlier | None, whatever is written to it: it answers from its triples. Bound to no sorted set, it cannot take the pass: it gets sets only once cleared (`CLEAR`) and written again, or copied into a new graph |
+| Loaded in bulk by version 1.2.0 or earlier | None until the pass, which needs its sorted set |
+| Edited since its sorted set (`edited` in `load_api::stats`) | The pass is refused until the graph is proved against a sorted set of what it holds now (`bulk_api::bulk_adopt`). The proof compares terms number by number: it passes when the edits brought no new term and left no term without a triple; otherwise the new sort is loaded into a new graph ([operations.md](operations.md#object-sets-on-a-graph-already-loaded)) |
 
-Version 1.1 opens a store that holds sets, reads it and writes to it, and drops the sets. Opened again by this version, every graph keeps none and answers from its triples: the sets are lost, and come back by the pass, for a graph that is not edited.
+Version 1.2.0 (whose store is that of 1.1.0) opens a store that holds sets, reads it and writes to it, and drops the sets of every graph, those it does not write to included. Opened again by this version, every graph keeps none and answers from its triples; each gets its sets back as a graph stored by version 1.2.0 does, in the table above: by the pass for a graph loaded in bulk.
 
 <details>
 <summary>The IRI dictionary and its hashes</summary>

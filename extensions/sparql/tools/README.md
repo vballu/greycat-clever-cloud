@@ -44,7 +44,7 @@ To add triples to an existing graph, use `load_triples.py`: it sends batches of 
 | `SORT_WORDS_ONLY=1`, then `LOAD_WORDS=1` | Builds then loads the word index of a loaded graph |
 | `NO_WORD_INDEX=1` | Tells `verify.py` the graph has no word index on purpose |
 | `SORT_OBJECTS_ONLY=1`, then `LOAD_OBJECTS=1` | Builds then loads the object sets of a loaded graph (a full sort builds `objects.gz`, and the loader loads it by default) |
-| `RELOAD_OBJECTS=1` | Empties the object sets and loads them again, for sets left stale by removals |
+| `RELOAD_OBJECTS=1` | Empties the object sets and loads them again, for sets left stale by removals; refused while the graph is `edited`, which a removal one by one sets: the graph is proved first ([operations.md](../docs/operations.md#object-sets-on-a-graph-already-loaded)) |
 | `SORT_INDEXES_ONLY=1` | Rebuilds only the two index files |
 | `SORT_DICTIONARY_ONLY=1` | Rebuilds only the dictionary file |
 

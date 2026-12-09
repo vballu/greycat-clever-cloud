@@ -46,7 +46,8 @@ type GraphStats {
     /// text values written and not yet listed in the word index by the background indexing
     words_waiting: int;
     /// true when every predicate of the graph has its set of distinct resource objects, kept by the writes
-    /// (`Graph.objects`): false on a graph of version 1, and on a graph loaded in bulk without its pass of object sets
+    /// (`Graph.objects`): false on a graph stored by version 1.2.0 or earlier, and on a graph loaded in bulk without its
+    /// pass of object sets
     objects_indexed: bool;
     /// subjects an index still lists although they no longer match, since a triple was removed
     ghosts: int;
