@@ -5224,7 +5224,7 @@ abstract type SpEngine {
     /// its triples is not needed. Null for any other query, and inside EXISTS, or when values come in.
     static fn objects_asked(q: SpQuery, input: Array<Map<String, String>>, ctx: SpContext): String? {
         var projection = q.projection;
-        if (q.form != "select" || !q.distinct || q.grouped || q.order.size() > 0 || q.having.size() > 0 || q.values != null || projection == null
+        if (q.form != "select" || !q.distinct || q.grouped || q.order.size() > 0 || q.values != null || projection == null
             || projection.size() != 1 || projection[0].expr != null || ctx.outer != null || input.size() != 1 || input[0].size() != 0) {
             return null;
         }
