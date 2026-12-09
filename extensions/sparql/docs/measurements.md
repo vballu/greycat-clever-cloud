@@ -145,6 +145,8 @@ Counts by construction and from the tests (`object_sets_test.gcl`); durations an
 |---|---|
 | Writes to the sets of one predicate, over the life of a graph | 4,097 at most: the set with its first object, 4,095 more objects, then one change of state |
 | Work a triple adds to a write | One lookup of the set of its predicate, and of its object in an `exact` set |
+| Write cost, worst case, indicative | +8 to +14 per cent while new objects enter exact sets, the first 4,096 of each predicate; no measurable change once a set is full, given up, or for literals. Two micro-benchmarks on a loaded workstation (40,000 and 160,000 triples), commit not included: to be measured in writes per second on a deployment |
+| Sort of the object sets | One more reading of `values.gz` and `links.gz`, 4,097 objects held per predicate at most: on French DBpedia, about 15 to 20 minutes and up to several GB for tens of thousands of predicates with resource objects only, both estimates |
 | `SELECT DISTINCT ?t WHERE { ?s a ?t }`, 200 subjects of 3 types, every read counted | 3 list elements read: the set, not the 200 type triples |
 | The same over 2,000 subjects, ceiling of 20 solutions a step | Answers from the set; read from the triples, refused |
 | Size of a set | One reference per object (4,096 at most), and a node holding its state |

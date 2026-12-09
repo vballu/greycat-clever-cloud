@@ -442,9 +442,11 @@ def verified(path, name, manifest):
 
 
 def made_of(manifest):
-    """How the two reloadable indexes were built, according to the manifest: the computation of the value index key,
-    and the word splitting (0 for a manifest without words.gz)."""
-    return {"value_keys": int(manifest["value_key"]), "words": int(manifest.get("word_split", 0))}
+    """How the reloadable indexes were built, according to the manifest: the computation of the value index key, the
+    word splitting (0 for a manifest without words.gz), and the ceiling of the object sets (0 without objects.gz),
+    which GreyCat compares with its own when the count of the pass is announced."""
+    return {"value_keys": int(manifest["value_key"]), "words": int(manifest.get("word_split", 0)),
+            "objects": int(manifest.get("objects_max", 0))}
 
 
 def _to_reset(held, wanted, finished, made, wanted_made, what):

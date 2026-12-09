@@ -772,8 +772,23 @@ fn bulk_objects_finish(graph: String, stamp: int): bool {
     }
     Bulk::unedited(g, graph);
     Bulk::complete(g, graph, "objects", g.triples > 0);
-    if (g.objects == null) {
-        g.objects = nodeIndex<node<Resource>, node<ObjectSet>> {};
+    var made = g.bulk_progress?.get("made_objects");
+    if (made != null && made != Graph::OBJECTS_MAX) {
+        throw "the object sets of graph ${graph} were sorted with a ceiling of ${made} objects, GreyCat keeps ${Graph::OBJECTS_MAX}: sort them again (SORT_OBJECTS_ONLY=1), then load them again (RELOAD_OBJECTS=1)";
+    }
+    var sets = g.objects;
+    if (sets == null) {
+        sets = nodeIndex<node<Resource>, node<ObjectSet>> {};
+        g.objects = sets;
+    }
+    // Every predicate the graph uses needs its set: once complete, a predicate without one would get, at its next
+    // write, a set naming that object alone, said exact. A predicate left only by a triple added then removed is
+    // still listed here, and refuses the pass too: rare, and on the safe side.
+    // bounded: one entry per predicate of the graph, read once
+    for (p, _ in g.predicate_index!!) {
+        if (sets.get(p) == null) {
+            throw "the object sets of graph ${graph} name no set for the predicate ${p.resolve().term()}: objects.gz does not cover the graph, sort it again (SORT_OBJECTS_ONLY=1)";
+        }
     }
     g.objects_done = true;
     return true;
@@ -1169,6 +1184,11 @@ fn bulk_adopt(graph: String, terms: int, values: int, links: int, incoming: int,
         if (progress.get("objects") != null) {
             progress.set("objects", 0);
         }
+    } else if (progress.get("objects") != null) {
+        // complete sets, kept by the writes, are the graph's whatever its sorted set: the count of the former pass says
+        // nothing of the new set, and is not compared with its manifest
+        progress.remove("objects");
+        Bulk::forget(g, "objects");
     }
     progress.remove("adopt_sort");
     progress.set("sort", stamp);
@@ -1204,6 +1224,14 @@ fn bulk_expect(graph: String, stamp: int, pass: String, lines: int, made: int): 
     }
     if (pass == "words") {
         empty = Bulk::done(g, "words") == 0 && (g.words_done != true || g.next_seq!! == 0);
+    }
+    if (pass == "objects") {
+        // `made`: the ceiling objects.gz was sorted with (`objects_max` of the manifest). Another ceiling than GreyCat's
+        // would give sets it gives up, or leave out sets it keeps: refused before any slice
+        if (made != 0 && made != Graph::OBJECTS_MAX) {
+            throw "objects.gz was sorted with a ceiling of ${made} objects, GreyCat keeps ${Graph::OBJECTS_MAX}: sort the object sets again (SORT_OBJECTS_ONLY=1)";
+        }
+        empty = Bulk::done(g, "objects") == 0 && g.objects_done != true;
     }
     if (empty && made != 0) {
         progress.set("made_${pass}", made);

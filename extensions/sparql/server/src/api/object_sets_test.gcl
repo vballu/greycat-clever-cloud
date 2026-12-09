@@ -315,6 +315,11 @@ fn test_the_pass_is_refused_on_an_edited_graph_and_made_again_once_emptied() {
     Assert::equals(os_pass(graph, os_nantes_objects(), 0).lines, 5);
     bulk_objects_finish(graph, held_stamp(graph));
     Assert::equals(os_state(graph, "<e:type>"), "exact");
+    // proved against another sorted set: the sets, kept by the writes, stay; the count of the former pass is not
+    // compared with the new manifest
+    bound_elsewhere(graph);
+    Assert::isTrue(stats(graph)!!.objects_indexed);
+    Assert::equals(bulk_progress(graph).counted.index_of("objects"), -1);
     drop_graph(graph);
 }
 
@@ -336,4 +341,118 @@ fn test_a_pass_under_way_starts_again_after_a_proof_and_a_new_load_keeps_no_sets
     bulk_nantes(graph);
     Assert::isFalse(stats(graph)!!.objects_indexed);
     drop_graph(graph);
+}
+
+@test
+fn test_a_triple_added_after_the_last_slice_refuses_the_end_of_the_pass() {
+    var graph = "os_bulk_late";
+    drop_graph(graph);
+    bulk_nantes(graph);
+    bulk_expect(graph, held_stamp(graph), "objects", 5, Graph::OBJECTS_MAX);
+    Assert::equals(os_pass(graph, os_nantes_objects(), 0).lines, 5);
+    // every slice in, then a write one by one before the end: the sets would not name its object
+    ingest(graph, Array<String> {"<e:Lyon> <e:type> <e:Town> ."});
+    Assert::isTrue(os_finish_refused(graph));
+    Assert::isFalse(stats(graph)!!.objects_indexed);
+    Assert::equals(os_values(os_answer("SELECT DISTINCT ?t WHERE { GRAPH <urn:graph:os_bulk_late> { ?s <e:type> ?t } }", os_limits(0)), "t"), ["e:City", "e:Country", "e:Town"]);
+    drop_graph(graph);
+}
+
+@test
+fn test_between_two_slices_a_predicate_cut_in_two_is_read_from_its_triples() {
+    var graph = "os_bulk_cut";
+    drop_graph(graph);
+    bulk_nantes(graph);
+    // the objects of <e:type> (8) come in two slices: after the first one, its set names <e:City> alone
+    Assert::equals(os_pass(graph, Array<String> {"5\t4", "6\t2", "7\t-2", "8\t0"}, 0).lines, 4);
+    Assert::equals(os_values(os_answer("SELECT DISTINCT ?t WHERE { GRAPH <urn:graph:os_bulk_cut> { ?s <e:type> ?t } }", os_limits(0)), "t"), ["e:City", "e:Country"]);
+    Assert::equals(os_pass(graph, Array<String> {"8\t1"}, 4).lines, 1);
+    bulk_objects_finish(graph, held_stamp(graph));
+    Assert::equals(objects_of(graph, "<e:type>")!!.members, ["<e:City>", "<e:Country>"]);
+    drop_graph(graph);
+}
+
+@test
+fn test_the_pass_must_cover_every_predicate_with_the_ceiling_of_greycat() {
+    var graph = "os_bulk_partial";
+    drop_graph(graph);
+    bulk_nantes(graph);
+    // objects.gz sorted with another ceiling: refused before any slice
+    var refused = false;
+    try {
+        bulk_expect(graph, held_stamp(graph), "objects", 5, Graph::OBJECTS_MAX + 1);
+    } catch {
+        refused = true;
+    }
+    Assert::isTrue(refused);
+    // a file without the line of <e:capital> (5): its next write would make it a set of one object, said exact
+    Assert::equals(os_pass(graph, Array<String> {"6\t2", "7\t-2", "8\t0", "8\t1"}, 0).lines, 4);
+    Assert::isTrue(os_finish_refused(graph));
+    Assert::isFalse(stats(graph)!!.objects_indexed);
+    drop_graph(graph);
+}
+
+/// One query on a graph that keeps its sets and on the same graph without them, `%G%` standing for the graph: the
+/// values of each variable, sorted, after the query.
+fn os_shape(query: String, graph: String, variables: Array<String>): String {
+    var answer = os_answer(query.replace("%G%", graph), os_limits(0));
+    var out = Buffer {};
+    out.add(query);
+    for (_, v in variables) {
+        out.add(" | ${v}: ${os_values(answer, v)}");
+    }
+    return out.toString();
+}
+
+@test
+fn test_the_shapes_the_set_does_not_answer_read_the_triples() {
+    var kept = "<e:os_shape_set>";
+    var plain = "<e:os_shape_plain>";
+    var lines = Array<String> {};
+    for (var i = 0; i < 100; i++) {
+        lines.add("<e:r${i}> <e:tag> <e:tag${i % 7}> .");
+        lines.add("<e:r${i}> <e:label> \"r ${i}\" .");
+        lines.add("<e:r${i}> <e:self> <e:y${i % 4}> .");
+    }
+    for (var i = 0; i < 3; i++) {
+        lines.add("<e:x${i}> <e:self> <e:x${i}> .");
+    }
+    for (_, g in Array<String> {kept, plain}) {
+        drop_graph(g);
+        ingest(g, lines);
+    }
+    os_unkept(plain);
+    Assert::equals(os_state(kept, "<e:tag>"), "exact");
+    var shapes = Array<String> {
+        // the shape itself, answered from the set on one side, from the triples on the other
+        "SELECT DISTINCT ?o WHERE { GRAPH %G% { ?s <e:tag> ?o } }",
+        // ?s returned, every row asked, ?s counted, ?s bound after, ?s ordering
+        "SELECT DISTINCT ?s WHERE { GRAPH %G% { ?s <e:tag> ?o } }",
+        "SELECT ?o WHERE { GRAPH %G% { ?s <e:tag> ?o } }",
+        "SELECT DISTINCT ?o WHERE { GRAPH %G% { ?s <e:tag> ?o } } GROUP BY ?o HAVING (COUNT(?s) > 14)",
+        "SELECT DISTINCT ?o WHERE { GRAPH %G% { ?s <e:tag> ?o } } GROUP BY ?o",
+        "SELECT DISTINCT ?o WHERE { GRAPH %G% { ?s <e:tag> ?o } } VALUES ?s { <e:r1> }",
+        "SELECT DISTINCT ?o WHERE { GRAPH %G% { ?s <e:tag> ?o } } ORDER BY DESC(?s) LIMIT 3",
+        // one variable twice, a second part in the group
+        "SELECT DISTINCT ?o WHERE { GRAPH %G% { ?o <e:self> ?o } }",
+        "SELECT DISTINCT ?o WHERE { GRAPH %G% { ?s <e:tag> ?o { ?s <e:label> \"r 0\" } } }",
+        // after a subquery that read the set, a UNION branch and a nested group read the same predicate with nothing known
+        "SELECT ?s ?o WHERE { { SELECT DISTINCT ?o WHERE { GRAPH %G% { ?x <e:tag> ?o } } } UNION { GRAPH %G% { ?s <e:tag> ?o } } }",
+        "SELECT ?s ?y WHERE { { SELECT DISTINCT ?o WHERE { GRAPH %G% { ?x <e:tag> ?o } } } { GRAPH %G% { ?s <e:tag> ?y } } }",
+    };
+    for (_, q in shapes) {
+        var variables = Array<String> {"o"};
+        if (q.startsWith("SELECT DISTINCT ?s")) {
+            variables = Array<String> {"s"};
+        } else if (q.startsWith("SELECT ?s ?o")) {
+            variables = Array<String> {"s", "o"};
+        } else if (q.startsWith("SELECT ?s ?y")) {
+            variables = Array<String> {"s", "y"};
+        }
+        var answer = os_shape(q, kept, variables);
+        Assert::isFalse(answer.contains("ERR"));
+        Assert::equals(answer, os_shape(q, plain, variables));
+    }
+    drop_graph(kept);
+    drop_graph(plain);
 }

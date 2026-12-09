@@ -2144,6 +2144,10 @@ type Graph {
 
     /// Notes that `object` is an object of `predicate`, while the graph keeps its sets (`objects_done`): one lookup,
     /// and a write only when the object is new for an `exact` set.
+    /// Two writers: the sets are written only by a write that adds or removes a triple, and every such write also
+    /// writes `guard` (`note_edit`), so two of them that overlap on one graph already end with one refused, whole,
+    /// before and after the sets: these add no new conflict and no field written by every write. The background
+    /// tasks (tidying, word indexing) never write them; a bulk slice or step writes `guard` too (`Bulk::held`).
     fn note_object(predicate: node<Resource>, object: node<Resource>) {
         if (this.objects_done == true) {
             Graph::object_in(this.objects!!, predicate, object);

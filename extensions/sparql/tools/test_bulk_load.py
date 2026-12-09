@@ -1158,7 +1158,8 @@ def test_the_object_sets_come_after_the_load_under_the_stamp_and_are_declared_co
     stamp = bulk_load.stamp_of(MANIFEST_OBJECTS)
     assert gc.args["bulk_api::bulk_objects"] and all(args[-1] == stamp for args in gc.args["bulk_api::bulk_objects"])
     assert gc.args["bulk_api::bulk_objects_finish"] == [["g", stamp]]
-    assert ["g", stamp, "objects", 5, 0] in gc.args["bulk_api::bulk_expect"]
+    # with the ceiling it was sorted with, which GreyCat compares with its own
+    assert ["g", stamp, "objects", 5, bulk_sort.OBJECTS_MAX] in gc.args["bulk_api::bulk_expect"]
     order = [fn for fn in gc.calls if fn in ("bulk_api::bulk_finish", "bulk_api::bulk_objects", "bulk_api::bulk_objects_finish")]
     assert order[0] == "bulk_api::bulk_finish" and order[-1] == "bulk_api::bulk_objects_finish"
     # complete already: nothing is sent again

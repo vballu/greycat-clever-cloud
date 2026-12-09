@@ -49,7 +49,7 @@ Removals do not clean the indexes. An entry that no longer matches is a "ghost".
 
 ### Object sets
 
-Each graph also keeps, for each predicate, the set of its distinct resource objects, up to 4,096 of them (`Graph::OBJECTS_MAX`). `SELECT DISTINCT ?o WHERE { ?s <p> ?o }` is answered from the set, without reading the triples of the predicate: the first query of many tools on an unknown endpoint, `SELECT DISTINCT ?t WHERE { ?s a ?t }`, reads a few thousand nodes instead of every type triple.
+Each graph also keeps, for each predicate, the set of its distinct resource objects, up to 4,096 of them (`Graph::OBJECTS_MAX`). `SELECT DISTINCT ?o WHERE { ?s <p> ?o }` is answered from the set, without reading the triples of the predicate: the first query of many tools on an unknown endpoint, `SELECT DISTINCT ?t WHERE { ?s a ?t }`, reads a few thousand nodes instead of every type triple. Only the native engine reads the sets, on the bridge route `/greycat/sparql`: on `/sparql`, the embedded Oxigraph reads every triple as before.
 
 A set is exact or not used, never a ghost:
 
@@ -69,7 +69,16 @@ A set is exact or not used, never a ghost:
 
 The query must have exactly that shape: `DISTINCT`, `?o` the only variable returned, `?s` used nowhere else, one triple pattern, alone or under `GRAPH` with a graph named, without a path, a filter, a group, an order or `VALUES`. Its LIMIT and OFFSET apply as usual. The rights of a token, `FROM` and the union of the graphs apply as to any read: each graph read answers from its set when it has an exact one, from its triples otherwise.
 
-On a graph edited every day, sets go stale one after the other: they help on graphs loaded in bulk and rarely edited. A graph stored by version 1 keeps no sets, whatever is written to it; it answers from its triples, as before. `load_api::stats` says whether a graph keeps its sets (`objects_indexed`), and `load_api::objects_of(graph, predicate)` gives the state and the objects of one set.
+On a graph edited every day, sets go stale one after the other: they help on graphs loaded in bulk and rarely edited. `load_api::stats` says whether a graph keeps its sets (`objects_indexed`), and `load_api::objects_of(graph, predicate)` gives the state and the objects of one set.
+
+| Graph | Sets |
+|---|---|
+| Created or cleared by this version, written one by one | From its creation, kept by every write |
+| Loaded in bulk | From the pass of object sets, then kept by every write |
+| Stored by version 1.1 | None, whatever is written to it, until the pass; it answers from its triples |
+| Edited since its sorted set (`edited` in `load_api::stats`) | The pass is refused until the graph is proved against a sorted set of what it holds now (`bulk_api::bulk_adopt`). The proof compares terms number by number: it passes when the edits brought no new term; otherwise the new sort is loaded into a new graph ([operations.md](operations.md#object-sets-on-a-graph-already-loaded)) |
+
+Version 1.1 opens a store that holds sets, reads it and writes to it, and drops the sets. Opened again by this version, every graph keeps none and answers from its triples: the sets are lost, and come back by the pass, for a graph that is not edited.
 
 <details>
 <summary>The IRI dictionary and its hashes</summary>

@@ -59,8 +59,8 @@ GreyCat holds the graph during a load and refuses every other write, a second lo
 
 A graph loaded before the object sets existed, or loaded with `LOAD_OBJECTS=0`, answers `SELECT DISTINCT ?o WHERE { ?s <p> ?o }` by reading every triple of the predicate (see [data-model.md](data-model.md#object-sets)). To give it its sets:
 
-1. Read `edited` in `load_api::stats` for the graph. If it is `true`, the graph received or lost triples one by one since its sorted set, which no longer says what it holds: the pass is refused. Only a new sort of what the graph holds, loaded into a new graph, gets its sets.
-2. Take a backup ([Backup and restore](#backup-and-restore)): version 1.1 is not tested on a store that holds object sets, and the way back to it is a restore.
+1. Read `edited` in `load_api::stats` for the graph. If it is `true`, the graph received or lost triples one by one since its sorted set, which no longer says what it holds: the pass is refused. The graph must first be proved against a sorted set of what it holds now (`bulk_api::bulk_adopt`, run by `bulk_load` on that sorted set). The proof compares terms number by number, so it passes only when the edits brought no new term; otherwise load the new sort into a new graph.
+2. Take a backup ([Backup and restore](#backup-and-restore)) before upgrading. Going back to version 1.1 works on the same store: it reads and writes it and drops the sets, and this version, opened again, answers from the triples. The sets are then lost until the next pass.
 3. Run the `bulk_sort` task with `SORT_OBJECTS_ONLY=1` on the sorted set of the graph: it writes `objects.gz` and prints how many distinct objects the predicates have.
 4. Run `bulk_load` with `LOAD_OBJECTS=1`: only this pass runs. The graph is closed to one-by-one writes for the pass, queries go on and read the triples until it ends.
 5. Run `verify`: it compares the sets of the predicates of its sample with the triples.
@@ -311,7 +311,7 @@ In these situations the triple store carries on instead of failing. Each one is 
 | 503 on writes, `bridge_writes_refused_total` rising | Long writes hold the write lock | Find the account in the log; withdraw its write right. |
 | 429 on graph creation for every client | One account used up the shared creation rate | Find it in the log (`account`, status 429). |
 | Word search finds nothing | Graph loaded without `LOAD_WORDS=1` | Reload with `LOAD_WORDS=1`. |
-| `SELECT DISTINCT ?t WHERE { ?s a ?t }` refused for its size | The graph keeps no object set for the predicate, or the set is `overflow`, `mixed` or `stale` (`load_api::objects_of`) | [Object sets on a graph already loaded](#object-sets-on-a-graph-already-loaded); a set beyond 4,096 objects is never kept. |
+| `SELECT DISTINCT ?t WHERE { ?s a ?t }` refused for its size on `/greycat/sparql` | The graph keeps no object set for the predicate, or the set is `overflow`, `mixed` or `stale` (`load_api::objects_of`) | [Object sets on a graph already loaded](#object-sets-on-a-graph-already-loaded); a set beyond 4,096 objects is never kept. On `/sparql`, the embedded Oxigraph reads the sets of no graph: send the query to `/greycat/sparql`. |
 | First queries after a restart take seconds | Cold cache | `GC_WARM_UP=1`, with a query list from real usage. |
 | `restore refused: the database … is not empty` | A restart with the restore settings | Remove `GC_MAINTENANCE` and `GC_RESTORE_URL`. |
 

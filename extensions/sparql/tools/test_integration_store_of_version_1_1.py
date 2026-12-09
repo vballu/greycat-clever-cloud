@@ -3,6 +3,8 @@
 Version 1.1.0 stores no object sets (`Graph.objects`, the distinct resource objects of each predicate): its graphs keep
 none after the upgrade, nothing is run to open them, a query of the distinct objects of a predicate reads their triples,
 and their writes add no set. A graph created since keeps its sets, and keeps them across a restart.
+The way back: version 1.1.0 opens a store that holds sets, reads it and writes to it, and drops the sets. Opened again by
+this version, every graph keeps none and answers from its triples, the triples 1.1.0 wrote included.
 
 The program of version 1.1.0 is taken from the tag `v1.1.0` of this repository (`git archive`): its sources and its
 project, with the GreyCat program and libraries of this checkout, the same GreyCat version (8.4.666 in both
@@ -73,7 +75,7 @@ def lines(prefix, count, types):
 
 
 class TestAStoreOfVersion11:
-    @pytest.mark.timeout(600)  # three GreyCat starts on one storage, the first one building the program of v1.1.0
+    @pytest.mark.timeout(900)  # five GreyCat starts on one storage, two of them building the program of v1.1.0
     def test_a_store_of_version_1_1_opens_unchanged_and_answers_without_object_sets(self, tmp_path_factory):
         folder = tmp_path_factory.mktemp("store_1_1")
         old, new = "<urn:e:old>", "<urn:e:new>"
@@ -120,5 +122,28 @@ class TestAStoreOfVersion11:
             found = verify.by_objects(sample, new, lambda g, p: gc.call("load_api::objects_of", [g, p], 600),
                                       lambda g, s, p, o: gc.call("sparql_api::match", [g, s, p, o, 0, 1], 600))
             assert found == (30, [], 0)
+        finally:
+            running.close()
+        # back to 1.1.0 on the same storage: it opens it, reads the graph that held sets, writes to it
+        shutil.rmtree(folder / "server")
+        shutil.rmtree(folder / "old")
+        program_of(TAG, folder)
+        running, gc = started(tmp_path_factory, folder)
+        try:
+            assert "objects_indexed" not in gc.call("load_api::stats", [new])
+            assert types_of(gc, new) == ["urn:e:T0", "urn:e:T1"]
+            gc.call("load_api::ingest", [new, [f"<urn:e:z> {TYPE} <urn:e:T8> ."]])
+            assert types_of(gc, new) == ["urn:e:T0", "urn:e:T1", "urn:e:T8"]
+        finally:
+            running.close()
+        # and up again: the sets are gone, every graph answers from its triples, and its writes keep none
+        shutil.rmtree(folder / "server")
+        running, gc = started(tmp_path_factory, folder)
+        try:
+            for graph in (old, new):
+                assert gc.call("load_api::stats", [graph])["objects_indexed"] is False, graph
+                assert gc.call("load_api::objects_of", [graph, TYPE])["state"] == "unkept", graph
+            assert types_of(gc, new) == ["urn:e:T0", "urn:e:T1", "urn:e:T8"]
+            assert types_of(gc, old) == [*before, "urn:e:T9"]
         finally:
             running.close()
