@@ -18,7 +18,9 @@ A version title is `Version <major>`, then the release date for later releases o
 
 Newest first.
 
-## Next version
+## Version 1, 9 December 2026, second release
+
+Tag `v1.3.0`.
 
 - Added: each graph keeps, for each predicate, the set of its distinct resource objects, up to 4,096 ([data-model.md](data-model.md#object-sets)). On `/greycat/sparql`, `SELECT DISTINCT ?o WHERE { ?s <p> ?o }`, such as `SELECT DISTINCT ?t WHERE { ?s a ?t }`, answers from it with or without `LIMIT`, instead of reading every triple of the predicate; `/sparql` (embedded Oxigraph) reads the triples. A set stops answering, and the query reads the triples again, beyond 4,096 objects, once the predicate has a literal object, and from the first removal one by one of a triple of the predicate: in a graph loaded in bulk until the sets are loaded again, in a graph written one by one until `CLEAR`. Each triple added to a graph that keeps sets costs one more lookup. A graph created or cleared from now on keeps its sets from the start; a graph loaded in bulk gets them by a pass of the loader, refused on a graph that received or lost triples one by one since its sorted set until it is proved against a sort of what it holds now ([operations.md](operations.md#object-sets-on-a-graph-already-loaded)). `verify.py` compares the sets with the triples; `load_api::stats` gives `objects_indexed`, `load_api::objects_of` a set.
 - Changed: every full sort of `bulk_sort` also builds the object sets (`objects.gz`), one more reading of the values and the links (171 s on French DBpedia, [measurements.md](measurements.md#object-sets)); `SORT_OBJECTS_ONLY=1` builds them alone for a sorted set made before. `bulk_load` loads them by default when the sorted set has them (`LOAD_OBJECTS=0` leaves them out, `RELOAD_OBJECTS=1` empties and reloads them), and stops on a graph edited one by one since its sorted set while the sets of the graph are not complete: relaunching it on such a graph then needs `LOAD_OBJECTS=0`. The tools of this version need the GreyCat program of this version: upgrade both together.
