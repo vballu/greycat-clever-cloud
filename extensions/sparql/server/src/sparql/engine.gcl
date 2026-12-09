@@ -589,13 +589,14 @@ type SpLimits {
 }
 
 /// The cut of a query read in rounds (`SpEngine::rounds`): how many triples its first pattern that reads triples is
-/// asked for, over all the solutions it extends, whether a reading stopped before the end of its matches, and whether
-/// a pattern read whole came before the one cut (a path, a word search).
+/// asked for, over all the solutions it extends, whether a reading stopped before the end of its matches, whether a
+/// path came before the one cut, and whether a word search came first, which gives the cut up.
 @volatile
 type SpFirstRead {
     wanted: int;
     cut: bool;
     prefixed: bool;
+    whole: bool;
 }
 
 /// What the engine works out about a pattern before it evaluates it (`SpEngine::shape`), once per pattern: whether it
@@ -4089,13 +4090,20 @@ abstract type SpEngine {
             // The first pattern that reads triples under a cut (`rounds`) is read as far as asked, counted over the whole
             // step: each solution it extends reads what is left of the count, and the step stops once the count is
             // reached or a reading stopped before the end of its matches. The rows of the step are then the first ones
-            // of the whole step, in order. The patterns before it (paths, word search) and after it are read whole: a
-            // later pattern is read for each solution it extends, and a cut there would stop each one at its first
-            // triples, which would only make more rounds.
-            var capped = first != null && path == null && (t.p.variable || t.p.value != Words::PREDICATE);
-            if (first != null && !capped) {
-                // a path or a word search read whole under the cut is read again whole in each round (`rounds`), also
-                // when it is all of a UNION branch read before the one cut
+            // of the whole step, in order. The patterns before it (paths) and after it are read whole: a later pattern is
+            // read for each solution it extends, and a cut there would stop each one at its first triples, which would
+            // only make more rounds.
+            if (first != null && path == null && !t.p.variable && t.p.value == Words::PREDICATE) {
+                // A word search read under the cut gives it up: the query is read whole, in one reading, as 1.1.0 reads
+                // it. Read again for a second round, the search costs more than the cut saves: the French labels of the
+                // resources matching two words, LIMIT 20, took half as long again on French DBpedia.
+                first!!.whole = true;
+            }
+            var cutting = first != null && !first!!.whole;
+            var capped = cutting && path == null;
+            if (cutting && path != null) {
+                // a path read whole under the cut is read again whole in each round (`rounds`), also when it is all of a
+                // UNION branch read before the one cut
                 first!!.prefixed = true;
             }
             var taken = 0;
@@ -5256,16 +5264,18 @@ abstract type SpEngine {
     /// query has fewer rows than its LIMIT, the rounds go to the end of the matches: two to three times the work of
     /// one reading of all of them, the same memory at its highest. The risk is the time limit.
     ///
-    /// A path or a word search read before the pattern cut, in its group or in a UNION branch before it, would be read
-    /// whole again in each round: with a word search of 40,000 subjects first, five to seven times the work of one whole
-    /// reading. After a first round that falls short, such a query is read once more without a cut, the last round.
+    /// A path read before the pattern cut, in its group or in a UNION branch before it, would be read whole again in each
+    /// round: after a first round that falls short, such a query is read once more without a cut, the last round. A word
+    /// search read before it gives the cut up: one reading, whole (`bgp_raw`). Read again in each round, a word search
+    /// of 40,000 subjects cost five to seven times one whole reading, and even a single second round slows the search
+    /// of a few labels by half.
     static fn rounds(q: SpQuery, input: Array<Map<String, String>>, ctx: SpContext): Array<Map<String, String>> {
         var limits = ctx.limits;
         var live = limits.live;
         var made = limits.made;
         var read_made = limits.read_made;
         var limit = q.limit!!;
-        var first = SpFirstRead { wanted: q.offset + limit, cut: false, prefixed: false };
+        var first = SpFirstRead { wanted: q.offset + limit, cut: false, prefixed: false, whole: false };
         var given: SpFirstRead? = first;
         var rows = Array<Map<String, String>> {};
         var more = true;
