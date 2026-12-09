@@ -38,7 +38,7 @@ fn os_answer(query: String, limits: SpLimits): String {
 /// The values of one variable in a SPARQL JSON answer, sorted; `ERR` and the refusal when it was refused.
 fn os_values(json: String, variable: String): Array<String> {
     if (json.startsWith("ERR")) {
-        return [json];
+        return Array<String> {json};
     }
     var out = Array<String> {};
     var key = "\"${variable}\":{";
@@ -80,12 +80,12 @@ fn test_the_writes_keep_the_distinct_objects_of_each_predicate() {
     Assert::equals(objects_of(graph, "<e:next>")!!.members.size(), 30);
     // a predicate with a literal object is given up, whichever comes first
     Assert::equals(os_state(graph, "<e:label>"), "mixed");
-    ingest(graph, ["<e:a> <e:both> \"x\" .", "<e:a> <e:both> <e:b> .", "<e:a> <e:then> <e:b> .", "<e:a> <e:then> \"x\" ."]);
+    ingest(graph, Array<String> {"<e:a> <e:both> \"x\" .", "<e:a> <e:both> <e:b> .", "<e:a> <e:then> <e:b> .", "<e:a> <e:then> \"x\" ."});
     Assert::equals(os_state(graph, "<e:both>"), "mixed");
     Assert::equals(os_state(graph, "<e:then>"), "mixed");
     Assert::equals(objects_of(graph, "<e:then>")!!.members, Array<String> {});
     // a triple stored again adds nothing; a new object is added; a predicate without a triple has no set
-    ingest(graph, ["<e:r0> ${os_type()} <e:T0> .", "<e:x> ${os_type()} <e:T9> ."]);
+    ingest(graph, Array<String> {"<e:r0> ${os_type()} <e:T0> .", "<e:x> ${os_type()} <e:T9> ."});
     Assert::equals(objects_of(graph, os_type())!!.members, ["<e:T0>", "<e:T1>", "<e:T2>", "<e:T9>"]);
     Assert::equals(os_state(graph, "<e:never>"), "absent");
     Assert::isNull(objects_of("<e:os_no_such_graph>", os_type()));
@@ -103,7 +103,7 @@ fn test_beyond_the_ceiling_a_set_is_given_up_for_good() {
     ingest(graph, lines);
     Assert::equals(os_state(graph, "<e:many>"), "exact");
     Assert::equals(objects_of(graph, "<e:many>")!!.members.size(), Graph::OBJECTS_MAX);
-    ingest(graph, ["<e:s2> <e:many> <e:one_more> ."]);
+    ingest(graph, Array<String> {"<e:s2> <e:many> <e:one_more> ."});
     Assert::equals(os_state(graph, "<e:many>"), "overflow");
     Assert::equals(objects_of(graph, "<e:many>")!!.members, Array<String> {});
     // the query reads the triples: every object, the last one included
@@ -116,15 +116,15 @@ fn test_beyond_the_ceiling_a_set_is_given_up_for_good() {
 fn test_a_removal_makes_the_set_stale_and_the_query_reads_the_triples() {
     var graph = "<e:os_removal>";
     os_graph(graph, 30, 3);
-    var removed = remove_triples(graph, ["<e:r2> ${os_type()} <e:T2> ."]);
+    var removed = remove_triples(graph, Array<String> {"<e:r2> ${os_type()} <e:T2> ."});
     Assert::equals(removed.removed, 1);
     Assert::equals(os_state(graph, os_type()), "stale");
     // <e:T2> is still the type of <e:r5>: the answer comes from the triples, and says so
-    Assert::equals(os_values(os_answer("SELECT DISTINCT ?t WHERE { ?s a ?t }", os_limits(0)), "t"), ["e:T0", "e:T1", "e:T2"]);
+    Assert::equals(os_values(os_answer("SELECT DISTINCT ?t WHERE { GRAPH ${graph} { ?s a ?t } }", os_limits(0)), "t"), ["e:T0", "e:T1", "e:T2"]);
     // a set left stale is not written again, a new object included
-    ingest(graph, ["<e:y> ${os_type()} <e:T7> ."]);
+    ingest(graph, Array<String> {"<e:y> ${os_type()} <e:T7> ."});
     Assert::equals(os_state(graph, os_type()), "stale");
-    Assert::equals(os_values(os_answer("SELECT DISTINCT ?t WHERE { ?s a ?t }", os_limits(0)), "t"), ["e:T0", "e:T1", "e:T2", "e:T7"]);
+    Assert::equals(os_values(os_answer("SELECT DISTINCT ?t WHERE { GRAPH ${graph} { ?s a ?t } }", os_limits(0)), "t"), ["e:T0", "e:T1", "e:T2", "e:T7"]);
     // several triples of a large subject removed together (`Graph.remove_group`): the same
     var wide = Array<String> {};
     for (var i = 0; i < SubjectCache::MIN + 6; i++) {
@@ -132,13 +132,13 @@ fn test_a_removal_makes_the_set_stale_and_the_query_reads_the_triples() {
     }
     ingest(graph, wide);
     Assert::equals(os_state(graph, "<e:wide>"), "exact");
-    apply(["remove"], [graph], ["<e:big> <e:wide> <e:w0> .\n<e:big> <e:wide> <e:w1> ."]);
+    apply(Array<String> {"remove"}, Array<String> {graph}, Array<String> {"<e:big> <e:wide> <e:w0> .\n<e:big> <e:wide> <e:w1> ."});
     Assert::equals(os_state(graph, "<e:wide>"), "stale");
     // emptied, the graph keeps its sets again from nothing
     clear_graph(graph);
     Assert::isTrue(stats(graph)!!.objects_indexed);
     Assert::equals(os_state(graph, os_type()), "absent");
-    ingest(graph, ["<e:z> ${os_type()} <e:T0> ."]);
+    ingest(graph, Array<String> {"<e:z> ${os_type()} <e:T0> ."});
     Assert::equals(objects_of(graph, os_type())!!.members, ["<e:T0>"]);
     drop_graph(graph);
 }
@@ -184,7 +184,7 @@ fn test_the_rights_of_a_token_and_the_graphs_read_are_kept() {
     var old = "<e:os_old>";
     os_graph(kept, 20, 2);
     drop_graph(old);
-    ingest(old, ["<e:q0> ${os_type()} <e:Old> .", "<e:q1> ${os_type()} <e:T0> ."]);
+    ingest(old, Array<String> {"<e:q0> ${os_type()} <e:Old> .", "<e:q1> ${os_type()} <e:T0> ."});
     os_unkept(old);
     var query = "SELECT DISTINCT ?t WHERE { ?s a ?t }";
     // the union of the graphs: one answers from its set, the other from its triples
@@ -194,17 +194,17 @@ fn test_the_rights_of_a_token_and_the_graphs_read_are_kept() {
     Assert::equals(os_values(os_answer("SELECT DISTINCT ?t FROM ${old} WHERE { ?s a ?t }", os_limits(0)), "t"), ["e:Old", "e:T0"]);
     // a graph the token closes is not read, from its set or its triples
     var closed = os_limits(0);
-    closed.rights = SpRights::of(null, ["e:os_kept"], null, null, false);
+    closed.rights = SpRights::of(null, Array<String> {"e:os_kept"}, null, null, false);
     Assert::equals(os_values(os_answer(query, closed), "t"), ["e:Old", "e:T0"]);
     var only = os_limits(0);
-    only.rights = SpRights::of(["e:os_kept"], null, null, null, false);
+    only.rights = SpRights::of(Array<String> {"e:os_kept"}, null, null, null, false);
     Assert::equals(os_values(os_answer(query, only), "t"), ["e:T0", "e:T1"]);
     // a hidden predicate gives nothing, its set included
     var hidden = os_limits(0);
-    hidden.rights = SpRights::of(null, null, null, [os_type()], false);
+    hidden.rights = SpRights::of(null, null, null, Array<String> {os_type()}, false);
     Assert::equals(os_values(os_answer(query, hidden), "t"), Array<String> {});
     var visible = os_limits(0);
-    visible.rights = SpRights::of(null, null, ["<e:next>"], null, false);
+    visible.rights = SpRights::of(null, null, Array<String> {"<e:next>"}, null, false);
     Assert::equals(os_values(os_answer(query, visible), "t"), Array<String> {});
     drop_graph(kept);
     drop_graph(old);
@@ -217,17 +217,17 @@ fn test_a_graph_without_sets_answers_from_its_triples_and_its_writes_keep_none()
     os_unkept(graph);
     Assert::isFalse(stats(graph)!!.objects_indexed);
     Assert::equals(os_state(graph, os_type()), "unkept");
-    ingest(graph, ["<e:w> ${os_type()} <e:T5> ."]);
-    remove_triples(graph, ["<e:r1> ${os_type()} <e:T1> ."]);
+    ingest(graph, Array<String> {"<e:w> ${os_type()} <e:T5> ."});
+    remove_triples(graph, Array<String> {"<e:r1> ${os_type()} <e:T1> ."});
     Assert::isNull(Graph::by_name(graph)!!.resolve().objects);
-    Assert::equals(os_values(os_answer("SELECT DISTINCT ?t WHERE { ?s a ?t }", os_limits(0)), "t"), ["e:T0", "e:T1", "e:T2", "e:T5"]);
+    Assert::equals(os_values(os_answer("SELECT DISTINCT ?t WHERE { GRAPH ${graph} { ?s a ?t } }", os_limits(0)), "t"), ["e:T0", "e:T1", "e:T2", "e:T5"]);
     drop_graph(graph);
 }
 
 /// The objects file of the Nantes example (bulk_api_test.gcl), as bulk_sort.py writes it: <e:capital> (5) and
 /// <e:country> (6) and <e:type> (8) by their objects, <e:label> (7) with a literal object.
 fn os_nantes_objects(): Array<String> {
-    return ["5\t4", "6\t2", "7\t-2", "8\t0", "8\t1"];
+    return Array<String> {"5\t4", "6\t2", "7\t-2", "8\t0", "8\t1"};
 }
 
 fn os_pass(graph: String, lines: Array<String>, before: int): BulkResult {
@@ -266,11 +266,11 @@ fn test_the_pass_of_a_loaded_graph_gives_its_sets() {
     Assert::equals(os_state(graph, "<e:type>"), "unkept");
     bulk_expect(graph, held_stamp(graph), "objects", 5, 0);
     var all = os_nantes_objects();
-    Assert::equals(os_pass(graph, [all[0], all[1], all[2]], 0).lines, 3);
+    Assert::equals(os_pass(graph, Array<String> {all[0], all[1], all[2]}, 0).lines, 3);
     // a slice sent twice, or out of its place, is refused
-    Assert::isTrue(os_refused(graph, [all[0], all[1], all[2]], 0));
+    Assert::isTrue(os_refused(graph, Array<String> {all[0], all[1], all[2]}, 0));
     Assert::isTrue(os_finish_refused(graph));
-    Assert::equals(os_pass(graph, [all[3], all[4]], 3).lines, 2);
+    Assert::equals(os_pass(graph, Array<String> {all[3], all[4]}, 3).lines, 2);
     Assert::equals(bulk_progress(graph).objects, 5);
     Assert::isFalse(bulk_progress(graph).objects_finished);
     bulk_objects_finish(graph, held_stamp(graph));
@@ -282,7 +282,7 @@ fn test_the_pass_of_a_loaded_graph_gives_its_sets() {
     // complete: the pass takes no more slices until the sets are emptied
     Assert::isTrue(os_refused(graph, all, 5));
     // the writes keep them from now on
-    ingest(graph, ["<e:Lyon> <e:type> <e:Town> ."]);
+    ingest(graph, Array<String> {"<e:Lyon> <e:type> <e:Town> ."});
     Assert::equals(objects_of(graph, "<e:type>")!!.members, ["<e:City>", "<e:Country>", "<e:Town>"]);
     // four type triples, three types: under a ceiling of three, only the set answers
     Assert::isTrue(os_answer("SELECT DISTINCT ?t WHERE { GRAPH <urn:graph:os_bulk> { ?s <e:type> ?t FILTER (BOUND(?s)) } }", os_limits(3)).startsWith("ERR"));
@@ -296,16 +296,16 @@ fn test_the_pass_is_refused_on_an_edited_graph_and_made_again_once_emptied() {
     drop_graph(graph);
     bulk_nantes(graph);
     // a triple added one by one before the pass: the sorted files no longer say what the graph holds
-    ingest(graph, ["<e:Lyon> <e:type> <e:Town> ."]);
+    ingest(graph, Array<String> {"<e:Lyon> <e:type> <e:Town> ."});
     Assert::isTrue(os_refused(graph, os_nantes_objects(), 0));
     Assert::isTrue(os_finish_refused(graph));
     // taken out again, the graph is its sorted files once more
-    remove_triples(graph, ["<e:Lyon> <e:type> <e:Town> ."]);
+    remove_triples(graph, Array<String> {"<e:Lyon> <e:type> <e:Town> ."});
     Assert::equals(os_pass(graph, os_nantes_objects(), 0).lines, 5);
     bulk_objects_finish(graph, held_stamp(graph));
     // a removal leaves the set stale; emptied, the sets are loaded again from the sorted files
-    remove_triples(graph, ["<e:Paris> <e:type> <e:City> ."]);
-    ingest(graph, ["<e:Paris> <e:type> <e:City> ."]);
+    remove_triples(graph, Array<String> {"<e:Paris> <e:type> <e:City> ."});
+    ingest(graph, Array<String> {"<e:Paris> <e:type> <e:City> ."});
     Assert::equals(os_state(graph, "<e:type>"), "stale");
     bulk_reset_objects(graph, held_stamp(graph));
     Assert::isFalse(stats(graph)!!.objects_indexed);
@@ -324,7 +324,7 @@ fn test_a_pass_under_way_starts_again_after_a_proof_and_a_new_load_keeps_no_sets
     drop_graph(graph);
     bulk_nantes(graph);
     bulk_expect(graph, held_stamp(graph), "objects", 5, 0);
-    os_pass(graph, ["5\t4", "6\t2"], 0);
+    os_pass(graph, Array<String> {"5\t4", "6\t2"}, 0);
     // bound to another sorted set of the same data: numbered otherwise, the pass under way is thrown away
     bound_elsewhere(graph);
     Assert::equals(bulk_progress(graph).objects, 0);
