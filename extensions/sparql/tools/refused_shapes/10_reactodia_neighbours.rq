@@ -2,7 +2,7 @@
 # Cause: LIMIT with DISTINCT (C3) over a UNION, as 09
 # 1.1.0: refused in its test (a step of 2,000 solutions for a ceiling of 400); the demo sends two plain patterns with a LIMIT
 # After the fix: answers, reading the links as far as 100 distinct rows
-# Test: engine_refused_shapes_test::test_neighbours_of_a_hub_read_as_far_as_the_limit, on the branch fix/engine-limit-rounds, not merged yet
+# Test: engine_refused_shapes_test::test_neighbours_of_a_hub_read_as_far_as_the_limit
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 PREFIX owl: <http://www.w3.org/2002/07/owl#>
