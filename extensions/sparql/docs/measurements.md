@@ -156,6 +156,7 @@ Counts by construction and from the tests (`object_sets_test.gcl`), then the sor
 | Predicates | 1,859 with an exact set, 131 beyond 4,096 objects, 25,289 with a literal object |
 | Pass of the object sets (`bulk_load`, `LOAD_OBJECTS=1`) | One slice of 321,747 lines in 110 s; the graph closed to one-by-one writes for about 111 s, queries served meanwhile |
 | `rdf:type` | An exact set of 757 types |
+| `verify` after the pass, on an L instance of the automation application | Exit code 0, no difference over 343,136,799 triples, about 1 h 46 min in all, 12 min of it reading the 361 million source triples again. Not checked: 9,347 incoming links (objects with too many links), 2,368 values, 2 values of the word index, and 41,875 sample triples of the object sets (beyond 100 predicates) |
 
 ## Storage taken by writes
 
