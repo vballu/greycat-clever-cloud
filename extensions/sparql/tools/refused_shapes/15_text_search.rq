@@ -1,0 +1,24 @@
+# Tool: Zazuko Graph Explorer 2.1.0 and Reactodia 0.35.2, OWL and RDFS fullTextSearch.queryPattern (regex on labels)
+# Cause: inherently large: a regular expression over every label of the graph, no index can serve it
+# 1.1.0: not tested: a regex over every label [inference: refused on DBpedia]; the demo searches the word index of GreyCat
+# After the fix: accepted refusal: use the word index (urn:greycat:words)
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+
+        SELECT ?inst ?class ?label ?blankType
+        WHERE {
+            {
+                SELECT DISTINCT ?inst ?score WHERE {
+                    OPTIONAL {?inst rdfs:label|skos:prefLabel ?search1}
+        FILTER regex(COALESCE(str(?search1), str(?extractedLabel)), "nantes", "i")
+        BIND(0 as ?score)
+                }
+                ORDER BY DESC(?score)
+                LIMIT 100 OFFSET 0
+            }
+            OPTIONAL {?inst rdf:type ?foundClass}
+                BIND (coalesce(?foundClass, owl:Thing) as ?class)
+                OPTIONAL {?inst rdfs:label|skos:prefLabel ?label}
+        } ORDER BY DESC(?score)

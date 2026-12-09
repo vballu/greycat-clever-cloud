@@ -1,0 +1,12 @@
+# Tool: Sparklis, commit 8a2f573 (lexicon.ml, sparql_lexicon), labels of the entities shown, as the demo sets them (skos:prefLabel then rdfs:label; fr, en, no language)
+# Cause: OPTIONAL whose body holds a UNION of patterns with a BIND, and a FILTER: evaluated alone over every label of the graph, then joined (C1, OPTIONAL gate; BIND is not accepted by joins_only either)
+# 1.1.0: refused on the demo (limit exceeded, 269 MB for 256 MiB); refused in its test (a step of 400 solutions for a ceiling of 20)
+# After the fix: answers, reading the labels of the listed entities only
+# Test: engine_refused_shapes_test::test_sparklis_labels_of_a_few_resources_are_read_for_them_alone
+SELECT ?u ?l ?p
+WHERE { VALUES ?u { <http://dbpedia.org/resource/Nantes> <http://eurovoc.europa.eu/1000> }
+OPTIONAL { { ?u <http://www.w3.org/2004/02/skos/core#prefLabel> ?l .
+  BIND (<http://www.w3.org/2004/02/skos/core#prefLabel> AS ?p) }
+UNION { ?u <http://www.w3.org/2000/01/rdf-schema#label> ?l .
+        BIND (<http://www.w3.org/2000/01/rdf-schema#label> AS ?p) }
+FILTER ( COALESCE(lang(?l), "") IN ("fr", "en", "") ) } }

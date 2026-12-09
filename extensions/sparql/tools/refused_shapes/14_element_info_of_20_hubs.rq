@@ -1,0 +1,26 @@
+# Tool: Reactodia 0.35.2 element query (04) with 20 hubs at once, its default chunk
+# Cause: inherently large: the triples of 20 hubs read whole, even when each is read with its own binding
+# 1.1.0: not tested: the demo notes that 20 DBpedia hubs at once exceed the read guard, 7 do not, and asks 8 at a time
+# After the fix: accepted refusal while the triples of the hubs exceed the budget; the fix makes the reading proportional to these 20 hubs, not to the graph
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+
+CONSTRUCT {
+    ?inst <urn:reactodia:sparql:type> ?class .
+    ?inst <urn:reactodia:sparql:label> ?label .
+    ?inst ?propType ?propValue.
+} WHERE {
+    VALUES (?inst) { ( <http://dbpedia.org/resource/Paris> ) ( <http://dbpedia.org/resource/France> ) ( <http://dbpedia.org/resource/Europe> ) ( <http://dbpedia.org/resource/London> ) ( <http://dbpedia.org/resource/Germany> ) ( <http://dbpedia.org/resource/Italy> ) ( <http://dbpedia.org/resource/Spain> ) ( <http://dbpedia.org/resource/Berlin> ) ( <http://dbpedia.org/resource/Rome> ) ( <http://dbpedia.org/resource/Madrid> ) ( <http://dbpedia.org/resource/United_States> ) ( <http://dbpedia.org/resource/Canada> ) ( <http://dbpedia.org/resource/Japan> ) ( <http://dbpedia.org/resource/China> ) ( <http://dbpedia.org/resource/India> ) ( <http://dbpedia.org/resource/Brazil> ) ( <http://dbpedia.org/resource/Russia> ) ( <http://dbpedia.org/resource/Africa> ) ( <http://dbpedia.org/resource/Asia> ) ( <http://dbpedia.org/resource/Lyon> )}
+    OPTIONAL { ?inst a ?class }
+    OPTIONAL {
+        ?inst rdfs:label|skos:prefLabel ?label
+        FILTER(!isLiteral(?label) || lang(?label) = "" || lang(?label) = "fr" || lang(?label) = "en")
+    }
+    OPTIONAL {
+        { ?inst ?propType ?propValue }
+        FILTER (isLiteral(?propValue))
+        FILTER(!isLiteral(?propValue) || lang(?propValue) = "" || lang(?propValue) = "fr" || lang(?propValue) = "en")
+    }
+}

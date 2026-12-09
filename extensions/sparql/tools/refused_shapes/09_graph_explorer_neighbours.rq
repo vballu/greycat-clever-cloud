@@ -1,0 +1,24 @@
+# Tool: Zazuko Graph Explorer 2.1.0, createFilterQuery from a resource, every link type, both directions
+# Cause: LIMIT with DISTINCT (C3), over a UNION whose branches have a BIND and a FILTER: every incoming link of the hub is read before the cut
+# 1.1.0: refused in its test (a step of 2,000 solutions for a ceiling of 400); the demo reads the incoming links in a subquery that only matches, LIMIT 1000
+# After the fix: answers, reading the links as far as 100 distinct rows
+# Test: engine_refused_shapes_test::test_neighbours_of_a_hub_read_as_far_as_the_limit
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+
+        SELECT ?inst ?class ?label ?blankType ?link ?direction
+        WHERE {
+            {
+                SELECT DISTINCT ?inst ?link ?direction WHERE {
+                    { <http://dbpedia.org/resource/Paris> ?link ?inst BIND("out" as ?direction)  FILTER(isIri(?inst)) }
+UNION
+{ ?inst ?link <http://dbpedia.org/resource/Paris> BIND("in" as ?direction)  FILTER(isIri(?inst)) }
+                }
+                LIMIT 100 OFFSET 0
+            }
+            OPTIONAL {?inst rdf:type ?foundClass}
+                BIND (coalesce(?foundClass, owl:Thing) as ?class)
+                OPTIONAL {?inst rdfs:label|skos:prefLabel ?label}
+        }

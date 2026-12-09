@@ -1,0 +1,201 @@
+// The answers of the queries whose evaluation order a planner may change: a part asked with what is already bound
+// instead of evaluated alone, VALUES joined first, a reading cut at a LIMIT counted after DISTINCT. Each answer is the
+// one SPARQL gives, whatever the order: these tests pass on 1.1.0 and must still pass after such a change.
+
+/// The graph of the traps, `<e:trap>`. Three resources with a number `<e:v>`: `<e:a>` (1, with the numbers 2 and 0 by
+/// `<e:w>` and the name "A"), `<e:b>` (5, with 3), `<e:c>` (2, none). Two nicknames, "A" of `<e:p>` and "B" of `<e:q>`.
+/// Blank nodes: `<e:a>` has two, of values "x" and "y", `<e:b>` one without a value.
+fn trap_graph() {
+    drop_graph("<e:trap>");
+    var typed = "^^<http://www.w3.org/2001/XMLSchema#integer>";
+    ingest("<e:trap>", [
+        "<e:a> <e:v> \"1\"${typed} .", "<e:a> <e:w> \"2\"${typed} .", "<e:a> <e:w> \"0\"${typed} .", "<e:a> <e:name> \"A\" .",
+        "<e:b> <e:v> \"5\"${typed} .", "<e:b> <e:w> \"3\"${typed} .", "<e:c> <e:v> \"2\"${typed} .",
+        "<e:p> <e:nick> \"A\" .", "<e:q> <e:nick> \"B\" .",
+        "<e:a> <e:has> _:b1 .", "_:b1 <e:val> \"x\" .", "<e:a> <e:has> _:b2 .", "_:b2 <e:val> \"y\" .", "<e:b> <e:has> _:b3 .",
+    ]);
+}
+
+/// The values of one variable in the answer of a query over every graph, in order, each as written in JSON. Limits
+/// set here, not read from the environment: no ceiling of solutions, 256 MiB, reads not counted.
+fn trap_column(query: String, variable: String): Array<String> {
+    var limits = SpLimits::of(60, 0);
+    limits.made_max = 268435456;
+    limits.read_share = 0;
+    var json = SpEngine::json_within(query, true, null, null, limits);
+    var out = Array<String> {};
+    var key = "\"${variable}\":{";
+    var i = json.indexOfStringFrom(key, json.indexOfString("\"bindings\""));
+    // bounded: each turn moves past the binding found
+    while (i >= 0) {
+        var value = json.indexOfStringFrom("\"value\":\"", i) + 9;
+        out.add(json.slice(value, json.indexOfFrom('"', value)));
+        i = json.indexOfStringFrom(key, value);
+    }
+    return out;
+}
+
+fn trap_sorted(values: Array<String>): Array<String> {
+    values.sort(SortOrder::asc);
+    return values;
+}
+
+/// `count` values of `all` from `from` on, fewer at its end.
+fn trap_slice(all: Array<String>, from: int, count: int): Array<String> {
+    var out = Array<String> {};
+    for (var i = from; i < all.size() && i < from + count; i++) {
+        out.add(all[i]);
+    }
+    return out;
+}
+
+@test
+fn test_a_filter_reads_an_outer_variable_in_an_optional_only() {
+    trap_graph();
+    // the FILTER of an OPTIONAL sees both sides: `<e:a>` keeps 2 (> 1) and drops 0, `<e:b>` keeps nothing (3 < 5)
+    for (_, query in [
+        "SELECT ?x ?y WHERE { ?x <e:v> ?v OPTIONAL { ?x <e:w> ?y FILTER(?y > ?v) } } ORDER BY ?x ?y",
+        "SELECT ?x ?y WHERE { ?x <e:v> ?v OPTIONAL { { ?x <e:w> ?y } FILTER(?y > ?v) } } ORDER BY ?x ?y",
+        "SELECT ?x ?y WHERE { ?x <e:v> ?v OPTIONAL { GRAPH <e:trap> { ?x <e:w> ?y } FILTER(?y > ?v) } } ORDER BY ?x ?y",
+    ]) {
+        Assert::equals(trap_column(query, "x"), ["e:a", "e:b", "e:c"]);
+        Assert::equals(trap_column(query, "y"), ["2"]);
+    }
+    // in a nested group or a GRAPH, the outer variable is not in scope: the FILTER fails on every solution
+    Assert::equals(trap_column("SELECT ?x ?y WHERE { ?x <e:v> ?v { ?x <e:w> ?y FILTER(?y > ?v) } }", "x"), Array<String> {});
+    Assert::equals(trap_column("SELECT ?x ?y WHERE { ?x <e:v> ?v GRAPH <e:trap> { ?x <e:w> ?y FILTER(?y > ?v) } }", "x"), Array<String> {});
+    Assert::equals(trap_column("SELECT ?x ?y WHERE { ?x <e:v> ?v { ?x <e:w> ?y FILTER(?y > 0) } } ORDER BY ?x ?y", "y"), ["2", "3"]);
+    drop_graph("<e:trap>");
+}
+
+@test
+fn test_a_variable_left_unbound_joins_with_every_value() {
+    trap_graph();
+    // `<e:a>` has the name "A": one nickname; `<e:b>` and `<e:c>` have none: both nicknames
+    var query = "SELECT ?x ?n ?z WHERE { ?x <e:v> ?v OPTIONAL { ?x <e:name> ?n } { ?z <e:nick> ?n } } ORDER BY ?x ?z";
+    Assert::equals(trap_column(query, "x"), ["e:a", "e:b", "e:b", "e:c", "e:c"]);
+    Assert::equals(trap_column(query, "z"), ["e:p", "e:p", "e:q", "e:p", "e:q"]);
+    Assert::equals(trap_column(query, "n"), ["A", "A", "B", "A", "B"]);
+    // UNDEF in VALUES, inside the group or after it
+    var typed = "^^<http://www.w3.org/2001/XMLSchema#integer>";
+    for (_, asked in [
+        "SELECT ?x ?y WHERE { VALUES (?x ?y) { (<e:a> UNDEF) (UNDEF \"3\"${typed}) } ?x <e:w> ?y } ORDER BY ?x ?y",
+        "SELECT ?x ?y WHERE { ?x <e:w> ?y } ORDER BY ?x ?y VALUES (?x ?y) { (<e:a> UNDEF) (UNDEF \"3\"${typed}) }",
+    ]) {
+        Assert::equals(trap_column(asked, "x"), ["e:a", "e:a", "e:b"]);
+        Assert::equals(trap_column(asked, "y"), ["0", "2", "3"]);
+    }
+    drop_graph("<e:trap>");
+}
+
+@test
+fn test_blank_nodes_join_like_variables_and_values() {
+    trap_graph();
+    Assert::equals(trap_column("SELECT ?x ?v WHERE { VALUES ?x { <e:a> <e:b> } OPTIONAL { ?x <e:has> _:n . _:n <e:val> ?v } } ORDER BY ?x ?v", "x"), ["e:a", "e:a", "e:b"]);
+    Assert::equals(trap_column("SELECT ?x ?v WHERE { VALUES ?x { <e:a> <e:b> } OPTIONAL { ?x <e:has> _:n . _:n <e:val> ?v } } ORDER BY ?x ?v", "v"), ["x", "y"]);
+    Assert::equals(trap_column("SELECT ?x WHERE { ?x <e:has> [ <e:val> \"y\" ] }", "x"), ["e:a"]);
+    // a blank node of the data, bound outside, then read inside a nested group, an OPTIONAL and a GRAPH
+    for (_, query in [
+        "SELECT ?x ?v WHERE { ?x <e:has> ?n { ?n <e:val> ?v } } ORDER BY ?v",
+        "SELECT ?x ?v WHERE { ?x <e:has> ?n OPTIONAL { ?n <e:val> ?v FILTER(?v != \"z\") } FILTER(BOUND(?v)) } ORDER BY ?v",
+        "SELECT ?x ?v WHERE { ?x <e:has> ?n GRAPH <e:trap> { ?n <e:val> ?v } } ORDER BY ?v",
+    ]) {
+        Assert::equals(trap_column(query, "x"), ["e:a", "e:a"]);
+        Assert::equals(trap_column(query, "v"), ["x", "y"]);
+    }
+    Assert::equals(trap_column("SELECT (COUNT(DISTINCT ?n) AS ?k) WHERE { ?x <e:has> ?n }", "k"), ["3"]);
+    drop_graph("<e:trap>");
+}
+
+@test
+fn test_minus_removes_only_what_shares_a_variable() {
+    trap_graph();
+    var three = "\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    Assert::equals(trap_column("SELECT ?x WHERE { VALUES ?x { <e:a> <e:b> <e:c> } MINUS { ?x <e:w> ${three} } } ORDER BY ?x", "x"), ["e:a", "e:c"]);
+    // no variable shared: nothing removed
+    Assert::equals(trap_column("SELECT ?x WHERE { VALUES ?x { <e:a> <e:b> <e:c> } MINUS { ?y <e:w> ${three} } } ORDER BY ?x", "x"), ["e:a", "e:b", "e:c"]);
+    // the outer ?v is not in scope in MINUS: its FILTER fails, nothing removed
+    Assert::equals(trap_column("SELECT ?x WHERE { ?x <e:v> ?v MINUS { ?x <e:w> ?w FILTER(?w > ?v) } } ORDER BY ?x", "x"), ["e:a", "e:b", "e:c"]);
+    Assert::equals(trap_column("SELECT ?x WHERE { ?x <e:v> ?v MINUS { ?x <e:w> ?w FILTER(?w > 1) } } ORDER BY ?x", "x"), ["e:c"]);
+    drop_graph("<e:trap>");
+}
+
+@test
+fn test_a_union_branch_without_the_variable_keeps_its_solutions() {
+    trap_graph();
+    // the second branch does not name ?x: each of its solutions joins with <e:a>
+    for (_, query in [
+        "SELECT ?x ?y WHERE { VALUES ?x { <e:a> } { ?x <e:w> ?y } UNION { ?z <e:v> ?y } } ORDER BY ?y",
+        "SELECT ?x ?y WHERE { { ?x <e:w> ?y } UNION { ?z <e:v> ?y } } ORDER BY ?y VALUES ?x { <e:a> }",
+    ]) {
+        Assert::equals(trap_column(query, "x"), ["e:a", "e:a", "e:a", "e:a", "e:a"]);
+        Assert::equals(trap_column(query, "y"), ["0", "1", "2", "2", "5"]);
+    }
+    Assert::equals(trap_column("SELECT ?y WHERE { VALUES ?x { <e:c> } { ?x <e:w> ?y } UNION { ?x <e:v> ?y } }", "y"), ["2"]);
+    drop_graph("<e:trap>");
+}
+
+@test
+fn test_values_of_ten_thousand_rows() {
+    drop_graph("<e:keys>");
+    var lines = Array<String> {};
+    for (var i = 0; i < 10000; i = i + 100) {
+        lines.add("<e:k${i}> <e:n> \"n${i}\" .");
+    }
+    ingest("<e:keys>", lines);
+    var keys = Buffer {};
+    for (var i = 0; i < 10000; i++) {
+        keys.add(" <e:k${i}>");
+    }
+    var listed = keys.toString();
+    var expected = Array<String> {};
+    for (var i = 0; i < 10000; i = i + 100) {
+        expected.add("n${i}");
+    }
+    expected.sort(SortOrder::asc);
+    Assert::equals(trap_sorted(trap_column("SELECT ?x ?n WHERE { VALUES ?x {${listed} } ?x <e:n> ?n }", "n")), expected);
+    Assert::equals(trap_sorted(trap_column("SELECT ?x ?n WHERE { ?x <e:n> ?n } VALUES ?x {${listed} }", "n")), expected);
+    var optional = "SELECT ?x ?n WHERE { VALUES ?x {${listed} } OPTIONAL { ?x <e:n> ?n } }";
+    Assert::equals(trap_column(optional, "x").size(), 10000);
+    Assert::equals(trap_sorted(trap_column(optional, "n")), expected);
+    drop_graph("<e:keys>");
+}
+
+@test
+fn test_distinct_under_offset_and_limit() {
+    drop_graph("<e:tags>");
+    var lines = Array<String> {};
+    for (var i = 0; i < 70; i++) {
+        lines.add("<e:s${i}> <e:tag> <e:t${i % 7}> .");
+        lines.add("<e:s${i}> <e:kind> <e:K> .");
+        var name = "x";
+        // bounded: four letters at most
+        while (name.size() < i % 4 + 1) {
+            name = "${name}x";
+        }
+        lines.add("<e:s${i}> <e:name> \"${name}\" .");
+    }
+    ingest("<e:tags>", lines);
+    var all = trap_column("SELECT DISTINCT ?t WHERE { ?s <e:tag> ?t }", "t");
+    Assert::equals(trap_sorted(trap_column("SELECT DISTINCT ?t WHERE { ?s <e:tag> ?t }", "t")), ["e:t0", "e:t1", "e:t2", "e:t3", "e:t4", "e:t5", "e:t6"]);
+    // DISTINCT with OFFSET: the slice of the whole distinct answer
+    Assert::equals(trap_column("SELECT DISTINCT ?t WHERE { ?s <e:tag> ?t } OFFSET 2 LIMIT 3", "t"), trap_slice(all, 2, 3));
+    Assert::equals(trap_column("SELECT DISTINCT ?t WHERE { ?s <e:tag> ?t } OFFSET 5 LIMIT 10", "t"), trap_slice(all, 5, 10));
+    Assert::equals(trap_column("SELECT DISTINCT ?t WHERE { ?s <e:tag> ?t } OFFSET 7 LIMIT 3", "t"), Array<String> {});
+    Assert::equals(trap_column("SELECT DISTINCT ?t WHERE { ?s <e:tag> ?t } ORDER BY ?t OFFSET 2 LIMIT 3", "t"), ["e:t2", "e:t3", "e:t4"]);
+    var joined = trap_column("SELECT DISTINCT ?t WHERE { ?s <e:kind> <e:K> . ?s <e:tag> ?t }", "t");
+    Assert::equals(joined.size(), 7);
+    Assert::equals(trap_column("SELECT DISTINCT ?t WHERE { ?s <e:kind> <e:K> . ?s <e:tag> ?t } OFFSET 1 LIMIT 2", "t"), trap_slice(joined, 1, 2));
+    // DISTINCT over a projected expression: four lengths over 70 names
+    var lengths = trap_column("SELECT DISTINCT (STRLEN(?n) AS ?len) WHERE { ?s <e:name> ?n }", "len");
+    Assert::equals(trap_sorted(trap_column("SELECT DISTINCT (STRLEN(?n) AS ?len) WHERE { ?s <e:name> ?n }", "len")), ["1", "2", "3", "4"]);
+    Assert::equals(trap_column("SELECT DISTINCT (STRLEN(?n) AS ?len) WHERE { ?s <e:name> ?n } LIMIT 2", "len"), trap_slice(lengths, 0, 2));
+    Assert::equals(trap_column("SELECT DISTINCT (STRLEN(?n) AS ?len) WHERE { ?s <e:name> ?n } OFFSET 1 LIMIT 2", "len"), trap_slice(lengths, 1, 2));
+    Assert::equals(trap_column("SELECT DISTINCT (STRLEN(?n) AS ?len) WHERE { ?s <e:kind> <e:K> . ?s <e:name> ?n } ORDER BY ?len", "len"), ["1", "2", "3", "4"]);
+    // fewer distinct values than the LIMIT: all of them
+    Assert::equals(trap_column("SELECT DISTINCT ?t WHERE { ?s <e:tag> ?t } LIMIT 10", "t"), all);
+    Assert::equals(trap_column("SELECT DISTINCT ?t WHERE { ?s <e:tag> ?t } OFFSET 3 LIMIT 10", "t"), trap_slice(all, 3, 10));
+    Assert::equals(trap_column("SELECT DISTINCT ?t WHERE { ?s <e:kind> <e:K> . ?s <e:tag> ?t } LIMIT 100", "t"), joined);
+    Assert::equals(trap_column("SELECT DISTINCT (STRLEN(?n) AS ?len) WHERE { ?s <e:name> ?n } LIMIT 5", "len"), lengths);
+    drop_graph("<e:tags>");
+}

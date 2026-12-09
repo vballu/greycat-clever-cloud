@@ -1,0 +1,23 @@
+# Tool: Reactodia 0.35.2 and Zazuko Graph Explorer 2.1.0, OWL and RDFS linkTypesStatisticsQuery, one link type
+# Cause: aggregate: COUNT reads every link of the type before the LIMIT 101 cuts its one row
+# 1.1.0: not tested: a COUNT reads every row [inference: refused on a DBpedia hub]; the demo counts in a subquery cut at 101, shown as 100+
+# After the fix: accepted refusal on a hub: a COUNT needs every row
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+
+        SELECT ?link ?outCount ?inCount
+        WHERE {
+            {
+                SELECT (<http://dbpedia.org/ontology/birthPlace> as ?link) (count(?outObject) as ?outCount) WHERE {
+                    <http://dbpedia.org/resource/Paris> <http://dbpedia.org/ontology/birthPlace> ?outObject
+                    FILTER IsIri(?outObject)
+                } LIMIT 101
+            } {
+                SELECT (<http://dbpedia.org/ontology/birthPlace> as ?link) (count(?inObject) as ?inCount) WHERE {
+                    ?inObject <http://dbpedia.org/ontology/birthPlace> <http://dbpedia.org/resource/Paris>
+                    FILTER IsIri(?inObject)
+                } LIMIT 101
+            }
+        }

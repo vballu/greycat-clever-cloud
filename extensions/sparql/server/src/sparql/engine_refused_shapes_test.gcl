@@ -1,0 +1,335 @@
+// The queries of the free SPARQL tools that the engine of version 1.1.0 refuses on a large graph, as these tools
+// send them (Sparklis at commit 8a2f573, Zazuko Graph Explorer 2.1.0, Reactodia 0.35.2), and the answers wanted
+// once the engine passes what is already bound to the parts of a query and cuts its reading at the LIMIT.
+//
+// THESE TESTS FAIL ON 1.1.0, on purpose: each one asserts the answer of its query under a step of a few solutions,
+// which 1.1.0 refuses ("limit exceeded"). The fixes of the engine turn them green. The texts of the queries, for a
+// replay on a deployment, are in extensions/sparql/tools/refused_shapes.
+//
+// Each test first checks the answer under no ceiling (the reference), then a rewritten query that 1.1.0 already
+// answers under the small ceiling (the ceiling is not too small), then the query itself under that ceiling.
+
+/// The graph of the shapes, `<e:shapes>`: `n` resources `<e:r{i}>`, each of a type `<e:T{i % 3}>`, with a French
+/// label, a German one when `i` is odd, an English `skos:prefLabel` when `i` is a multiple of 5, a note, a thumbnail
+/// `<e:img{i}>` when `i` is a multiple of 4, a link to `<e:hub>`, to the next resource and to a tag `<e:tag{i % 50}>`.
+/// `<e:hub>` has an English label and links to the first three resources. Tidied: the incoming links are written on
+/// their objects, as after a bulk load.
+fn shapes_graph(n: int) {
+    drop_graph("<e:shapes>");
+    var lines = Array<String> {"<e:hub> <http://www.w3.org/2000/01/rdf-schema#label> \"hub\"@en ."};
+    for (var i = 0; i < 3; i++) {
+        lines.add("<e:hub> <e:out> <e:r${i}> .");
+    }
+    for (var i = 0; i < n; i++) {
+        var r = "<e:r${i}>";
+        lines.add("${r} <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <e:T${i % 3}> .");
+        lines.add("${r} <http://www.w3.org/2000/01/rdf-schema#label> \"r ${i}\"@fr .");
+        if (i % 2 == 1) {
+            lines.add("${r} <http://www.w3.org/2000/01/rdf-schema#label> \"r ${i}\"@de .");
+        }
+        if (i % 5 == 0) {
+            lines.add("${r} <http://www.w3.org/2004/02/skos/core#prefLabel> \"R${i}\"@en .");
+        }
+        lines.add("${r} <e:note> \"note ${i}\" .");
+        if (i % 4 == 0) {
+            lines.add("${r} <e:thumb> <e:img${i}> .");
+        }
+        lines.add("${r} <e:near> <e:hub> .");
+        lines.add("${r} <e:next> <e:r${i + 1}> .");
+        lines.add("${r} <e:tag> <e:tag${i % 50}> .");
+    }
+    ingest("<e:shapes>", lines);
+    // bounded: one district tidied at each turn, until none waits
+    var written = tidy("<e:shapes>");
+    while (written > 0) {
+        written = tidy("<e:shapes>");
+    }
+}
+
+/// Limits of `rows` solutions or triples a step (0: none), under a memory ceiling of 256 MiB, reads not counted. Both
+/// are set here, not read from the environment: the tests run with the settings of the application.
+fn shapes_limits(rows: int): SpLimits {
+    var limits = SpLimits::of(60, rows);
+    limits.made_max = 268435456;
+    limits.read_share = 0;
+    return limits;
+}
+
+/// The answer of a query over every graph, or `ERR` and the message of its refusal.
+fn shapes_answer(query: String, limits: SpLimits): String {
+    try {
+        return SpEngine::json_within(query, true, null, null, limits);
+    } catch (e) {
+        return "ERR ${e.message}";
+    }
+}
+
+/// The refusal of an answer, `none` when it answers: a failed assertion then shows the message.
+fn shapes_error(answer: String): String {
+    if (answer.startsWith("ERR")) {
+        return answer;
+    }
+    return "none";
+}
+
+/// The values of one variable in a SPARQL JSON answer, sorted.
+fn shapes_values(json: String, variable: String): Array<String> {
+    var out = Array<String> {};
+    var key = "\"${variable}\":{";
+    var i = json.indexOfStringFrom(key, json.indexOfString("\"bindings\""));
+    // bounded: each turn moves past the binding found
+    while (i >= 0) {
+        var value = json.indexOfStringFrom("\"value\":\"", i) + 9;
+        out.add(json.slice(value, json.indexOfFrom('"', value)));
+        i = json.indexOfStringFrom(key, value);
+    }
+    out.sort(SortOrder::asc);
+    return out;
+}
+
+/// The values of one variable, each once.
+fn shapes_distinct(json: String, variable: String): Array<String> {
+    var out = Array<String> {};
+    for (_, v in shapes_values(json, variable)) {
+        if (out.size() == 0 || out[out.size() - 1] != v) {
+            out.add(v);
+        }
+    }
+    return out;
+}
+
+/// The lines of a graph in N-Triples, sorted.
+fn shapes_lines(text: String): Array<String> {
+    var out = Array<String> {};
+    for (_, line in text.split('\n')) {
+        if (line.trim() != "") {
+            out.add(line.trim());
+        }
+    }
+    out.sort(SortOrder::asc);
+    return out;
+}
+
+/// The list elements a query reads from storage, counted with every read weighed and no ceiling reached.
+fn shapes_elements(query: String): int {
+    var limits = SpLimits::of(60, 0);
+    limits.made_max = 1099511627776;
+    limits.read_share = 100;
+    shapes_answer(query, limits);
+    return limits.reads?.elements ?? 0;
+}
+
+@test
+fn test_sparklis_labels_of_a_few_resources_are_read_for_them_alone() {
+    // Sparklis (lexicon.ml, sparql_lexicon): the labels of the entities shown, skos:prefLabel then rdfs:label, in
+    // French, English or no language. The OPTIONAL holds a UNION of patterns with a BIND, and a FILTER: 1.1.0
+    // evaluates it alone over the whole graph (every label), then joins it with the four entities.
+    shapes_graph(2000);
+    var query = "SELECT ?u ?l ?p\nWHERE { VALUES ?u { <e:r1> <e:r10> <e:hub> <e:img4> }\nOPTIONAL { { ?u <http://www.w3.org/2004/02/skos/core#prefLabel> ?l .\n  BIND (<http://www.w3.org/2004/02/skos/core#prefLabel> AS ?p) }\nUNION { ?u <http://www.w3.org/2000/01/rdf-schema#label> ?l .\n        BIND (<http://www.w3.org/2000/01/rdf-schema#label> AS ?p) }\nFILTER ( COALESCE(lang(?l), \"\") IN (\"fr\", \"en\", \"\") ) } }";
+    var whole = shapes_answer(query, shapes_limits(0));
+    Assert::equals(shapes_error(whole), "none");
+    Assert::equals(shapes_values(whole, "u"), ["e:hub", "e:img4", "e:r1", "e:r10", "e:r10"]);
+    Assert::equals(shapes_values(whole, "l"), ["R10", "hub", "r 1", "r 10"]);
+    // one label property, as plain patterns: answered under the ceiling
+    var plain = "SELECT ?u ?l WHERE { VALUES ?u { <e:r1> <e:r10> <e:hub> <e:img4> } OPTIONAL { ?u <http://www.w3.org/2000/01/rdf-schema#label> ?l FILTER ( COALESCE(lang(?l), \"\") IN (\"fr\", \"en\", \"\") ) } }";
+    Assert::equals(shapes_error(shapes_answer(plain, shapes_limits(20))), "none");
+    var small = shapes_answer(query, shapes_limits(20));
+    Assert::equals(shapes_error(small), "none");
+    Assert::equals(small, whole);
+    // what it reads: the lists of four resources, not those of 2,000
+    Assert::isTrue(shapes_elements(query) < 200);
+    drop_graph("<e:shapes>");
+}
+
+@test
+fn test_graph_explorer_element_info_reads_its_elements_alone() {
+    // Graph Explorer 2.1.0, OWLRDFSSettings.elementInfoQuery with the open world properties: the third OPTIONAL holds a
+    // nested group and a FILTER, so 1.1.0 evaluates `{ ?inst ?propType ?propValue }` alone, every triple of the graph.
+    shapes_graph(2000);
+    var query = "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\nPREFIX skos: <http://www.w3.org/2004/02/skos/core#>\nCONSTRUCT {\n  ?inst rdf:type ?class .\n  ?inst rdfs:label ?label .\n  ?inst ?propType ?propValue.\n} WHERE {\n  VALUES (?inst) { (<e:r1>) (<e:r10>)}\n  OPTIONAL { ?inst a ?class }\n  OPTIONAL {?inst rdfs:label|skos:prefLabel ?label}\n  OPTIONAL {\n    { ?inst ?propType ?propValue }\n    FILTER (isLiteral(?propValue))\n  }\n}";
+    var whole = shapes_answer(query, shapes_limits(0));
+    Assert::equals(shapes_error(whole), "none");
+    var lines = shapes_lines(whole);
+    Assert::isTrue(lines.index_of("<e:r1> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <e:T1> .") >= 0);
+    Assert::isTrue(lines.index_of("<e:r1> <http://www.w3.org/2000/01/rdf-schema#label> \"r 1\"@de .") >= 0);
+    Assert::isTrue(lines.index_of("<e:r10> <e:note> \"note 10\" .") >= 0);
+    Assert::isTrue(lines.index_of("<e:r10> <http://www.w3.org/2000/01/rdf-schema#label> \"R10\"@en .") >= 0);
+    Assert::isTrue(lines.index_of("<e:r1> <e:near> <e:hub> .") < 0);
+    // the union of the elements' patterns that the demo sends instead: answered under the ceiling
+    var rewritten = "CONSTRUCT { ?inst <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> ?class . ?inst ?propType ?propValue . } WHERE { { VALUES (?inst) { (<e:r1>) (<e:r10>) } ?inst a ?class } UNION { VALUES (?inst) { (<e:r1>) (<e:r10>) } ?inst ?propType ?propValue FILTER(isLiteral(?propValue)) } }";
+    Assert::equals(shapes_error(shapes_answer(rewritten, shapes_limits(50))), "none");
+    var small = shapes_answer(query, shapes_limits(50));
+    Assert::equals(shapes_error(small), "none");
+    Assert::equals(shapes_lines(small), lines);
+    Assert::isTrue(shapes_elements(query) < 200);
+    drop_graph("<e:shapes>");
+}
+
+@test
+fn test_reactodia_element_info_reads_its_elements_alone() {
+    // Reactodia 0.35.2, OwlRdfsSettings.elementInfoQuery, labels in French and English (filterOnlyLanguages): the
+    // same nested group as Graph Explorer's, with two FILTERs.
+    shapes_graph(2000);
+    var query = "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\nPREFIX skos: <http://www.w3.org/2004/02/skos/core#>\nCONSTRUCT {\n  ?inst <urn:reactodia:sparql:type> ?class .\n  ?inst <urn:reactodia:sparql:label> ?label .\n  ?inst ?propType ?propValue.\n} WHERE {\n  VALUES (?inst) { ( <e:r1> ) ( <e:r10> )}\n  OPTIONAL { ?inst a ?class }\n  OPTIONAL {\n    ?inst rdfs:label|skos:prefLabel ?label\n    FILTER(!isLiteral(?label) || lang(?label) = \"\" || lang(?label) = \"fr\" || lang(?label) = \"en\")\n  }\n  OPTIONAL {\n    { ?inst ?propType ?propValue }\n    FILTER (isLiteral(?propValue))\n    FILTER(!isLiteral(?propValue) || lang(?propValue) = \"\" || lang(?propValue) = \"fr\" || lang(?propValue) = \"en\")\n  }\n}";
+    var whole = shapes_answer(query, shapes_limits(0));
+    Assert::equals(shapes_error(whole), "none");
+    var lines = shapes_lines(whole);
+    Assert::isTrue(lines.index_of("<e:r1> <urn:reactodia:sparql:label> \"r 1\"@fr .") >= 0);
+    Assert::isTrue(lines.index_of("<e:r1> <urn:reactodia:sparql:label> \"r 1\"@de .") < 0);
+    Assert::isTrue(lines.index_of("<e:r10> <urn:reactodia:sparql:type> <e:T1> .") >= 0);
+    var small = shapes_answer(query, shapes_limits(50));
+    Assert::equals(shapes_error(small), "none");
+    Assert::equals(shapes_lines(small), lines);
+    Assert::isTrue(shapes_elements(query) < 200);
+    drop_graph("<e:shapes>");
+}
+
+@test
+fn test_links_between_elements_read_with_the_values_written_after_the_pattern() {
+    // linksInfoQuery: the pattern first, then the VALUES of the sources and of the targets, inside the group. Graph
+    // Explorer 2.1.0 puts the pattern in a group of its own, Reactodia 0.35.2 writes it alone. 1.1.0 reads the parts
+    // in the order written: every triple of the graph, then the VALUES.
+    shapes_graph(2000);
+    var explorer = "SELECT ?source ?type ?target\n            WHERE {\n                { ?source ?type ?target }\n                VALUES (?source) { ( <e:r1> ) ( <e:r2> )}\n                VALUES (?target) { ( <e:r1> ) ( <e:r2> )}\n            }";
+    var reactodia = "SELECT ?source ?type ?target\n            WHERE {\n                ?source ?type ?target\n                VALUES (?source) {(<e:r1>) (<e:r2>)}\n                VALUES (?target) {(<e:r1>) (<e:r2>)}\n            }";
+    // the VALUES first, as the demo sends it: answered under the ceiling
+    var first = "SELECT ?source ?type ?target WHERE { VALUES (?source) { (<e:r1>) (<e:r2>) } VALUES (?target) { (<e:r1>) (<e:r2>) } ?source ?type ?target . }";
+    Assert::equals(shapes_error(shapes_answer(first, shapes_limits(20))), "none");
+    for (_, query in [explorer, reactodia]) {
+        var whole = shapes_answer(query, shapes_limits(0));
+        Assert::equals(shapes_error(whole), "none");
+        Assert::equals(shapes_values(whole, "type"), ["e:next"]);
+        Assert::equals(shapes_values(whole, "source"), ["e:r1"]);
+        var small = shapes_answer(query, shapes_limits(20));
+        Assert::equals(shapes_error(small), "none");
+        Assert::equals(small, whole);
+    }
+    drop_graph("<e:shapes>");
+}
+
+@test
+fn test_values_written_after_the_query_are_read_first() {
+    // The same links asked with the VALUES after the WHERE: 1.1.0 joins them last, after every triple of the graph.
+    shapes_graph(2000);
+    var query = "SELECT ?source ?type ?target WHERE { ?source ?type ?target } VALUES (?source ?target) { (<e:r1> <e:r2>) (<e:r2> <e:r1>) }";
+    var whole = shapes_answer(query, shapes_limits(0));
+    Assert::equals(shapes_error(whole), "none");
+    Assert::equals(shapes_values(whole, "type"), ["e:next"]);
+    var small = shapes_answer(query, shapes_limits(20));
+    Assert::equals(shapes_error(small), "none");
+    Assert::equals(small, whole);
+    drop_graph("<e:shapes>");
+}
+
+@test
+fn test_images_of_a_few_elements_are_read_for_them_alone() {
+    // The image query of Graph Explorer 2.1.0 (its group doubled) and of Reactodia 0.35.2, with the RDFS image pattern:
+    // the second UNION branch has a BIND, so 1.1.0 evaluates `[] ?linkType ?inst` alone, every thumbnail.
+    shapes_graph(2000);
+    var explorer = "SELECT ?inst ?linkType ?image\n            WHERE {{\n                VALUES (?inst) { ( <e:r0> ) ( <e:r1> ) ( <e:img8> )}\n                VALUES (?linkType) { ( <e:thumb> )}\n                { ?inst ?linkType ?image } UNION { [] ?linkType ?inst. BIND(?inst as ?image) }\n            }}";
+    var reactodia = "SELECT ?inst ?linkType ?image\n                WHERE {\n                    VALUES (?inst) { ( <e:r0> ) ( <e:r1> ) ( <e:img8> )}\n                    VALUES (?linkType) { ( <e:thumb> )}\n                    { ?inst ?linkType ?image } UNION { [] ?linkType ?inst. BIND(?inst as ?image) }\n                }";
+    // the first branch alone: answered under the ceiling
+    var direct = "SELECT ?inst ?image WHERE { VALUES (?inst) { (<e:r0>) (<e:r1>) (<e:img8>) } VALUES (?linkType) { (<e:thumb>) } ?inst ?linkType ?image }";
+    Assert::equals(shapes_error(shapes_answer(direct, shapes_limits(50))), "none");
+    for (_, query in [explorer, reactodia]) {
+        var whole = shapes_answer(query, shapes_limits(0));
+        Assert::equals(shapes_error(whole), "none");
+        Assert::equals(shapes_values(whole, "inst"), ["e:img8", "e:r0"]);
+        Assert::equals(shapes_values(whole, "image"), ["e:img0", "e:img8"]);
+        var small = shapes_answer(query, shapes_limits(50));
+        Assert::equals(shapes_error(small), "none");
+        Assert::equals(small, whole);
+    }
+    drop_graph("<e:shapes>");
+}
+
+@test
+fn test_neighbours_of_a_hub_read_as_far_as_the_limit() {
+    // The neighbours of a resource, every link type, both directions (Graph Explorer 2.1.0 createFilterQuery,
+    // Reactodia 0.35.2 lookupQuery): a subquery with DISTINCT and LIMIT 100 over a UNION whose branches have a BIND and
+    // a FILTER. 1.1.0 reads the whole UNION, the 2,000 incoming links of the hub, before it cuts.
+    shapes_graph(2000);
+    var explorer = "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\nPREFIX owl: <http://www.w3.org/2002/07/owl#>\nPREFIX skos: <http://www.w3.org/2004/02/skos/core#>\n\n        SELECT ?inst ?class ?label ?blankType ?link ?direction\n        WHERE {\n            {\n                SELECT DISTINCT ?inst ?link ?direction WHERE {\n                    { <e:hub> ?link ?inst BIND(\"out\" as ?direction)  FILTER(isIri(?inst)) }\nUNION\n{ ?inst ?link <e:hub> BIND(\"in\" as ?direction)  FILTER(isIri(?inst)) }\n                }\n                \n                LIMIT 100 OFFSET 0\n            }\n            OPTIONAL {?inst rdf:type ?foundClass}\n                BIND (coalesce(?foundClass, owl:Thing) as ?class)\n                OPTIONAL {?inst rdfs:label|skos:prefLabel ?label}\n        } ";
+    var reactodia = "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\nPREFIX owl: <http://www.w3.org/2002/07/owl#>\nPREFIX skos: <http://www.w3.org/2004/02/skos/core#>\nSELECT ?inst ?class ?label ?link ?direction WHERE {\n    \n    {\n        SELECT DISTINCT ?inst ?link ?direction WHERE {\n            \n            { <e:hub> ?link ?inst BIND(\"out\" as ?direction)  FILTER(isIri(?inst)) }\nUNION\n{ ?inst ?link <e:hub> BIND(\"in\" as ?direction)  FILTER(isIri(?inst)) }\n            \n            \n        }  LIMIT 100\n    }\n    \n    \n        OPTIONAL {?inst rdf:type ?foundClass}\n        BIND (coalesce(?foundClass, owl:Thing) as ?class)\n        OPTIONAL {\n            ?inst rdfs:label|skos:prefLabel ?label\n            FILTER(!isLiteral(?label) || lang(?label) = \"\" || lang(?label) = \"fr\" || lang(?label) = \"en\")\n        }\n    \n} ";
+    // a subquery that only matches, as the demo sends it: answered under the ceiling
+    var cut = "SELECT ?inst ?link WHERE { { SELECT ?inst ?link WHERE { ?inst ?link <e:hub> } LIMIT 100 } OPTIONAL { ?inst a ?class } }";
+    Assert::equals(shapes_error(shapes_answer(cut, shapes_limits(400))), "none");
+    for (_, query in [explorer, reactodia]) {
+        var whole = shapes_answer(query, shapes_limits(0));
+        Assert::equals(shapes_error(whole), "none");
+        // 100 distinct (resource, link, direction): the three resources the hub links to may also link to it
+        Assert::equals(shapes_distinct(whole, "direction"), ["in", "out"]);
+        Assert::isTrue(shapes_distinct(whole, "inst").size() >= 97);
+        var small = shapes_answer(query, shapes_limits(400));
+        Assert::equals(shapes_error(small), "none");
+        Assert::equals(small, whole);
+    }
+    drop_graph("<e:shapes>");
+}
+
+@test
+fn test_instances_of_a_class_read_as_far_as_the_limit() {
+    // The instances of a class, without a search text (Graph Explorer 2.1.0 and Reactodia 0.35.2, filterTypePattern of
+    // their OWL and RDFS settings): DISTINCT and LIMIT 100 in a subquery. 1.1.0 reads every type triple first.
+    shapes_graph(2000);
+    var query = "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\nPREFIX owl: <http://www.w3.org/2002/07/owl#>\nPREFIX skos: <http://www.w3.org/2004/02/skos/core#>\nSELECT ?inst ?class ?label WHERE {\n    {\n        SELECT DISTINCT ?inst WHERE {\n            ?inst a ?instType. ?instType rdfs:subClassOf* <e:T0> .\n        }  LIMIT 100\n    }\n        OPTIONAL {?inst rdf:type ?foundClass}\n        BIND (coalesce(?foundClass, owl:Thing) as ?class)\n        OPTIONAL {\n            ?inst rdfs:label|skos:prefLabel ?label\n            FILTER(!isLiteral(?label) || lang(?label) = \"\" || lang(?label) = \"fr\" || lang(?label) = \"en\")\n        }\n}";
+    var whole = shapes_answer(query, shapes_limits(0));
+    Assert::equals(shapes_error(whole), "none");
+    Assert::equals(shapes_distinct(whole, "inst").size(), 100);
+    Assert::equals(shapes_distinct(whole, "class"), ["e:T0"]);
+    // a subquery that only matches the class, as the demo sends it: answered under the ceiling
+    var cut = "SELECT ?inst ?label WHERE { { SELECT ?inst WHERE { ?inst a <e:T0> } LIMIT 100 } OPTIONAL { ?inst <http://www.w3.org/2000/01/rdf-schema#label> ?label } }";
+    Assert::equals(shapes_error(shapes_answer(cut, shapes_limits(400))), "none");
+    var small = shapes_answer(query, shapes_limits(400));
+    Assert::equals(shapes_error(small), "none");
+    Assert::equals(small, whole);
+    drop_graph("<e:shapes>");
+}
+
+@test
+fn test_one_pattern_with_a_filter_reads_as_far_as_the_limit() {
+    // One triple pattern, a FILTER and a LIMIT: 1.1.0 cuts the reading of a pattern alone at the LIMIT, but not once a
+    // FILTER is added (the incoming links of a resource, kept when they are resources, in the tools above).
+    shapes_graph(2000);
+    var query = "SELECT ?inst WHERE { ?inst <e:near> <e:hub> FILTER(isIRI(?inst)) } LIMIT 5";
+    var whole = shapes_answer(query, shapes_limits(0));
+    Assert::equals(shapes_error(whole), "none");
+    Assert::equals(shapes_values(whole, "inst").size(), 5);
+    Assert::equals(shapes_error(shapes_answer("SELECT ?inst WHERE { ?inst <e:near> <e:hub> } LIMIT 5", shapes_limits(20))), "none");
+    var small = shapes_answer(query, shapes_limits(20));
+    Assert::equals(shapes_error(small), "none");
+    Assert::equals(small, whole);
+    drop_graph("<e:shapes>");
+}
+
+@test
+fn test_distinct_values_under_a_limit_read_as_far_as_the_limit() {
+    // DISTINCT and LIMIT over one pattern with many distinct values: 50 tags spread over 2,000 resources. 1.1.0 reads
+    // every tag link before it removes the duplicates.
+    shapes_graph(2000);
+    var query = "SELECT DISTINCT ?t WHERE { ?s <e:tag> ?t } LIMIT 5";
+    var whole = shapes_answer(query, shapes_limits(0));
+    Assert::equals(shapes_error(whole), "none");
+    Assert::equals(shapes_distinct(whole, "t").size(), 5);
+    Assert::equals(shapes_error(shapes_answer("SELECT ?t WHERE { ?s <e:tag> ?t } LIMIT 5", shapes_limits(20))), "none");
+    var small = shapes_answer(query, shapes_limits(20));
+    Assert::equals(shapes_error(small), "none");
+    Assert::equals(small, whole);
+    drop_graph("<e:shapes>");
+}
+
+@test
+fn test_the_few_types_of_a_graph_are_found_without_reading_every_type_triple() {
+    // `SELECT DISTINCT ?t WHERE { ?s a ?t } LIMIT 5`, the first query of many tools on an unknown endpoint: three types
+    // over 2,000 resources, fewer than the LIMIT, so a reading cut at the LIMIT still reads every type triple. Only
+    // the distinct objects of a property, kept apart, answer it under a small ceiling.
+    shapes_graph(2000);
+    var query = "SELECT DISTINCT ?t WHERE { ?s a ?t } LIMIT 5";
+    var whole = shapes_answer(query, shapes_limits(0));
+    Assert::equals(shapes_error(whole), "none");
+    Assert::equals(shapes_values(whole, "t"), ["e:T0", "e:T1", "e:T2"]);
+    var small = shapes_answer(query, shapes_limits(20));
+    Assert::equals(shapes_error(small), "none");
+    Assert::equals(small, whole);
+    drop_graph("<e:shapes>");
+}

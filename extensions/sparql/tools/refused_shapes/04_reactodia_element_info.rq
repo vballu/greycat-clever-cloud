@@ -1,0 +1,27 @@
+# Tool: Reactodia 0.35.2, OwlRdfsSettings.elementInfoQuery, label property of the demo, filterOnlyLanguages fr, en
+# Cause: the same third OPTIONAL as 03, with two FILTERs (C1, OPTIONAL gate)
+# 1.1.0: refused in its test (a step of 10,000 solutions for a ceiling of 50); the demo reads each element's triples once, VALUES first
+# After the fix: answers, reading the triples of the listed elements only
+# Test: engine_refused_shapes_test::test_reactodia_element_info_reads_its_elements_alone
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+
+CONSTRUCT {
+    ?inst <urn:reactodia:sparql:type> ?class .
+    ?inst <urn:reactodia:sparql:label> ?label .
+    ?inst ?propType ?propValue.
+} WHERE {
+    VALUES (?inst) { ( <http://dbpedia.org/resource/Nantes> ) ( <http://eurovoc.europa.eu/1000> )}
+    OPTIONAL { ?inst a ?class }
+    OPTIONAL {
+        ?inst rdfs:label|skos:prefLabel ?label
+        FILTER(!isLiteral(?label) || lang(?label) = "" || lang(?label) = "fr" || lang(?label) = "en")
+    }
+    OPTIONAL {
+        { ?inst ?propType ?propValue }
+        FILTER (isLiteral(?propValue))
+        FILTER(!isLiteral(?propValue) || lang(?propValue) = "" || lang(?propValue) = "fr" || lang(?propValue) = "en")
+    }
+}

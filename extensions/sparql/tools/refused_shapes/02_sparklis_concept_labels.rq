@@ -1,0 +1,12 @@
+# Tool: Sparklis, commit 8a2f573 (lexicon.ml, sparql_lexicon), labels of the classes and properties shown (rdfs:label then skos:prefLabel; fr, en, no language)
+# Cause: the same OPTIONAL as 01 (C1)
+# 1.1.0: same shape as 01, not measured apart
+# After the fix: answers, reading the labels of the listed classes and properties only
+# Test: engine_refused_shapes_test::test_sparklis_labels_of_a_few_resources_are_read_for_them_alone
+SELECT ?u ?l ?p
+WHERE { VALUES ?u { <http://dbpedia.org/ontology/Person> <http://dbpedia.org/ontology/birthPlace> }
+OPTIONAL { { ?u <http://www.w3.org/2000/01/rdf-schema#label> ?l .
+  BIND (<http://www.w3.org/2000/01/rdf-schema#label> AS ?p) }
+UNION { ?u <http://www.w3.org/2004/02/skos/core#prefLabel> ?l .
+        BIND (<http://www.w3.org/2004/02/skos/core#prefLabel> AS ?p) }
+FILTER ( COALESCE(lang(?l), "") IN ("fr", "en", "") ) } }

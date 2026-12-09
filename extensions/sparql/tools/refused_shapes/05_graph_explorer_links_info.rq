@@ -1,0 +1,15 @@
+# Tool: Zazuko Graph Explorer 2.1.0, RDFSettings.linksInfoQuery, open world links
+# Cause: VALUES written after the pattern inside the group: the parts are read in the order written, so `{ ?source ?type ?target }` reads every triple first
+# 1.1.0: refused in its test (a step of 10,000 solutions for a ceiling of 20); the demo writes the VALUES first
+# After the fix: answers, reading the triples of the listed elements only
+# Test: engine_refused_shapes_test::test_links_between_elements_read_with_the_values_written_after_the_pattern
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+SELECT ?source ?type ?target
+            WHERE {
+                { ?source ?type ?target }
+                VALUES (?source) { ( <http://dbpedia.org/resource/Nantes> ) ( <http://dbpedia.org/resource/Paris> )}
+                VALUES (?target) { ( <http://dbpedia.org/resource/Nantes> ) ( <http://dbpedia.org/resource/Paris> )}
+            }
