@@ -1,4 +1,5 @@
 # Tool: the first query of many tools on an unknown endpoint
 # Shape: the distinct types of a graph, DISTINCT over one pattern, LIMIT 5
-# What the native engine does: may be refused on a large graph with fewer types than the LIMIT: the rounds read every type triple in search of more types
+# What the native engine does: answers from the distinct objects of rdf:type, kept apart for each predicate, when the graph holds its object sets
+# Test: engine_refused_shapes_test::test_the_few_types_of_a_graph_are_found_without_reading_every_type_triple
 SELECT DISTINCT ?t WHERE { ?s a ?t } LIMIT 5

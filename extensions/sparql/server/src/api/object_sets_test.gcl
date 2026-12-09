@@ -458,3 +458,51 @@ fn test_the_shapes_the_set_does_not_answer_read_the_triples() {
     drop_graph(kept);
     drop_graph(plain);
 }
+
+/// The rows of `?o` in an answer, each once: false when a value comes twice.
+fn os_once(values: Array<String>): bool {
+    for (var i = 1; i < values.size(); i++) {
+        if (values[i] == values[i - 1]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+@test
+fn test_under_a_limit_the_rounds_read_a_graph_with_a_set_and_one_without() {
+    // DISTINCT under a LIMIT is read in rounds: a graph that keeps its set gives as many objects as the round asks and
+    // says it stopped short; the next graph is not read in that round, and the next round asks twice as many. The set
+    // names 30 tags (0 to 29), the other graph holds tags 20 to 49 in its triples: 50 distinct tags in all.
+    var kept = "<e:os_cut_set>";
+    var plain = "<e:os_cut_plain>";
+    drop_graph(kept);
+    drop_graph(plain);
+    var with_set = Array<String> {};
+    var without = Array<String> {};
+    for (var i = 0; i < 300; i++) {
+        with_set.add("<e:k${i}> <e:cut> <e:tag${i % 30}> .");
+        without.add("<e:p${i}> <e:cut> <e:tag${20 + i % 30}> .");
+    }
+    ingest(kept, with_set);
+    ingest(plain, without);
+    os_unkept(plain);
+    var all = os_values(os_answer("SELECT DISTINCT ?o WHERE { ?s <e:cut> ?o FILTER (BOUND(?s)) }", os_limits(0)), "o");
+    Assert::equals(all.size(), 50);
+    var cases = Array<String> {"LIMIT 5", "LIMIT 25", "LIMIT 31", "LIMIT 40", "LIMIT 50", "LIMIT 80", "LIMIT 10 OFFSET 25", "LIMIT 30 OFFSET 30"};
+    var sizes = Array<int> {5, 25, 31, 40, 50, 50, 10, 20};
+    for (k, tail in cases) {
+        var rows = os_values(os_answer("SELECT DISTINCT ?o WHERE { ?s <e:cut> ?o } ${tail}", os_limits(0)), "o");
+        Assert::equals("${tail}: ${rows.size()}", "${tail}: ${sizes[k]}");
+        Assert::isTrue(os_once(rows));
+        for (_, v in rows) {
+            Assert::isTrue(all.index_of(v) >= 0);
+        }
+    }
+    // the two graphs named by FROM, in both orders: the same count
+    for (_, from in Array<String> {"FROM ${kept} FROM ${plain}", "FROM ${plain} FROM ${kept}"}) {
+        Assert::equals(os_values(os_answer("SELECT DISTINCT ?o ${from} WHERE { ?s <e:cut> ?o } LIMIT 45", os_limits(0)), "o").size(), 45);
+    }
+    drop_graph(kept);
+    drop_graph(plain);
+}

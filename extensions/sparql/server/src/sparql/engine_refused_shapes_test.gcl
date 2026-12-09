@@ -318,3 +318,19 @@ fn test_distinct_values_under_a_limit_read_as_far_as_the_limit() {
     Assert::equals(small, whole);
     drop_graph("<e:shapes>");
 }
+
+@test
+fn test_the_few_types_of_a_graph_are_found_without_reading_every_type_triple() {
+    // `SELECT DISTINCT ?t WHERE { ?s a ?t } LIMIT 5`, the first query of many tools on an unknown endpoint: three types
+    // over 2,000 resources, fewer than the LIMIT, so a reading cut at the LIMIT still reads every type triple. The
+    // distinct objects of the property, kept apart (`Graph.objects`), answer it under a small ceiling.
+    shapes_graph(2000);
+    var query = "SELECT DISTINCT ?t WHERE { ?s a ?t } LIMIT 5";
+    var whole = shapes_answer(query, shapes_limits(0));
+    Assert::equals(shapes_error(whole), "none");
+    Assert::equals(shapes_values(whole, "t"), ["e:T0", "e:T1", "e:T2"]);
+    var small = shapes_answer(query, shapes_limits(20));
+    Assert::equals(shapes_error(small), "none");
+    Assert::equals(small, whole);
+    drop_graph("<e:shapes>");
+}
