@@ -12,7 +12,9 @@ Runs in the automation application. The checks:
 5. no incoming link is still waiting to be tidied, and every link is tidied;
 6. the graph indexes are declared complete (by predicate, by value, by words). An index emptied and not reloaded
    (loader stopped after emptying it) is not "complete": the report names it, and the tool does not exit with 0.
-   NO_WORD_INDEX=1 states that a graph deliberately has no word index: its absence is then not a gap.
+   NO_WORD_INDEX=1 states that a graph deliberately has no word index: its absence is then not a gap;
+7. when the graph keeps object sets (the distinct resource objects of each predicate), the sets of the predicates of
+   the sample are compared with the triples (`by_objects`). A graph without them is not a gap: they are optional.
 The result goes to results/<TARGET_NAME>/verification_<TARGET_GRAPH>.json in the Cellar.
 
 Every probe is a read: when it fails on a transient fault (outage, timeout, 5xx), it is replayed for
@@ -141,6 +143,44 @@ def by_value(sample, graph, match):
     return probed, absent, skipped
 
 
+OBJECT_PREDICATES = 100  # how many predicates of the sample have their object set compared
+OBJECT_MEMBERS = 200     # how many objects of each set are looked for among the triples
+
+
+def by_objects(sample, graph, objects_of, match, predicates=OBJECT_PREDICATES, members=OBJECT_MEMBERS):
+    """Checks the object sets (`Graph.objects`): what `SELECT DISTINCT ?o WHERE { ?s <p> ?o }` answers without reading
+    the triples. For the first predicates of the sample, a set that says it is exact must name the object of every
+    sample triple of its predicate, which must not be a literal, and each of its first objects must be the object of
+    a triple (looked up by predicate and object). A predicate of the sample without a set is missing one. A set given
+    up (beyond the ceiling, a literal object, stale after a removal) is not used by queries: nothing to compare, and
+    its triples are neither probed nor counted as not probed.
+    Returns (probed, missing, not probed): sample triples probed, what differs, sample triples beyond `predicates`.
+    Cost: `predicates` calls to objects_of, and `members` lookups per exact set at most."""
+    by_predicate = {}
+    for s, p, o in sample:
+        by_predicate.setdefault(p, []).append((s, p, o))
+    probed, absent, skipped = 0, [], 0
+    for at, (p, triples) in enumerate(by_predicate.items()):
+        if at >= predicates:
+            skipped += len(triples)
+            continue
+        found = asked(objects_of, graph, p)
+        state, held = found["state"], set(found["members"])
+        if state == "absent":
+            probed += len(triples)
+            absent.extend((s, p, o, "no object set for a predicate of the graph") for s, p, o in triples)
+            continue
+        if state != "exact":
+            continue
+        probed += len(triples)
+        absent.extend((s, p, o, "a literal object in a set said exact") for s, p, o in triples if o.startswith('"'))
+        absent.extend((s, p, o, "an object missing from its set") for s, p, o in triples if not o.startswith('"') and o not in held)
+        for o in sorted(held)[:members]:
+            if not asked(match, graph, None, p, o)["rows"]:
+                absent.append((None, p, o, "an object of the set that no triple has"))
+    return probed, absent, skipped
+
+
 ALL_STOP_WORDS = frozenset().union(*bulk_sort.STOP_WORDS.values())
 LANG = re.compile(r"[a-z0-9]{1,8}")
 
@@ -224,10 +264,12 @@ def unfinished(stats, no_words=False):
 
 
 def report(source, graph, total, expected, stats, sample, absent, incoming_result, load_log=None, values=None, words=None,
-           orphan=None, no_words=False, refused=(), failed=()):
+           orphan=None, no_words=False, refused=(), failed=(), objects=None):
     """`expected`: the number of triples GreyCat must hold.
     `refused`: the probes GreyCat refused because an index is not complete.
     `failed`: the probes that ended in error, or were not run because GreyCat had stopped answering.
+    `objects`: the probe of the object sets (`by_objects`), None when it did not run. A graph without object sets is
+    complete: they are optional, and a query then reads the triples.
     The report separates what is missing (`missing`) from what could not be concluded (`inconclusive`): "complete"
     requires both lists to be empty."""
     probed, absent_in, skipped = incoming_result
@@ -244,7 +286,7 @@ def report(source, graph, total, expected, stats, sample, absent, incoming_resul
     }
     if load_log is not None:
         out["load_log"] = load_log
-    for name, result in (("values", values), ("words", words)):
+    for name, result in (("values", values), ("words", words), ("objects", objects)):
         if result is not None:
             out[f"{name}_probed"], out[f"{name}_missing"], out[f"{name}_not_probed"] = result[0], len(result[1]), result[2]
             out[f"{name}_missing_examples"] = result[1][:5]
@@ -271,6 +313,11 @@ def report(source, graph, total, expected, stats, sample, absent, incoming_resul
     else:
         out["incoming_checked_from_subject"], out["orphan_incoming"] = orphan[0], len(orphan[1])
         out["orphan_incoming_examples"] = orphan[1][:5]
+    out["object_sets"] = stats["objects_indexed"]
+    if stats["objects_indexed"] and objects is None:
+        unchecked.append("object sets not probed")
+    elif objects is not None and objects[2]:
+        unchecked.append(f"object sets: {objects[2]} sample triples not probed (beyond {OBJECT_PREDICATES} predicates)")
     out["unchecked"] = unchecked
     # a failed lookup is not "not probed": nothing says the value is there
     wrong = list(getattr(words, "errors", ()) or ())
@@ -305,6 +352,8 @@ def report(source, graph, total, expected, stats, sample, absent, incoming_resul
             lacks.append(f"{len(result[1])} {label}")
     if orphan and orphan[1]:
         lacks.append(f"{len(orphan[1])} incoming links without a triple")
+    if objects and objects[1]:
+        lacks.append(f"{len(objects[1])} differences between the object sets and the triples")
     if load_log is not None and not load_log["consistent"]:
         lacks.append("the load log does not account for every triple of the manifest")
     unsure = []
@@ -503,7 +552,15 @@ def main():
     elif stats["words_indexed"]:
         failed.append("word index: not probed, GreyCat had stopped answering")
     lost = probe("incoming links without a triple", lambda: orphans(sample, graph, lambda g, s, p, o, limit: gc.call("sparql_api::match", [g, s, p, o, 0, limit], 600)), None)
-    out = report(source, graph, total, expected, stats, sample, absent, checked, load_log, values, words, lost, no_words, refused, failed)
+    objects = None
+    if stats["objects_indexed"]:
+        objects = probe("object sets", lambda: by_objects(sample, graph, lambda g, p: gc.call("load_api::objects_of", [g, p], 600),
+                                                          lambda g, s, p, o: gc.call("sparql_api::match", [g, s, p, o, 0, 1], 600)), None)
+    else:
+        print(f"object sets: graph {graph} keeps none (loaded without them, or by version 1): SELECT DISTINCT ?o WHERE "
+              "{ ?s <p> ?o } reads every triple of the predicate. Not a gap", flush=True)
+    out = report(source, graph, total, expected, stats, sample, absent, checked, load_log, values, words, lost, no_words, refused, failed,
+                 objects)
     code = verdict(out)
     out["exit_code"] = code
     try:

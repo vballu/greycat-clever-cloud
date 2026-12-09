@@ -256,6 +256,38 @@ def test_the_manifest_says_how_its_indexes_were_made(sorted_dir):
     assert bulk_sort.words_cut() == bulk_sort.words_cut() > 0
 
 
+def test_the_object_sets_list_the_distinct_objects_of_each_predicate(sorted_dir):
+    """objects.gz: the distinct objects of each predicate by number, in order; <e:label> and <e:note> (7, 8) have literal
+    objects, given as -2. The manifest counts the lines, carries their fingerprint and the ceiling."""
+    out, _, manifest = sorted_dir
+    assert lines(out / "objects.gz") == ["5\t4", "6\t2", "7\t-2", "8\t-2", "9\t0", "9\t1"]
+    assert manifest["objects"] == 6 and manifest["objects_max"] == bulk_sort.OBJECTS_MAX
+    assert manifest["hashes"]["objects.gz"] == bulk_sort.gz_digest(out / "objects.gz")[1]
+
+
+def test_beyond_the_ceiling_a_predicate_is_one_line(tmp_path, monkeypatch):
+    """A predicate with more distinct objects than OBJECTS_MAX is one line, -1; a predicate with a literal object is
+    -2 whatever its links; an object linked twice counts once. The summary says it, to judge the ceiling."""
+    monkeypatch.setattr(bulk_sort, "OBJECTS_MAX", 2)
+    with bulk_sort.plain_gz(tmp_path / "values.gz") as values:
+        values.write(b'1\t7\t"x"\n')
+    with bulk_sort.plain_gz(tmp_path / "links.gz") as links:
+        links.write(b"1\t5\t10\n1\t5\t11\n2\t5\t12\n1\t6\t10\n2\t6\t10\n3\t6\t9\n1\t7\t3\n")
+    count, sizes = bulk_sort.objects_file(tmp_path / "values.gz", tmp_path / "links.gz", tmp_path / "objects.gz")
+    assert lines(tmp_path / "objects.gz") == ["5\t-1", "6\t9", "6\t10", "7\t-2"]
+    assert count == 4 and sizes == {5: -1, 6: 2, 7: -2}
+    summary = bulk_sort.objects_summary(sizes)
+    assert "1 predicates kept" in summary and "1 beyond 2 objects" in summary and "1 with a literal object" in summary
+
+
+def test_the_ceiling_of_the_object_sets_is_the_one_of_greycat():
+    """The sort and GreyCat give up a set at the same size: a larger ceiling in the sort would make GreyCat give it up
+    itself, a smaller one would leave out sets GreyCat would keep."""
+    import re
+    graph = (Path(__file__).resolve().parent.parent / "server" / "src" / "model" / "graph.gcl").read_text()
+    assert re.findall(r"static OBJECTS_MAX: int = (\d+);", graph) == [str(bulk_sort.OBJECTS_MAX)]
+
+
 def test_a_comment_in_the_word_table_never_changes_the_word_splitting_number(tmp_path):
     """The word splitting number is computed over the lines the sort reads, not over the raw bytes: adding, changing or
     removing a comment or a blank line keeps it, so a translated header never makes the loader rebuild a word index.
@@ -324,7 +356,7 @@ def test_one_partial_mode_at_a_time_and_only_known_values(monkeypatch, tmp_path)
     monkeypatch.setattr(common, "s3_client", lambda: None)
     monkeypatch.setenv("SORTED_SET_PREFIX", "sort/g")
     monkeypatch.setenv("WORK_DIR", str(tmp_path))
-    for name in ("SORT_WORDS_ONLY", "SORT_INDEXES_ONLY", "SORT_DICTIONARY_ONLY"):
+    for name in ("SORT_WORDS_ONLY", "SORT_INDEXES_ONLY", "SORT_DICTIONARY_ONLY", "SORT_OBJECTS_ONLY"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("SORT_WORDS_ONLY", "1")
     monkeypatch.setenv("SORT_INDEXES_ONLY", "1")
@@ -360,8 +392,8 @@ def test_the_manifest_is_uploaded_last(monkeypatch, tmp_path):
     monkeypatch.setattr(common, "s3_client", lambda: S3())
     monkeypatch.setenv("SORTED_SET_PREFIX", "sort/g")
     monkeypatch.setenv("WORK_DIR", str(tmp_path / "work_dir"))
-    for mode in ("SORT_WORDS_ONLY", "SORT_INDEXES_ONLY", "SORT_DICTIONARY_ONLY"):
-        for other in ("SORT_WORDS_ONLY", "SORT_INDEXES_ONLY", "SORT_DICTIONARY_ONLY"):
+    for mode in ("SORT_WORDS_ONLY", "SORT_INDEXES_ONLY", "SORT_DICTIONARY_ONLY", "SORT_OBJECTS_ONLY"):
+        for other in ("SORT_WORDS_ONLY", "SORT_INDEXES_ONLY", "SORT_DICTIONARY_ONLY", "SORT_OBJECTS_ONLY"):
             monkeypatch.delenv(other, raising=False)
         monkeypatch.setenv(mode, "1")
         uploaded.clear()

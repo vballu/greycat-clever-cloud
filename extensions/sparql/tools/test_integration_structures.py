@@ -72,6 +72,10 @@ STRUCTURES = {
     "Graph.words": ("resources", "the subjects of each word"),
     "Graph.word_queue": ("resources", "a queued text literal: text under 256 bytes, noted words under 256 bytes"),
     "Graph.word_listed": ("resources", "a (subject, word) pair"),
+    "Graph.objects": ("resources", "one entry of two numbers per predicate, its set in a node of its own"),
+    "ObjectSet.members": ("resources", "the distinct objects of a predicate, one reference each, `Graph::OBJECTS_MAX` "
+                                       "at most, written once each, then let go for good"),
+    "node<ObjectSet>": ("resources", "a state and the reference of its list"),
     "Graph.bulk_progress": ("bulk_load", "the pass names, fixed by the code"),
     "Graph.edits": ("bulk_load", "two numbers per triple changed since the load, 100,000 at most"),
     "Resource.out_list": ("resources", "the outgoing links beyond those held by the resource"),

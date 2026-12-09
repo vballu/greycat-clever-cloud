@@ -42,7 +42,7 @@ The first start that sets up every account writes `initialised` beside the datab
 
 Large datasets go through the automation application, not the bridge. The tools and their inputs: [tools/README.md](../tools/README.md).
 
-1. Run the `bulk_sort` task, then `bulk_load`. Add `LOAD_WORDS=1` for a word index.
+1. Run the `bulk_sort` task, then `bulk_load`. Add `LOAD_WORDS=1` for a word index. The object sets are loaded by default (`LOAD_OBJECTS`, [settings.md](settings.md)).
 2. Follow it with `bulk_api::bulk_progress` (rows written per pass), or the task log.
 3. Run `verify` (`NO_WORD_INDEX=1` for a graph without a word index) and read its exit code below.
 
@@ -54,6 +54,18 @@ If it is still refused after three waits, and the other loader is dead, run agai
 To abandon a load, run `bulk_load` with `RELEASE_HOLD=1`, then `verify`: it lists the indexes left empty.
 
 GreyCat holds the graph during a load and refuses every other write, a second loader, and any slice but the next one. `STOPPED: this launch no longer holds graph …` means another launch holds it: this loader has changed nothing since.
+
+### Object sets on a graph already loaded
+
+A graph loaded before the object sets existed, or loaded with `LOAD_OBJECTS=0`, answers `SELECT DISTINCT ?o WHERE { ?s <p> ?o }` by reading every triple of the predicate (see [data-model.md](data-model.md#object-sets)). To give it its sets:
+
+1. Read `edited` in `load_api::stats` for the graph. If it is `true`, the graph received or lost triples one by one since its sorted set, which no longer says what it holds: the pass is refused. Only a new sort of what the graph holds, loaded into a new graph, gets its sets.
+2. Take a backup ([Backup and restore](#backup-and-restore)): version 1.1 is not tested on a store that holds object sets, and the way back to it is a restore.
+3. Run the `bulk_sort` task with `SORT_OBJECTS_ONLY=1` on the sorted set of the graph: it writes `objects.gz` and prints how many distinct objects the predicates have.
+4. Run `bulk_load` with `LOAD_OBJECTS=1`: only this pass runs. The graph is closed to one-by-one writes for the pass, queries go on and read the triples until it ends.
+5. Run `verify`: it compares the sets of the predicates of its sample with the triples.
+
+A set left `stale` by removals is made again by `RELOAD_OBJECTS=1`, on a graph whose `edited` is `false`.
 
 ## Exit codes of `verify`
 
@@ -299,6 +311,7 @@ In these situations the triple store carries on instead of failing. Each one is 
 | 503 on writes, `bridge_writes_refused_total` rising | Long writes hold the write lock | Find the account in the log; withdraw its write right. |
 | 429 on graph creation for every client | One account used up the shared creation rate | Find it in the log (`account`, status 429). |
 | Word search finds nothing | Graph loaded without `LOAD_WORDS=1` | Reload with `LOAD_WORDS=1`. |
+| `SELECT DISTINCT ?t WHERE { ?s a ?t }` refused for its size | The graph keeps no object set for the predicate, or the set is `overflow`, `mixed` or `stale` (`load_api::objects_of`) | [Object sets on a graph already loaded](#object-sets-on-a-graph-already-loaded); a set beyond 4,096 objects is never kept. |
 | First queries after a restart take seconds | Cold cache | `GC_WARM_UP=1`, with a query list from real usage. |
 | `restore refused: the database … is not empty` | A restart with the restore settings | Remove `GC_MAINTENANCE` and `GC_RESTORE_URL`. |
 

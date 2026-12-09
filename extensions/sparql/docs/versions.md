@@ -18,6 +18,10 @@ A version title is `Version <major>`, then the release date for later releases o
 
 Newest first.
 
+## Next version
+
+- Added: each graph keeps, for each predicate, the set of its distinct resource objects, up to 4,096 ([data-model.md](data-model.md#object-sets)). `SELECT DISTINCT ?o WHERE { ?s <p> ?o }`, such as `SELECT DISTINCT ?t WHERE { ?s a ?t }`, answers from it with or without `LIMIT`, instead of reading every triple of the predicate. A graph loaded in bulk gets its sets by a pass of the loader (`objects.gz` from the sort, `LOAD_OBJECTS`, `RELOAD_OBJECTS`, `SORT_OBJECTS_ONLY`); `verify.py` compares them with the triples; `load_api::stats` gives `objects_indexed`, `load_api::objects_of` a set. A store of version 1.1 opens as it is and answers as before, its graphs without sets until their pass. Take a backup before the upgrade: version 1.1 is not tested on a store that holds sets, and the way back is a restore.
+
 ## Version 1, 9 December 2026
 
 Tag `v1.2.0`.

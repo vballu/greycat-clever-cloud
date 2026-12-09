@@ -22,6 +22,12 @@ RELOAD_WORDS therefore also asks for the word pass, with or without LOAD_WORDS=1
 With RELOAD_VALUE_KEYS=1, the value index is emptied then rebuilt from keys.gz (bulk_api::bulk_value_keys).
 In both cases, GreyCat says whether the reload is already under way, or whether the index is already built this way:
 it is then not emptied again. A RELOAD_ setting left in place therefore does not empty the index at every launch.
+The object sets (the distinct resource objects of each predicate, bulk_api::bulk_objects) are loaded from objects.gz
+after the other passes, by default when the manifest counts them (a set sorted with them), or with LOAD_OBJECTS=1, which
+stops the loader if it does not; LOAD_OBJECTS=0 leaves them out. On a graph that is already loaded, only this pass runs.
+With RELOAD_OBJECTS=1, the sets are emptied then reloaded from objects.gz, unless their reload is under way: the sets
+left stale by removals one by one are made again. Left in place, it empties and reloads them at every launch, a pass
+of a few minutes on DBpedia.
 
 Nothing is emptied or declared complete without a check, and the checks cover content, not counts:
 1. the manifest carries the fingerprint of the content of each sorted file. The loader recomputes it on the file it
@@ -75,6 +81,8 @@ PASSES = (("terms", "terms.gz", "bulk_api::bulk_terms"),
           ("predicates", "predicates.gz", "bulk_api::bulk_predicates"), ("keys", "keys.gz", "bulk_api::bulk_value_keys"))
 # the word index pass, kept apart: requested by LOAD_WORDS=1, after the others
 WORDS_PASS = ("words", "words.gz", "bulk_api::bulk_words")
+# the object sets pass, kept apart too: after the word index (LOAD_OBJECTS)
+OBJECTS_PASS = ("objects", "objects.gz", "bulk_api::bulk_objects")
 # the columns of the loader log (persisted in the Cellar)
 FIELDS = ["pass", "slice", "lines", "seconds", "timestamp", "note"]
 # A tracking line in the log: it counts no lines, and its note says that a pass resumes or starts again.
@@ -95,12 +103,13 @@ BACK = common.RECOVERY_WAIT
 RESUMES = common.number(os.environ, "RECOVERIES_MAX", 10, 0, 1000, whole=True)
 # the name of each pass in the progress that GreyCat keeps (bulk_api::bulk_progress)
 PROGRESS = {"terms": "terms", "dictionary": "dictionary", "values": "values", "links": "links", "incoming": "incoming",
-            "predicates": "predicates", "keys": "value_keys", "words": "words"}
+            "predicates": "predicates", "keys": "value_keys", "words": "words", "objects": "objects"}
 # The fields that bulk_api::bulk_progress always returns (`BulkProgress`, bulk_api.gcl), absent graph included: each
 # answer is checked on arrival (`progress_of`), then read without any default value.
 PROGRESS_FIELDS = {**{field: int for field in PROGRESS.values()}, "finished": bool, "words_finished": bool,
-                   "stamped": bool, "counted": list, "value_keys_made": int, "words_made": int, "adopting": int,
-                   "adopt_terms": int, "adopt_values": int, "adopt_links": int, "adopt_incoming": int, "loaded": bool, "sort": int}
+                   "objects_finished": bool, "stamped": bool, "counted": list, "value_keys_made": int, "words_made": int,
+                   "adopting": int, "adopt_terms": int, "adopt_values": int, "adopt_links": int, "adopt_incoming": int,
+                   "loaded": bool, "sort": int}
 
 
 class Stop(Exception):
@@ -295,9 +304,9 @@ def sender(gc, graph, name, fn, work, task_class=TASK_CLASS, token="", extra=(),
     return send
 
 
-def check(stats, manifest, words=False):
+def check(stats, manifest, words=False, objects=False):
     """Differences between the graph's counters and the sort manifest; an empty list if everything matches.
-    With `words`, the word index must be declared complete too.
+    With `words`, the word index must be declared complete too; with `objects`, the object sets.
     A graph may hold more addresses than its set: those of triples added one by one then removed, which no longer
     carry anything. The adoption proof accepts them on that condition (GreyCat checks it); this is not a difference as
     long as the triples, values and links match: otherwise the end would be a false failure."""
@@ -306,6 +315,8 @@ def check(stats, manifest, words=False):
                 "predicates_indexed": True, "values_indexed": True}
     if words:
         expected["words_indexed"] = True
+    if objects:
+        expected["objects_indexed"] = True
     if stats["edited"]:
         # The graph has gained or lost triples one by one since it was bound to its set: its counts are no longer those
         # of the manifest, and that is not a load difference. Without this exception, the loader would end in failure
@@ -328,10 +339,17 @@ PASS_COUNTS = {"dictionary": "addresses", "values": "values", "links": "links", 
                "predicates": "predicate_pairs", "value_keys": "keys"}
 # the same count, by the loader's name for the pass
 MANIFEST_COUNTS = {"terms": "addresses", "dictionary": "addresses", "values": "values", "links": "links",
-                   "incoming": "links", "predicates": "predicate_pairs", "keys": "keys", "words": "words"}
+                   "incoming": "links", "predicates": "predicate_pairs", "keys": "keys", "words": "words",
+                   "objects": "objects"}
 
 
-def comparison(progress, manifest, words=False):
+def counted_passes(words=False, objects=False):
+    """The passes GreyCat counts and the manifest count each must reach: those of every load, then the word index and
+    the object sets when they are requested."""
+    return dict(PASS_COUNTS, **({"words": "words"} if words else {}), **({"objects": "objects"} if objects else {}))
+
+
+def comparison(progress, manifest, words=False, objects=False):
     """Compares the lines written by each pass, and how the two reloadable indexes were built, with the sort manifest.
     Returns (differences, passes compared, what could not be compared and why): the loader only calls compliant what
     it has compared.
@@ -341,7 +359,7 @@ def comparison(progress, manifest, words=False):
     GreyCat says which passes it keeps a count of (`counted`): a graph written triple by triple keeps none, and only
     the indexes loaded since are compared; what is not compared is said. A count missing from the manifest is not
     compared either."""
-    expected = dict(PASS_COUNTS, **({"words": "words"} if words else {}))
+    expected = counted_passes(words, objects)
     counted = set(progress["counted"])
     gaps, compared, skipped = [], [], []
     for name, key in expected.items():
@@ -370,10 +388,10 @@ def comparison(progress, manifest, words=False):
     return gaps, compared, skipped
 
 
-def check_passes(progress, manifest, words=False):
+def check_passes(progress, manifest, words=False, objects=False):
     """Differences between the lines written by each pass and the sort manifest; an empty list if nothing differs in
     what could be compared (see `comparison`)."""
-    return comparison(progress, manifest, words)[0]
+    return comparison(progress, manifest, words, objects)[0]
 
 
 def final_message(seconds, compared, skipped, words, edited=False):
@@ -454,6 +472,15 @@ def words_to_reset(progress, manifest):
     sorted set's words.gz is emptied then reloaded from it."""
     return _to_reset(progress["words"], manifest.get("words"), progress["words_finished"],
                      progress["words_made"], made_of(manifest)["words"], "word index")
+
+
+def objects_to_reset(progress, manifest):
+    """Must the object sets be emptied, when RELOAD_OBJECTS asks for it? Returns (yes or no, the reason). They are
+    emptied unless their reload is under way: complete, they may hold sets left stale by removals one by one, which
+    only a reload makes again."""
+    if not progress["objects_finished"] and progress["objects"] > 0:
+        return False, f"reload already under way ({progress['objects']} lines written), the object sets are not emptied again"
+    return True, "object sets emptied, to be reloaded"
 
 
 def long_call(gc, fn, args, task_class=TASK_CLASS):
@@ -619,11 +646,11 @@ def bind(gc, graph, progress, stamp, manifest, opener, rows, record, work, size=
     return progress_of(gc, graph)
 
 
-def announce(gc, graph, stamp, manifest, words):
+def announce(gc, graph, stamp, manifest, words, objects=False):
     """Announces to GreyCat the number of lines of each pass, according to the manifest: it will refuse to declare
     complete an index that does not have that number of lines. Returns the passes without a count in the manifest."""
     made, missing = made_of(manifest), []
-    for name, key in dict(PASS_COUNTS, **({"words": "words"} if words else {})).items():
+    for name, key in counted_passes(words, objects).items():
         if key in manifest:
             gc.call("bulk_api::bulk_expect", [graph, stamp, name, manifest[key], made.get(name, 0)], 60)
         else:
@@ -882,11 +909,12 @@ def steady(run, hold, log=print, back=BACK, resumes=RESUMES, sleep=time.sleep, c
 
 def load(gc, graph, opener, rows, record, work, manifest, words=False, size=SLICE_SIZE, district=None, task_class=TASK_CLASS,
          log=print, stamp=None, redo_keys=False, redo_words=False, lease=LEASE, force=False, back=BACK, resumes=RESUMES,
-         sleep=time.sleep, pause=None):
+         sleep=time.sleep, pause=None, objects=False, redo_objects=False):
     """Loads a sorted graph into GreyCat, or resumes its load where GreyCat stands.
     `opener(file name)` returns a context that gives the local path of a sorted file.
     `rows` is the log already written, `record(line)` appends a line to it. `manifest` is the sort manifest.
     `redo_keys` and `redo_words` ask for an index to be emptied then reloaded (RELOAD_VALUE_KEYS, RELOAD_WORDS).
+    `objects` asks for the object sets (LOAD_OBJECTS), `redo_objects` for them emptied then reloaded (RELOAD_OBJECTS).
     `lease`: the lease of the hold (HOLD_LEASE_SECONDS); `force`: take over the hold of a dead loader without waiting (TAKE_OVER_HOLD);
     `back`, `resumes`: the wait for GreyCat to come back and the number of resumptions (see `steady`);
     `pause`: the wait between two heartbeats (see `Hold`).
@@ -895,7 +923,11 @@ def load(gc, graph, opener, rows, record, work, manifest, words=False, size=SLIC
     if words and "words" not in manifest:
         raise Stop("the word index is requested, but the manifest does not count the words: run the sort again "
                    "with SORT_WORDS_ONLY=1")
-    need_digests(manifest, ["words.gz"] if words else [])
+    objects = objects or redo_objects
+    if objects and "objects" not in manifest:
+        raise Stop("the object sets are requested, but the manifest does not count them: run the sort again "
+                   "with SORT_OBJECTS_ONLY=1")
+    need_digests(manifest, (["words.gz"] if words else []) + (["objects.gz"] if objects else []))
     stamp = stamp_of(manifest) if stamp is None else stamp
 
     def absent(error):
@@ -932,7 +964,7 @@ def load(gc, graph, opener, rows, record, work, manifest, words=False, size=SLIC
 
         def run():
             _load(client, graph, opener, run_log, noted, work, manifest, words, size, task_class, log, stamp, redo_keys, redo_words,
-                  hold.check)
+                  hold.check, objects, redo_objects)
             # The counters are read before reopening: the writes held at the door come back as soon as it opens, and a
             # link written at that moment would make the loader exit on "pending: 1 instead of 0".
             return stats_of(gc, graph)
@@ -1022,7 +1054,8 @@ def _release(held):
         signal.pthread_sigmask(signal.SIG_SETMASK, held)
 
 
-def _load(gc, graph, opener, rows, record, work, manifest, words, size, task_class, log, stamp, redo_keys, redo_words, check=None):
+def _load(gc, graph, opener, rows, record, work, manifest, words, size, task_class, log, stamp, redo_keys, redo_words, check=None,
+          objects=False, redo_objects=False):
     """The load itself, with the graph closed to single writes (see `load`)."""
     # where GreyCat stands: it is the authority, not the log
     progress = progress_of(gc, graph)
@@ -1039,7 +1072,9 @@ def _load(gc, graph, opener, rows, record, work, manifest, words, size, task_cla
         emptied = {}
         for asked, decide, fn, file, counts, label in (
                 (redo_keys, keys_to_reset, "bulk_api::bulk_reset_value_keys", "keys.gz", {"value_keys": 0, "finished": False}, "RELOAD_VALUE_KEYS"),
-                (redo_words, words_to_reset, "bulk_api::bulk_reset_words", "words.gz", {"words": 0, "words_finished": False}, "RELOAD_WORDS")):
+                (redo_words, words_to_reset, "bulk_api::bulk_reset_words", "words.gz", {"words": 0, "words_finished": False}, "RELOAD_WORDS"),
+                (redo_objects, objects_to_reset, "bulk_api::bulk_reset_objects", "objects.gz",
+                 {"objects": 0, "objects_finished": False}, "RELOAD_OBJECTS")):
             if asked and progress["terms"] == 0:
                 # a graph that holds nothing has no index to empty: the load that follows writes them all
                 log(f"{label}: the graph holds nothing yet, nothing to empty")
@@ -1061,11 +1096,12 @@ def _load(gc, graph, opener, rows, record, work, manifest, words, size, task_cla
         if emptied:
             # what has just been emptied must be reloaded, whatever happens: the pass restarts from zero
             progress = {**progress_of(gc, graph), **emptied}
-        announce(gc, graph, stamp, manifest, words)
+        announce(gc, graph, stamp, manifest, words, objects)
         wanted = plan(progress, False)
         token = uuid.uuid4().hex[:8]
         log(f"progress in GreyCat: {json.dumps(progress)}; passes to send: {', '.join(wanted) or 'none'}"
-            + (", then the words if their index is not complete" if words else ""))
+            + (", then the words if their index is not complete" if words else "")
+            + (", then the object sets if they are not complete" if objects else ""))
         for name in wanted:
             _, in_log = done_lines(rows, name)
             if in_log != held_lines(progress, name):
@@ -1101,6 +1137,27 @@ def _load(gc, graph, opener, rows, record, work, manifest, words, size, task_cla
             if plan(now, True)[-1:] == [WORDS_PASS[0]]:
                 run(*WORDS_PASS, held_lines(now, WORDS_PASS[0]))
                 long_call(gc, "bulk_api::bulk_words_finish", [graph, stamp], task_class)
+        if objects:
+            # The object sets: one more pass, on a graph whose load is finished, under the same hold. GreyCat refuses
+            # it on a graph that received or lost triples one by one since its sorted files.
+            now = {**progress_of(gc, graph), **{k: v for k, v in emptied.items() if k.startswith("objects")}}
+            if not now["objects_finished"]:
+                run(*OBJECTS_PASS, held_lines(now, OBJECTS_PASS[0]))
+                long_call(gc, "bulk_api::bulk_objects_finish", [graph, stamp], task_class)
+
+
+def objects_requested(asked, redo, manifest):
+    """Whether the object sets are loaded, and why. `asked`: LOAD_OBJECTS, None when it is not set; `redo`:
+    RELOAD_OBJECTS, which asks for them whatever LOAD_OBJECTS says. Not set, they are loaded when the manifest counts
+    them: a set sorted without them (before SORT_OBJECTS_ONLY) leaves them out, and says so."""
+    if redo:
+        return True, "object sets: RELOAD_OBJECTS=1, emptied then loaded again"
+    if asked is not None:
+        return asked, f"object sets: LOAD_OBJECTS={int(asked)}"
+    if "objects" in manifest:
+        return True, "object sets: loaded, the manifest counts them (LOAD_OBJECTS=0 leaves them out)"
+    return False, ("object sets: not loaded, the sorted set has none. SORT_OBJECTS_ONLY=1 then LOAD_OBJECTS=1 add them: "
+                   "without them, SELECT DISTINCT ?o WHERE { ?s <p> ?o } reads every triple of the predicate")
 
 
 def main():
@@ -1110,6 +1167,9 @@ def main():
     redo_keys, redo_words = common.switch(os.environ, "RELOAD_VALUE_KEYS"), common.switch(os.environ, "RELOAD_WORDS")
     # emptying the word index without reloading it would leave it empty: RELOAD_WORDS also asks for the word pass
     words = common.switch(os.environ, "LOAD_WORDS") or redo_words
+    # LOAD_OBJECTS not set: decided once the manifest is read (`objects_requested`)
+    asked_objects = common.switch(os.environ, "LOAD_OBJECTS") if os.environ.get("LOAD_OBJECTS", "") != "" else None
+    redo_objects = common.switch(os.environ, "RELOAD_OBJECTS")
     force = common.switch(os.environ, "TAKE_OVER_HOLD")
     # DISTRICT_SIZE is read here, with the others, before the Cellar and the GreyCat session
     district = common.district_size()
@@ -1138,6 +1198,8 @@ def main():
         with open(log_path, newline="") as f:
             rows = list(csv.DictReader(f))
     manifest = json.loads(s3.get_object(Bucket=common.BUCKET, Key=f"{prefix}/manifest.json")["Body"].read())
+    objects, why = objects_requested(asked_objects, redo_objects, manifest)
+    print(why, flush=True)
     # opening the session also waits for GreyCat to come back: the platform often restarts both applications together
     gc = back_again(common.target, sleep=lambda seconds: time.sleep(seconds), said=lambda error: print(
         f"GreyCat is not answering when the session opens ({type(error).__name__}: {error}): waiting for it to come back, "
@@ -1181,15 +1243,15 @@ def main():
             # the indexes are only emptied in `load`, once the graph is bound to the sorted set
             stats = load(gc, graph, lambda file: common.local_copy(s3, f"{prefix}/{file}"), rows, record, work, manifest, words,
                          district=district, log=lambda text: print(text, flush=True),
-                         redo_keys=redo_keys, redo_words=redo_words, force=force)
+                         redo_keys=redo_keys, redo_words=redo_words, force=force, objects=objects, redo_objects=redo_objects)
         finally:
             # the last upload may have failed: it is tried again on exit, whatever the exit
             f.flush()
             if unsent and not upload_log():
                 print(f"WARNING: the log could not be uploaded to the Cellar; it stays in {log_path}", flush=True)
     print(f"counters: {json.dumps(stats)}", flush=True)
-    pass_gaps, compared, skipped = comparison(progress_of(gc, graph), manifest, words)
-    gaps = check(stats, manifest, words) + pass_gaps
+    pass_gaps, compared, skipped = comparison(progress_of(gc, graph), manifest, words, objects)
+    gaps = check(stats, manifest, words, objects) + pass_gaps
     if gaps:
         raise Stop("differences from the manifest: " + "; ".join(gaps))
     print(final_message(time.time() - t0, compared, skipped, words, stats["edited"]), flush=True)

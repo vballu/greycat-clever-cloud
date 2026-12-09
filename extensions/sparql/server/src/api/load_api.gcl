@@ -45,6 +45,9 @@ type GraphStats {
     words_indexed: bool;
     /// text values written and not yet listed in the word index by the background indexing
     words_waiting: int;
+    /// true when every predicate of the graph has its set of distinct resource objects, kept by the writes
+    /// (`Graph.objects`): false on a graph of version 1, and on a graph loaded in bulk without its pass of object sets
+    objects_indexed: bool;
     /// subjects an index still lists although they no longer match, since a triple was removed
     ghosts: int;
     /// true when the graph holds triples its sorted files do not, or lacks some: its counts are no longer theirs
@@ -754,6 +757,56 @@ fn has_incoming(graph: String, s: String, p: String, o: String, max_scan: int): 
     return target.has_in(nP, nS);
 }
 
+/// The set of the distinct resource objects of a predicate, as `objects_of` gives it.
+@volatile
+type ObjectsOf {
+    /// `exact`, `overflow`, `mixed` or `stale` (`ObjectsState`); `absent` when the predicate has no set (it has no
+    /// triple); `unkept` when the graph keeps no sets (`GraphStats.objects_indexed` false)
+    state: String;
+    /// the objects of an `exact` set, in canonical N-Triples form, sorted; empty otherwise
+    members: Array<String>;
+}
+
+/// The set of the distinct resource objects of `predicate` in `graph` (`Graph.objects`), null when the graph does not
+/// exist. For the verification of a load (verify.py), which compares it with the triples: what a query answers from
+/// the set, without reading the triples. `Graph::OBJECTS_MAX` objects at most.
+@expose
+@permission("read")
+fn objects_of(graph: String, predicate: String): ObjectsOf? {
+    BridgeTasks::refuse();
+    var n = Graph::found(graph);
+    if (n == null) {
+        return null;
+    }
+    var g = n.resolve();
+    var members = Array<String> {};
+    if (g.objects_done != true) {
+        return ObjectsOf { state: "unkept", members: members };
+    }
+    var nP = g.find(NTriples::search_term(predicate));
+    if (nP == null || g.objects!!.get(nP) == null) {
+        return ObjectsOf { state: "absent", members: members };
+    }
+    var set = g.objects!!.get(nP)!!.resolve();
+    var held = set.members;
+    if (held != null) {
+        // bounded: `Graph::OBJECTS_MAX` objects at most
+        for (o, _ in held) {
+            members.add(o.resolve().term());
+        }
+    }
+    members.sort(SortOrder::asc);
+    var state = "exact";
+    if (set.state == ObjectsState::overflow) {
+        state = "overflow";
+    } else if (set.state == ObjectsState::mixed) {
+        state = "mixed";
+    } else if (set.state == ObjectsState::stale) {
+        state = "stale";
+    }
+    return ObjectsOf { state: state, members: members };
+}
+
 /// Counters and settings of a graph, null when the graph does not exist.
 @expose
 @permission("read")
@@ -782,6 +835,7 @@ fn stats(graph: String): GraphStats? {
         values_indexed: g.values_done == true,
         words_indexed: g.words_done == true,
         words_waiting: g.words_waiting(),
+        objects_indexed: g.objects_done == true,
         ghosts: g.ghosts!!,
         edited: g.is_edited(),
         closed: g.closed ?? 0,

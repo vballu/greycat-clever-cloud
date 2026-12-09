@@ -15,6 +15,8 @@
 /// 6. `bulk_value_keys`: which subjects hold which literal, by hash of the literal, sorted by hash.
 /// Then `bulk_finish` declares the two indexes complete: searches by predicate alone or by literal
 /// alone go through them from then on. Before that, such a search reads every resource.
+/// Two passes come after, each asked for or not: `bulk_words`, the word index, and `bulk_objects`, the distinct
+/// resource objects of each predicate (`Graph.objects`).
 /// Nothing is declared complete on trust. The loader binds the graph to its sorted set (`bulk_stamp`, or
 /// the proof of `bulk_adopt` for a graph already loaded), then says how many lines each pass must write (`bulk_expect`).
 /// `bulk_finish` and `bulk_words_finish` refuse a pass that does not hold what was announced, and an index
@@ -94,7 +96,7 @@ abstract type Bulk {
 
     /// The passes a count may be announced for.
     static fn passes(): Array<String> {
-        return ["dictionary", "values", "links", "incoming", "predicates", "value_keys", "words"];
+        return ["dictionary", "values", "links", "incoming", "predicates", "value_keys", "words", "objects"];
     }
 
     /// Refuses to empty an index of a graph that holds nothing. There is nothing to empty, and the mark "not
@@ -459,6 +461,9 @@ fn bulk_terms(graph: String, path: String, first_number: int, stamp: int): BulkR
         g.values_done = false;
         // the word index is a pass of its own, asked for or not
         g.words_done = false;
+        // so are the object sets: the passes write none, and none is kept until `bulk_objects_finish`
+        g.objects = null;
+        g.objects_done = null;
     }
     if (first_number > 0 && (!g.bulk_loading() || g.predicates_done == true)) {
         throw "graph ${graph} is finished: it takes no more terms, later triples are added one by one";
@@ -698,6 +703,104 @@ fn bulk_words(graph: String, path: String, before: int, stamp: int): BulkResult 
     return BulkResult { lines: lines, next: g.next_seq!! };
 }
 
+/// Pass 8, optional. Lines `predicate number<TAB>object number`, sorted by predicate number then object number, without
+/// duplicates: the distinct resource objects of each predicate (`Graph.objects`), from links.gz and values.gz
+/// (bulk_sort.py). Every predicate of the graph has lines: its objects when it has `Graph::OBJECTS_MAX` distinct
+/// resource objects at most and no literal object; otherwise one line, with `-1` as object when it has more
+/// (`overflow`), `-2` when it has a literal object (`mixed`).
+/// The writes keep the sets only once they are declared complete (`bulk_objects_finish`): from the first slice to the
+/// last, the graph must hold what its sorted files hold. A graph that received or lost a triple one by one since is
+/// refused at each slice, and at the end: its sets would not name what it holds. The loader holds the graph
+/// meanwhile, and sends every slice under that hold (`bulk_held_slice`), which writes the number of `Bulk::guard`: a
+/// write whose transaction overlaps a slice is refused, or makes it fail.
+fn bulk_objects(graph: String, path: String, before: int, stamp: int): BulkResult {
+    var file = Bulk::check(path);
+    var g = Bulk::numbered(graph);
+    Bulk::bound_to(g, graph, stamp);
+    if (g.bulk_loading()) {
+        throw "graph ${graph} is being loaded: its object sets come once its load is finished (bulk_finish)";
+    }
+    if (g.objects_done == true) {
+        throw "the object sets of graph ${graph} are complete: empty them with bulk_reset_objects before loading them again";
+    }
+    Bulk::unedited(g, graph);
+    Bulk::expect(g, "objects", before);
+    var sets = g.objects;
+    if (sets == null) {
+        sets = nodeIndex<node<Resource>, node<ObjectSet>> {};
+        g.objects = sets;
+    }
+    var by_seq = g.by_seq!!;
+    var lines = 0;
+    var reader = TextReader { path: file };
+    while (reader.can_read()) {
+        var line = reader.read();
+        if (line.size() > 0) {
+            var tab = line.indexOf('\t');
+            if (tab < 1) {
+                throw "expected two tab-separated fields: ${line}";
+            }
+            var predicate = by_seq.get(int::parse(line.slice(0, tab)))!!;
+            var object = int::parse(line.slice(tab + 1, line.size()));
+            if (object == -1) {
+                Graph::object_state(sets, predicate, ObjectsState::overflow);
+            } else if (object == -2) {
+                Graph::object_state(sets, predicate, ObjectsState::mixed);
+            } else if (object < 0) {
+                throw "object number ${object}: an object is a term number, -1 (more objects than kept) or -2 (a literal object)";
+            } else {
+                Graph::object_in(sets, predicate, by_seq.get(object)!!);
+            }
+            lines = lines + 1;
+        }
+    }
+    Bulk::advance(g, "objects", before + lines);
+    return BulkResult { lines: lines, next: g.next_seq!! };
+}
+
+/// Declares the object sets of `graph` complete, once pass 8 holds what was announced for it. From then on each
+/// write keeps them (`Graph.note_object`), and a query may read a set `exact` instead of the triples of its predicate.
+/// Without an announced count, a graph that holds triples and whose pass wrote nothing is refused.
+fn bulk_objects_finish(graph: String, stamp: int): bool {
+    var g = Bulk::numbered(graph);
+    Bulk::bound_to(g, graph, stamp);
+    if (g.objects_done == true) {
+        return true;
+    }
+    if (g.bulk_loading()) {
+        throw "graph ${graph} is being loaded: its object sets come once its load is finished (bulk_finish)";
+    }
+    Bulk::unedited(g, graph);
+    Bulk::complete(g, graph, "objects", g.triples > 0);
+    if (g.objects == null) {
+        g.objects = nodeIndex<node<Resource>, node<ObjectSet>> {};
+    }
+    g.objects_done = true;
+    return true;
+}
+
+/// Empties the object sets of `graph`, to load them again from the sorted set `stamp`, the one the graph is bound to
+/// (RELOAD_OBJECTS of bulk_load.py): sets left `stale` by removals are made again. Refused on a graph that received or
+/// lost triples one by one since its sorted files: it is proved first (`bulk_adopt`). Until `bulk_objects_finish`, a
+/// query reads the triples.
+fn bulk_reset_objects(graph: String, stamp: int): bool {
+    var g = Bulk::numbered(graph);
+    Bulk::bound_to(g, graph, stamp);
+    Bulk::holding(g, graph);
+    // a write whose transaction began before this one is refused when it ends, or this emptying is
+    Bulk::guard(g);
+    if (g.objects_done != true && Bulk::done(g, "objects") == 0) {
+        // nothing loaded since the last emptying, or never loaded: a loader cut after the emptying asks again
+        return true;
+    }
+    Bulk::unedited(g, graph);
+    g.objects = null;
+    g.objects_done = null;
+    Bulk::forget(g, "objects");
+    Bulk::advance(g, "objects", 0);
+    return true;
+}
+
 /// Holds `graph`, closed to one-by-one writes, for the loader of the sorted set `stamp` launched under `mark`: a
 /// proof, the emptying of an index and the passes that load it again need a graph that stands still. A write is
 /// refused at once, with the reason (`Graph.writable`); reads go on. False when the graph does not exist yet.
@@ -821,9 +924,12 @@ type BulkProgress {
     predicates: int;
     value_keys: int;
     words: int;
+    objects: int;
     /// true once `bulk_finish` was called: the graph takes no more slices of passes 1 to 6
     finished: bool;
     words_finished: bool;
+    /// true once the object sets are complete (`bulk_objects_finish`, or a graph created with them)
+    objects_finished: bool;
     /// true once the graph is bound to a sorted set (`bulk_stamp`, `bulk_adopt`)
     stamped: bool;
     /// the passes whose count is kept: the only ones that can be compared with the manifest of the sort. A graph
@@ -850,7 +956,7 @@ type BulkProgress {
 fn bulk_progress(graph: String): BulkProgress {
     var n = Graph::by_name(graph);
     if (n == null) {
-        return BulkProgress { terms: 0, dictionary: 0, values: 0, links: 0, incoming: 0, predicates: 0, value_keys: 0, words: 0, finished: false, words_finished: false, stamped: false, counted: Array<String> {}, value_keys_made: 0, words_made: 0, adopting: 0, adopt_terms: 0, adopt_values: 0, adopt_links: 0, adopt_incoming: 0, loaded: false, sort: 0 };
+        return BulkProgress { terms: 0, dictionary: 0, values: 0, links: 0, incoming: 0, predicates: 0, value_keys: 0, words: 0, objects: 0, finished: false, words_finished: false, objects_finished: false, stamped: false, counted: Array<String> {}, value_keys_made: 0, words_made: 0, adopting: 0, adopt_terms: 0, adopt_values: 0, adopt_links: 0, adopt_incoming: 0, loaded: false, sort: 0 };
     }
     var g = n.resolve();
     var counted = Array<String> {};
@@ -873,9 +979,11 @@ fn bulk_progress(graph: String): BulkProgress {
         predicates: Bulk::done(g, "predicates"),
         value_keys: Bulk::done(g, "value_keys"),
         words: Bulk::done(g, "words"),
+        objects: Bulk::done(g, "objects"),
         // finished means loaded: a graph just created, still empty, is not being loaded either
         finished: !g.bulk_loading() && (g.next_seq!! > 0 || g.resource_count() > 0),
         words_finished: g.words_done == true,
+        objects_finished: g.objects_done == true,
         stamped: g.bulk_progress?.get("sort") != null,
         counted: counted,
         value_keys_made: g.bulk_progress?.get("made_value_keys") ?? 0,
@@ -1053,6 +1161,15 @@ fn bulk_adopt(graph: String, terms: int, values: int, links: int, incoming: int,
         // the graph matches its sorted files, and what comes one by one from now on waits in the queue of its index
         progress.set("words_live", 1);
     }
+    if (g.objects_done != true) {
+        // object sets begun from the files of another sorted set, numbered otherwise: the pass starts again
+        g.objects = null;
+        g.objects_done = null;
+        Bulk::forget(g, "objects");
+        if (progress.get("objects") != null) {
+            progress.set("objects", 0);
+        }
+    }
     progress.remove("adopt_sort");
     progress.set("sort", stamp);
     // a write that runs at the same instant also writes these: one of the two is refused (`Graph.note_edit`)
@@ -1211,7 +1328,8 @@ fn bulk_finish(graph: String, stamp: int): bool {
 ///
 /// One slice of a pass or of a proof. `pass` is the name of the function that writes it: `bulk_terms`,
 /// `bulk_dictionary`, `bulk_values`, `bulk_links`, `bulk_incoming`, `bulk_predicates`, `bulk_value_keys`, `bulk_words`,
-/// `bulk_adopt_terms`, `bulk_adopt_values`, `bulk_adopt_links`, `bulk_adopt_incoming`. The other parameters are its own.
+/// `bulk_objects`, `bulk_adopt_terms`, `bulk_adopt_values`, `bulk_adopt_links`, `bulk_adopt_incoming`. The other
+/// parameters are its own.
 @expose
 @permission("load")
 fn bulk_held_slice(pass: String, graph: String, path: String, before: int, stamp: int, mark: int): BulkResult {
@@ -1240,6 +1358,9 @@ fn bulk_held_slice(pass: String, graph: String, path: String, before: int, stamp
     if (pass == "bulk_words") {
         return bulk_words(graph, path, before, stamp);
     }
+    if (pass == "bulk_objects") {
+        return bulk_objects(graph, path, before, stamp);
+    }
     if (pass == "bulk_adopt_terms") {
         return bulk_adopt_terms(graph, path, before, stamp);
     }
@@ -1256,7 +1377,8 @@ fn bulk_held_slice(pass: String, graph: String, path: String, before: int, stamp
 }
 
 /// One step that takes the graph and its sorted set, and nothing else. `step` is the name of the function that
-/// does it: `bulk_stamp`, `bulk_reset_words`, `bulk_reset_value_keys`, `bulk_finish`, `bulk_words_finish`.
+/// does it: `bulk_stamp`, `bulk_reset_words`, `bulk_reset_value_keys`, `bulk_reset_objects`, `bulk_finish`,
+/// `bulk_words_finish`, `bulk_objects_finish`.
 @expose
 @permission("load")
 fn bulk_held_step(step: String, graph: String, stamp: int, mark: int): bool {
@@ -1275,6 +1397,12 @@ fn bulk_held_step(step: String, graph: String, stamp: int, mark: int): bool {
     }
     if (step == "bulk_words_finish") {
         return bulk_words_finish(graph, stamp);
+    }
+    if (step == "bulk_reset_objects") {
+        return bulk_reset_objects(graph, stamp);
+    }
+    if (step == "bulk_objects_finish") {
+        return bulk_objects_finish(graph, stamp);
     }
     throw "unknown step: ${step}";
 }

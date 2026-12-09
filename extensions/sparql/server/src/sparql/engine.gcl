@@ -207,6 +207,10 @@ type SpLimits {
     /// The cut of a query read in rounds, until the first pattern that reads triples takes it (`bgp_raw`), or a
     /// UNION gives it to its branches in turn; null otherwise.
     first: SpFirstRead?;
+    /// The predicate of `SELECT DISTINCT ?o WHERE { ?s <p> ?o }` (`objects_asked`), for the reading of that pattern
+    /// alone: a graph that keeps the distinct objects of the predicate gives them instead of its triples (`read`).
+    /// Null otherwise.
+    objects: String?;
     /// what the token of the caller lets it read; null when the caller reads everything
     rights: SpRights?;
     /// the most bytes a value computed by the query may hold; 0 for no limit
@@ -291,7 +295,7 @@ type SpLimits {
         if (seconds > 0) {
             deadline = time::now() + duration::new(seconds, DurationUnit::seconds);
         }
-        return SpLimits { deadline: deadline, rows_max: rows_max, ticks: 0, wanted: 0, cut: false, first: null, rights: null, value_max: SpLimits::setting("TRIPLESTORE_VALUE_MAX_KIB", 1024) * 1024, blank: 0, mark: "",
+        return SpLimits { deadline: deadline, rows_max: rows_max, ticks: 0, wanted: 0, cut: false, first: null, objects: null, rights: null, value_max: SpLimits::setting("TRIPLESTORE_VALUE_MAX_KIB", 1024) * 1024, blank: 0, mark: "",
             made_max: SpLimits::setting("TRIPLESTORE_QUERY_MEMORY_MAX_MIB", 256) * 1024 * 1024, made: 0, live: 0, peak: 0, now: null, nonce: null, asked_of: null, asked: null, asked_groups: 0,
             reads: null, read_share: SpLimits::setting("TRIPLESTORE_READ_WEIGHT_PERCENT", SpLimits::READ_SHARE), read_made: 0,
             text_max: SpLimits::setting("TRIPLESTORE_QUERY_TEXT_MAX_KIB", 512) * 1024, answer_max: SpLimits::setting("TRIPLESTORE_RESPONSE_MAX_MIB", 64) * 1024 * 1024,
@@ -3511,6 +3515,9 @@ abstract type SpEngine {
             limits.load();
             return;
         }
+        if (p != null && s == null && o == null && limits.objects == p && SpEngine::read_objects(g, name, p, into, limits)) {
+            return;
+        }
         var phase = 0;
         var pos = 0;
         var inner = 0;
@@ -3559,6 +3566,49 @@ abstract type SpEngine {
             pos = c.next_pos;
             inner = c.next_inner;
         }
+    }
+
+    /// The distinct objects of the predicate `p` in one graph, from the set the graph keeps of them (`Graph.objects`),
+    /// one row each with an empty subject: the reading of `SELECT DISTINCT ?o WHERE { ?s <p> ?o }`, whose `?s` is used
+    /// nowhere else (`objects_asked`). False, and nothing read, when the graph keeps no `exact` set for `p`: its triples
+    /// are then read. The rights of the token are applied by `read` before (the graph, a hidden predicate).
+    /// The set, its list and the resource of each object are counted in what the query read from storage.
+    static fn read_objects(g: Graph, name: String, p: String, into: Array<TripleRow>, limits: SpLimits): bool {
+        var nP = g.find(p);
+        if (nP == null) {
+            return false;
+        }
+        var n = g.exact_objects(nP);
+        if (n == null) {
+            return false;
+        }
+        var members = n.resolve().members!!;
+        var ledger = limits.ledger();
+        if (ledger != null) {
+            ledger.block(n);
+            ledger.reach(members, members.size());
+        }
+        var first = into.size();
+        // bounded: `Graph::OBJECTS_MAX` objects at most
+        for (object, _ in members) {
+            limits.work(1);
+            if (limits.wanted > 0 && into.size() - first >= limits.wanted) {
+                // the rest is not read: a join under a LIMIT reads further if it needs to
+                limits.cut = true;
+                break;
+            }
+            var term = "";
+            if (ledger != null) {
+                term = ledger.resource(object).term();
+            } else {
+                term = object.resolve().term();
+            }
+            into.add(TripleRow { g: name, s: "", p: p, o: term });
+            limits.hold(SpLimits::ROW + p.size() + term.size());
+        }
+        limits.load();
+        limits.check(into.size());
+        return true;
     }
 
     /// True when a value carries all the words of a question, both given as literals: the function
@@ -5168,6 +5218,44 @@ abstract type SpEngine {
         return out;
     }
 
+    /// The predicate of `SELECT DISTINCT ?o WHERE { ?s <p> ?o }`, the pattern alone or under `GRAPH <g>`: `?o` the only
+    /// variable returned, `?s` another variable, used nowhere else; nothing grouped, ordered, filtered or joined, no
+    /// path. Its answer is the distinct objects of `<p>`, which a graph may keep apart (`read_objects`): the reading of
+    /// its triples is not needed. Null for any other query, and inside EXISTS, or when values come in.
+    static fn objects_asked(q: SpQuery, input: Array<Map<String, String>>, ctx: SpContext): String? {
+        var projection = q.projection;
+        if (q.form != "select" || !q.distinct || q.grouped || q.order.size() > 0 || q.having.size() > 0 || q.values != null || projection == null
+            || projection.size() != 1 || projection[0].expr != null || ctx.outer != null || input.size() != 1 || input[0].size() != 0) {
+            return null;
+        }
+        var t = SpEngine::objects_triple(q.pattern, false);
+        if (t == null || !t.s.variable || t.p.variable || !t.o.variable || t.s.value == t.o.value || projection[0].name != t.o.value) {
+            return null;
+        }
+        return t.p.value;
+    }
+
+    /// The one triple pattern of a pattern made of it alone: in groups of one part without a filter, under one GRAPH
+    /// with a graph named at most. Null for any other pattern.
+    static fn objects_triple(pattern: SpPattern, graphed: bool): SpTriple? {
+        if (pattern.kind == "bgp") {
+            if (pattern.triples.size() != 1 || pattern.triples[0].path != null) {
+                return null;
+            }
+            return pattern.triples[0];
+        }
+        if (pattern.kind == "graph") {
+            if (graphed || pattern.graph!!.variable) {
+                return null;
+            }
+            return SpEngine::objects_triple(pattern.parts[0], true);
+        }
+        if (pattern.kind == "group" && pattern.filters.size() == 0 && pattern.parts.size() == 1) {
+            return SpEngine::objects_triple(pattern.parts[0], graphed);
+        }
+        return null;
+    }
+
     /// True for a pattern made of one triple pattern, without a path and without a filter.
     static fn one_triple(pattern: SpPattern, limits: SpLimits): bool {
         return SpEngine::short_read(pattern, null, limits);
@@ -5373,11 +5461,17 @@ abstract type SpEngine {
         if (early) {
             ctx.limits.wanted = q.offset + limit!!;
         }
+        // the distinct objects of one predicate: a graph that keeps them gives them instead of its triples, in the
+        // rounds of a LIMIT as in a whole reading
+        ctx.limits.objects = SpEngine::objects_asked(q, input, ctx);
         if (bounded && !early && SpEngine::cuttable(q.pattern, limits)) {
-            return SpEngine::rounds(q, input, ctx);
+            var cut = SpEngine::rounds(q, input, ctx);
+            ctx.limits.objects = null;
+            return cut;
         }
         var found = SpEngine::with_values(q.pattern, q.values, q.grouped, input, ctx);
         ctx.limits.wanted = 0;
+        ctx.limits.objects = null;
         return SpEngine::rendered(q, found, ctx);
     }
 

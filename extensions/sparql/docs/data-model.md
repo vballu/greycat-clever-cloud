@@ -47,6 +47,30 @@ The indexes return subjects, not triples. The read then visits each subject and 
 
 Removals do not clean the indexes. An entry that no longer matches is a "ghost". When the triple comes back, the ghost is reused, so a list never holds the same subject twice.
 
+### Object sets
+
+Each graph also keeps, for each predicate, the set of its distinct resource objects, up to 4,096 of them (`Graph::OBJECTS_MAX`). `SELECT DISTINCT ?o WHERE { ?s <p> ?o }` is answered from the set, without reading the triples of the predicate: the first query of many tools on an unknown endpoint, `SELECT DISTINCT ?t WHERE { ?s a ?t }`, reads a few thousand nodes instead of every type triple.
+
+A set is exact or not used, never a ghost:
+
+| State | Meaning | Read by queries |
+|---|---|---|
+| `exact` | Every distinct resource object of the predicate, and no literal object | Yes |
+| `overflow` | More than 4,096 distinct objects | No: the triples are read |
+| `mixed` | The predicate has a literal object | No |
+| `stale` | A triple of the predicate was removed one by one | No, until the sets are loaded again (`RELOAD_OBJECTS=1`) |
+
+| Event | What it writes |
+|---|---|
+| A triple added | One lookup in the set of its predicate. A write only when the object is new for an `exact` set: 4,097 writes per predicate at most over the life of the graph |
+| A triple removed | The set of its predicate becomes `stale`, once |
+| `CLEAR` | Empty sets, kept from then on |
+| Bulk load | No set, until the pass of object sets (below) |
+
+The query must have exactly that shape: `DISTINCT`, `?o` the only variable returned, `?s` used nowhere else, one triple pattern, alone or under `GRAPH` with a graph named, without a path, a filter, a group, an order or `VALUES`. Its LIMIT and OFFSET apply as usual. The rights of a token, `FROM` and the union of the graphs apply as to any read: each graph read answers from its set when it has an exact one, from its triples otherwise.
+
+On a graph edited every day, sets go stale one after the other: they help on graphs loaded in bulk and rarely edited. A graph stored by version 1 keeps no sets, whatever is written to it; it answers from its triples, as before. `load_api::stats` says whether a graph keeps its sets (`objects_indexed`), and `load_api::objects_of(graph, predicate)` gives the state and the objects of one set.
+
 <details>
 <summary>The IRI dictionary and its hashes</summary>
 
@@ -108,8 +132,9 @@ A tidying round can conflict with a write to the same graph. GreyCat then refuse
 | `load_api::remove_triples(graph, lines)` | Removes values from their subject, links from both ends or from the queue |
 | `load_api::clear_graph`, `drop_graph`, `rename_graph` | Without copying |
 | `load_api::tidy(graph)` | Tidies one district now, whatever the state |
-| `load_api::stats(graph)` | Counters: resources, triples, values, links, `pending`, `tidied`, `loading` |
+| `load_api::stats(graph)` | Counters: resources, triples, values, links, `pending`, `tidied`, `loading`, `objects_indexed` |
 | `load_api::has_incoming(graph, s, p, o, max_scan)` | Whether a link can be read from its object; used by `verify.py` |
+| `load_api::objects_of(graph, predicate)` | The state and the objects of the object set of a predicate; used by `verify.py` |
 | `load_api::start_tidying()` | Registers the tidying and word indexing tasks; called at server start |
 
 </details>
@@ -143,8 +168,11 @@ The bulk load is how a large dataset enters a new graph. The tools sort the data
 | 7 | `bulk_api::bulk_value_keys` | `keys.gz` | The value index |
 | Words, optional | `bulk_api::bulk_words` | `words.gz` | The word index |
 | Finish | `bulk_api::bulk_finish` | | Declares the indexes complete: the graph becomes queryable |
+| Object sets, optional | `bulk_api::bulk_objects`, then `bulk_objects_finish` | `objects.gz` | The object sets, on a finished load |
 
 `bulk_load.py` cuts each file into slices of `CHUNK_LINES` lines: one slice is one background task and one transaction. Until `bulk_finish`, the graph is held: closed to every other write and skipped by queries (a query that names it gets an error). The loader holds it for its launch (`bulk_api::bulk_hold`) and sends every slice and step signed with the mark of that launch, through `bulk_api::bulk_held_slice` and `bulk_api::bulk_held_step`: the functions of the table are not exposed, and GreyCat refuses the call of a launch that no longer holds the graph. How to run it is in [tools/README.md](../tools/README.md).
+
+The pass of object sets runs on a graph whose load is finished, held closed to one-by-one writes while queries go on: they read the triples until `bulk_objects_finish`. GreyCat refuses it on a graph that received or lost triples one by one since its sorted files (`edited` in `load_api::stats`): its sets would not say what it holds. Such a graph is first proved to hold its sorted set again (`bulk_api::bulk_adopt`).
 
 ## Permissions
 
@@ -155,7 +183,7 @@ Every exposed function declares its permission. None is open to GreyCat's `api` 
 
 | Permission | Functions |
 |---|---|
-| `read` | `sparql_api` reads, `load_api::stats`, `count`, `has_incoming`, `revocation_api::taken_back`, `diagnostic::storage_bytes` |
+| `read` | `sparql_api` reads, `load_api::stats`, `count`, `has_incoming`, `objects_of`, `revocation_api::taken_back`, `diagnostic::storage_bytes` |
 | `write` | `sparql_api::update_counted`, `sparql_api::update_within_counted`, `load_api::apply_within`: the writes counted against a client's write quota. The bridge's write account calls only these. |
 | `load` | The rest of `load_api` (including `task_states`), the exposed functions of `bulk_api` (`bulk_hold`, `bulk_beat`, `bulk_release`, `bulk_open`, `bulk_progress`, `bulk_held_slice`, `bulk_held_step`, `bulk_held_expect`, `bulk_held_adopt`, `bulk_fold`, `bulk_forms`), and the uncounted writes `sparql_api::update`, `sparql_api::update_within`, `load_api::apply` |
 | `maintenance` | `diagnostic::compact`, `diagnostic::wait`, `diagnostic::reads` |

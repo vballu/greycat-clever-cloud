@@ -16,6 +16,10 @@ The outputs go to SORTED_SET_PREFIX in the Cellar:
 - keys.gz: `hash<TAB>subject number`, one pair per line, in hash order.
   This is the value index. The hash is computed over the predicate and the whole value together:
   a given value is carried by far fewer subjects for one predicate;
+- objects.gz: `predicate number<TAB>object number`, in predicate then object order: the distinct resource objects
+  of each predicate that has OBJECTS_MAX of them at most and no literal object; one line per other predicate, with
+  -1 as object beyond OBJECTS_MAX objects, -2 for a predicate with a literal object. GreyCat keeps them apart
+  (`Graph.objects`) to answer `SELECT DISTINCT ?o WHERE { ?s <p> ?o }` without reading every triple of the predicate;
 - manifest.json: the counts.
 Terms are written in Oxigraph's canonical form, the one GreyCat stores.
 Duplicate triples are removed by the sort.
@@ -29,6 +33,8 @@ present in SORTED_SET_PREFIX. When the loader reports "value index key: index bu
 loads the value index again from the new keys.gz.
 With SORT_DICTIONARY_ONLY=1, only dictionary.gz is produced, from terms.gz.
 With SORT_WORDS_ONLY=1, only words.gz is produced, from values.gz: the word index, a separate pass.
+With SORT_OBJECTS_ONLY=1, only objects.gz is produced, from values.gz and links.gz: for a set sorted before the object
+sets existed. The sort prints how many distinct objects the predicates have, to judge OBJECTS_MAX.
 A partial mode reads files of the set back: each one is compared with the manifest's fingerprint before it is used.
 Words are split the way GreyCat splits them: the sort reads from word_table.tsv what GreyCat does with each
 character (word_table.py), and does not use Python's Unicode tables, which change from one version to the next.
@@ -44,7 +50,7 @@ The passes:
    Values come out as they are. Links go back to a sort by object;
 3. the links sorted by object are read alongside the addresses: the object becomes its number.
    This is the incoming links file. The same lines go back to a sort by subject number;
-4. the numbered values and links are read back to derive the two indexes.
+4. the numbered values and links are read back to derive the two indexes, then the object sets.
 """
 
 import contextlib
@@ -65,7 +71,10 @@ if not re.fullmatch(r"[1-9][0-9]{0,6}[KMG]", SORT_MEMORY):
     # passed as is to the sort command: a number followed by K, M or G, nothing else
     raise SystemExit(f"SORT_MEMORY must be a whole number followed by K, M or G (2G by default), got {SORT_MEMORY!r}")
 INDEX_OUTPUTS = ("predicates.gz", "keys.gz")
-OUTPUTS = ("terms.gz", "dictionary.gz", "values.gz", "links.gz", "incoming.gz", *INDEX_OUTPUTS, "manifest.json")
+OUTPUTS = ("terms.gz", "dictionary.gz", "values.gz", "links.gz", "incoming.gz", *INDEX_OUTPUTS, "objects.gz", "manifest.json")
+# The most distinct resource objects GreyCat keeps for one predicate: the same number as `Graph::OBJECTS_MAX`
+# (graph.gcl). A predicate with more is written as -1 in objects.gz.
+OBJECTS_MAX = 4096
 NUMERIC = ("-t", "\t", "-k1,1n", "-k2,2n", "-k3,3n")
 NUMERIC_PAIRS = ("-u", "-t", "\t", "-k1,1n", "-k2,2n")
 
@@ -341,7 +350,8 @@ def index_files(terms_path, values_path, links_path, out, work, memory=None):
 
 # the files of a sorted set whose fingerprint the manifest carries, and the manifest count that gives their lines
 DIGESTED = {"terms.gz": "addresses", "dictionary.gz": "addresses", "values.gz": "values", "links.gz": "links",
-            "incoming.gz": "links", "predicates.gz": "predicate_pairs", "keys.gz": "keys", "words.gz": "words"}
+            "incoming.gz": "links", "predicates.gz": "predicate_pairs", "keys.gz": "keys", "words.gz": "words",
+            "objects.gz": "objects"}
 # those that make up the dataset: the indexes are rebuilt from them without changing the dataset
 DATA_FILES = ("terms.gz", "values.gz", "links.gz")
 
@@ -394,6 +404,59 @@ def words_into(manifest, values_path, out_path, work, memory=None):
     manifest["words"] = words_file(values_path, out_path, work, memory)
     manifest["word_split"] = words_cut()
     note_digest(manifest, "words.gz", out_path)
+    return manifest
+
+
+def objects_file(values_path, links_path, out_path):
+    """The object sets, objects.gz: for each predicate, its distinct resource objects when it has OBJECTS_MAX of them at
+    most and no literal object; otherwise one line, `predicate<TAB>-1` beyond OBJECTS_MAX objects, `predicate<TAB>-2`
+    for a predicate with a literal object. In predicate then object order, as numbers. One reading of each file, and
+    OBJECTS_MAX + 1 objects per predicate held at most. Returns (lines, sizes): for each predicate, its number of objects,
+    or -1, or -2."""
+    mixed = {line.split(b"\t", 2)[1] for line in read_gz(values_path)}
+    kept, over = {}, set()
+    for line in read_gz(links_path):
+        _, pid, oid = line.split(b"\t", 2)
+        if pid in mixed or pid in over:
+            continue
+        objects = kept.setdefault(pid, set())
+        objects.add(oid)
+        if len(objects) > OBJECTS_MAX:
+            del kept[pid]
+            over.add(pid)
+    sizes = {**{int(p): -2 for p in mixed}, **{int(p): -1 for p in over}, **{int(p): len(o) for p, o in kept.items()}}
+    lines = 0
+    with plain_gz(out_path) as out:
+        for p in sorted(sizes):
+            if sizes[p] < 0:
+                out.write(b"%d\t%d\n" % (p, sizes[p]))
+                lines += 1
+                continue
+            for o in sorted(int(o) for o in kept[b"%d" % p]):
+                out.write(b"%d\t%d\n" % (p, o))
+            lines += sizes[p]
+    return lines, sizes
+
+
+def objects_summary(sizes):
+    """What the object sets keep, in one line: how many predicates by number of distinct objects, how many beyond
+    OBJECTS_MAX or with a literal object, and the largest sets kept. To judge OBJECTS_MAX on a dataset."""
+    kept = sorted((n, p) for p, n in sizes.items() if n >= 0)
+    bounds = [16, 256, 1024, OBJECTS_MAX]
+    spread = ", ".join(f"up to {b}: {sum(1 for n, _ in kept if (bounds[i - 1] if i else 0) < n <= b)}" for i, b in enumerate(bounds))
+    largest = ", ".join(f"predicate {p}: {n}" for n, p in reversed(kept[-5:]))
+    over = sum(1 for n in sizes.values() if n == -1)
+    mixed = sum(1 for n in sizes.values() if n == -2)
+    return (f"object sets: {len(kept)} predicates kept ({spread}), {over} beyond {OBJECTS_MAX} objects, {mixed} with a literal "
+            f"object; largest kept: {largest or 'none'}")
+
+
+def objects_into(manifest, values_path, links_path, out_path, log=print):
+    """Builds objects.gz and describes it in the manifest: its count, its fingerprint, and the ceiling that built it."""
+    manifest["objects"], sizes = objects_file(values_path, links_path, out_path)
+    manifest["objects_max"] = OBJECTS_MAX
+    note_digest(manifest, "objects.gz", out_path)
+    log(objects_summary(sizes))
     return manifest
 
 
@@ -484,9 +547,11 @@ def sort_all(items, out, work, log=print, rejected=None):
     by_object.unlink()
     log(f"pass 3: links sorted, {time.time() - t0:.0f} s")
     n_pairs, n_keys = index_files(out / "terms.gz", out / "values.gz", out / "links.gz", out, work)
+    n_objects, sizes = objects_file(out / "values.gz", out / "links.gz", out / "objects.gz")
     manifest = {"read": read, "triples": n_values + n_links, "duplicates": read - n_values - n_links,
                 "addresses": n_terms, "predicates": len(predicates), "values": n_values, "links": n_links,
-                "predicate_pairs": n_pairs, "keys": n_keys, "value_key": VALUE_KEY}
+                "predicate_pairs": n_pairs, "keys": n_keys, "value_key": VALUE_KEY, "objects": n_objects,
+                "objects_max": OBJECTS_MAX}
     if rejected is not None:
         manifest["rejects"] = len(rejected)
     # the content fingerprint of each file, which the loader recomputes before using it, and that of the dataset
@@ -495,7 +560,9 @@ def sort_all(items, out, work, log=print, rejected=None):
     manifest["fingerprint"] = data_of(manifest["hashes"])
     manifest["seconds"] = round(time.time() - t0)
     (out / "manifest.json").write_text(json.dumps(manifest, indent=1))
-    log(f"pass 4: {n_pairs} predicate and subject pairs, {n_keys} value hashes; sort finished in {manifest['seconds']} s")
+    log(f"pass 4: {n_pairs} predicate and subject pairs, {n_keys} value hashes, {n_objects} lines of object sets; sort "
+        f"finished in {manifest['seconds']} s")
+    log(objects_summary(sizes))
     if rejected:
         log(f"SET ASIDE: {rejected}")
     return manifest
@@ -543,7 +610,7 @@ def main():
     names = OUTPUTS
     # Each mode is read before it is counted: a mode set to 0 or left empty is not requested.
     modes = []
-    for mode in ("SORT_DICTIONARY_ONLY", "SORT_WORDS_ONLY", "SORT_INDEXES_ONLY"):
+    for mode in ("SORT_DICTIONARY_ONLY", "SORT_WORDS_ONLY", "SORT_INDEXES_ONLY", "SORT_OBJECTS_ONLY"):
         try:
             if common.switch(os.environ, mode):
                 modes.append(mode)
@@ -577,6 +644,15 @@ def main():
         (out / "manifest.json").write_text(json.dumps(manifest, indent=1))
         log(f"words: {manifest['words']} word and subject pairs, {manifest['words_seconds']} s")
         names = ("words.gz", "manifest.json")
+    elif "SORT_OBJECTS_ONLY" in modes:
+        t0 = time.time()
+        manifest = stored_manifest()
+        with read("values.gz", manifest) as values, read("links.gz", manifest) as links:
+            objects_into(manifest, values, links, out / "objects.gz", log)
+        manifest["objects_seconds"] = round(time.time() - t0)
+        (out / "manifest.json").write_text(json.dumps(manifest, indent=1))
+        log(f"object sets: {manifest['objects']} lines, {manifest['objects_seconds']} s")
+        names = ("objects.gz", "manifest.json")
     elif "SORT_INDEXES_ONLY" in modes:
         t0 = time.time()
         manifest = stored_manifest()

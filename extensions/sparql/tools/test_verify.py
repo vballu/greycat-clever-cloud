@@ -249,3 +249,32 @@ def test_a_verification_without_a_source_stops_before_the_cellar_and_greycat(mon
     monkeypatch.setenv("TARGET_GRAPH", "g")
     with pytest.raises(SystemExit, match="SOURCE_KEY or SOURCE_PREFIX"):
         verify.main()
+
+
+def test_the_object_sets_are_compared_with_the_triples_of_the_sample():
+    """An exact set must name the object of every sample triple of its predicate, and every object it names must be the
+    object of a triple; a predicate of the graph needs a set. A set given up says nothing: not compared."""
+    stored = {("<a>", "<type>", "<C>"), ("<b>", "<type>", "<D>"), ("<a>", "<many>", "<x>"), ("<a>", "<name>", '"n"')}
+    sets = {"<type>": {"state": "exact", "members": ["<C>", "<D>"]}, "<many>": {"state": "overflow", "members": []},
+            "<name>": {"state": "mixed", "members": []}}
+
+    def objects_of(graph, p):
+        return sets.get(p, {"state": "absent", "members": []})
+
+    def match(graph, s, p, o):
+        return {"rows": [{"s": t[0]} for t in stored if t[1:] == (p, o) and s in (None, t[0])]}
+
+    sample = sorted(stored)
+    assert verify.by_objects(sample, "g", objects_of, match) == (2, [], 0)
+    # an object missing from its set, an object no triple has, a predicate without a set
+    sets["<type>"] = {"state": "exact", "members": ["<C>", "<Ghost>"]}
+    probed, wrong, skipped = verify.by_objects([*sample, ("<c>", "<other>", "<y>")], "g", objects_of, match)
+    assert (probed, skipped) == (3, 0)
+    assert sorted(w[3] for w in wrong) == ["an object missing from its set", "an object of the set that no triple has",
+                                          "no object set for a predicate of the graph"]
+    # beyond the predicates compared: not probed, and the report says so
+    assert verify.by_objects(sample, "g", objects_of, match, predicates=1)[2] == 3
+    out = verify.report("k", "g", 4, 4, {**STATS, "objects_indexed": True}, sample, [], (2, [], 0), objects=(3, wrong, 1))
+    assert not out["complete"] and "object sets: 1 sample triples not probed (beyond 100 predicates)" in out["unchecked"]
+    # a graph without object sets is complete: they are optional
+    assert verify.report("k", "g", 4, 4, STATS, sample, [], (2, [], 0))["object_sets"] is False

@@ -62,6 +62,9 @@ def test_every_exposed_function_names_its_permission():
     assert functions["diagnostic::storage_bytes"] == "read"
     assert functions["revocation_api::take_back"] == functions["revocation_api::give_back"] == "revoke"
     assert functions["load_api::task_states"] == "load"
+    # the object sets a query reads instead of the triples: read, like the triples they come from (load_api::stats,
+    # load_api::has_incoming), and like them closed to a bridge task (`BridgeTasks::refuse`)
+    assert functions["load_api::objects_of"] == functions["load_api::stats"] == functions["load_api::has_incoming"] == "read"
 
 
 def test_writing_is_only_the_counted_functions_of_the_bridge():

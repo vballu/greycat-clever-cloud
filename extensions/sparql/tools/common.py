@@ -163,8 +163,9 @@ class Signed(list):
 # reads (bulk_progress, load_api::stats) change nothing and are not signed. The hold, the heartbeat and the release
 # already carry the mark (bulk_hold, bulk_beat, bulk_release).
 HELD_SLICES = ("bulk_terms", "bulk_dictionary", "bulk_values", "bulk_links", "bulk_incoming", "bulk_predicates", "bulk_value_keys",
-               "bulk_words", "bulk_adopt_terms", "bulk_adopt_values", "bulk_adopt_links", "bulk_adopt_incoming")
-HELD_STEPS = ("bulk_stamp", "bulk_reset_words", "bulk_reset_value_keys", "bulk_finish", "bulk_words_finish")
+               "bulk_words", "bulk_objects", "bulk_adopt_terms", "bulk_adopt_values", "bulk_adopt_links", "bulk_adopt_incoming")
+HELD_STEPS = ("bulk_stamp", "bulk_reset_words", "bulk_reset_value_keys", "bulk_reset_objects", "bulk_finish", "bulk_words_finish",
+              "bulk_objects_finish")
 HELD_OTHERS = {"bulk_expect": "bulk_held_expect", "bulk_adopt": "bulk_held_adopt"}
 # The head of GreyCat's refusal of a signed call whose run does not hold the graph (bulk_api.gcl, `Bulk::LOST`).
 LOST_HEAD = "hold-lost: "
@@ -608,7 +609,8 @@ KINDS = {int: "an integer", bool: "a boolean", list: "a list", str: "a string"}
 # The load_api::stats fields that the tools read (`GraphStats`, load_api.gcl: every answer carries them). A missing
 # graph gives null, which `fields` rejects too.
 GRAPH_STATS = {"resources": int, "triples": int, "values": int, "links": int, "pending": int, "tidied": int,
-               "predicates_indexed": bool, "values_indexed": bool, "words_indexed": bool, "edited": bool, "closed": int}
+               "predicates_indexed": bool, "values_indexed": bool, "words_indexed": bool, "objects_indexed": bool, "edited": bool,
+               "closed": int}
 
 
 def fields(answer, kinds, call, fail=Answer):

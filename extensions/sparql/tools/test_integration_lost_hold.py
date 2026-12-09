@@ -654,8 +654,9 @@ def test_the_signed_calls_of_a_whole_load_are_accepted_and_the_same_calls_under_
     gc, graph = Noting(f"http://127.0.0.1:{own.port}", password=PASSWORD), "lh_all_signed"
     gc.call("load_api::drop_graph", [graph])
     said = []
-    stats, _ = loading.load(gc, graph, sorted_files, tmp_path, words=True, size=2, log=said.append)
-    assert stats["words_indexed"] is True and stats["closed"] == 0 and loading.triples_of(gc, graph) == loading.EXPECTED
+    stats, _ = loading.load(gc, graph, sorted_files, tmp_path, words=True, size=2, log=said.append, objects=True)
+    assert stats["words_indexed"] is True and stats["objects_indexed"] is True and stats["closed"] == 0
+    assert loading.triples_of(gc, graph) == loading.EXPECTED
     unsigned = {fn for fn, mark in gc.direct + gc.tasks if mark is None and common.signable(fn)}
     assert unsigned == set(), f"calls sent without a mark: {unsigned}"
     assert {fn for fn, mark in gc.tasks if mark is not None} >= {f"bulk_api::{name}" for name in common.HELD_SLICES if "adopt" not in name}

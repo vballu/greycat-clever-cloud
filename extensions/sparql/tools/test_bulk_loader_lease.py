@@ -21,7 +21,7 @@ import pytest
 import bulk_load
 import common
 import verify
-from test_bulk_load import EMPTY_COUNTS, FINISHED, MANIFEST, Doors, brisk, proof_opener
+from test_bulk_load import EMPTY_COUNTS, FINISHED, MANIFEST, MANIFEST_OBJECTS, Doors, brisk, proof_opener
 from test_bulk_load import STATS as FULL_STATS
 
 
@@ -445,15 +445,16 @@ class Signs(Doors):
 
 # --- every call that writes while the graph is held carries the mark of the launch ----------------------------------
 
-@pytest.mark.parametrize("progress, more", [(FINISHED, {"redo_keys": True, "redo_words": True}), (OLD, {"redo_words": True}),
-                                             (NEW, {"words": True})])
+@pytest.mark.parametrize("progress, more", [(FINISHED, {"redo_keys": True, "redo_words": True, "redo_objects": True}),
+                                             (OLD, {"redo_words": True}), (NEW, {"words": True, "objects": True})])
 def test_every_call_of_a_load_that_writes_bears_the_mark_of_its_launch(tmp_path, progress, more):
     """Three whole loads: two indexes emptied and reloaded, a proof then an index reloaded, a new graph. Each call
     that writes or changes the state of the load goes out signed with the mark of the hold. Reads, graph creation,
     taking the hold and releasing it (which already carry the mark in their arguments) go out as they are. No
     bulk_api call is missing from the list: a new name would make the test fail."""
     gc = Signs(progress)
-    bulk_load.load(gc, "g", proof_opener(tmp_path), [], lambda row: None, tmp_path, MANIFEST, log=lambda _: None, size=4, **more)
+    manifest = MANIFEST_OBJECTS if more.get("objects") or more.get("redo_objects") else MANIFEST
+    bulk_load.load(gc, "g", proof_opener(tmp_path), [], lambda row: None, tmp_path, manifest, log=lambda _: None, size=4, **more)
     mark = gc.args["bulk_api::bulk_hold"][0][2]
     plain = {"load_api::create_graph", "load_api::stats", "bulk_api::bulk_progress", "bulk_api::bulk_hold", "bulk_api::bulk_beat",
              "bulk_api::bulk_release"}
@@ -466,7 +467,8 @@ def test_every_call_of_a_load_that_writes_bears_the_mark_of_its_launch(tmp_path,
             assert given == mark, f"{fn} went out without the mark of the launch"
     if progress is FINISHED:
         assert {fn.removeprefix("bulk_api::") for fn in signed} == {"bulk_stamp", "bulk_reset_value_keys", "bulk_reset_words", "bulk_expect",
-                                                                    "bulk_value_keys", "bulk_finish", "bulk_words", "bulk_words_finish"}
+                                                                    "bulk_value_keys", "bulk_finish", "bulk_words", "bulk_words_finish",
+                                                                    "bulk_reset_objects", "bulk_objects", "bulk_objects_finish"}
     if progress is OLD:
         assert {"bulk_api::bulk_adopt_terms", "bulk_api::bulk_adopt_values", "bulk_api::bulk_adopt_links", "bulk_api::bulk_adopt"} <= signed
     if progress is NEW:

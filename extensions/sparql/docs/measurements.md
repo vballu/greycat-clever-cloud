@@ -137,6 +137,20 @@ Test GreyCat, `GC_CACHE=1GB`.
 | Search for a word whose text was added then removed | About 1 s per 8 MB of live values on the subjects concerned |
 | Space kept by a cycle of 65,536 new words on one subject | About 7.3 MB, 6.6 to 6.8 times what the write quota counts |
 
+## Object sets
+
+Counts by construction and from the tests (`object_sets_test.gcl`); durations and storage on French DBpedia are measured on a deployment by the procedure below.
+
+| Item | Value |
+|---|---|
+| Writes to the sets of one predicate, over the life of a graph | 4,097 at most: the set with its first object, 4,095 more objects, then one change of state |
+| Work a triple adds to a write | One lookup of the set of its predicate, and of its object in an `exact` set |
+| `SELECT DISTINCT ?t WHERE { ?s a ?t }`, 200 subjects of 3 types, every read counted | 3 list elements read: the set, not the 200 type triples |
+| The same over 2,000 subjects, ceiling of 20 solutions a step | Answers from the set; read from the triples, refused |
+| Size of a set | One reference per object (4,096 at most), and a node holding its state |
+
+To measure on a deployment, around `SORT_OBJECTS_ONLY=1` then `LOAD_OBJECTS=1` ([operations.md](operations.md)): `diagnostic::storage_bytes` before and after, the durations of the sort and of the pass from their logs (the graph is closed to one-by-one writes for the pass only), the distribution the sort prints, and `diagnostic::reads` of `SELECT DISTINCT ?t WHERE { ?s a ?t }` with and without `LIMIT`. Write them here with the GreyCat version and the machine.
+
 ## Storage taken by writes
 
 GreyCat never rewrites a block in place, so some writes leave dead space. These figures set the node size rules and the disk safety net described in [operations.md](operations.md).

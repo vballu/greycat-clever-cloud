@@ -54,7 +54,7 @@ class FakeS3:
         self.files[key] = Path(path).read_bytes()
 
 
-@pytest.mark.parametrize("mode", ["SORT_WORDS_ONLY", "SORT_INDEXES_ONLY", "SORT_DICTIONARY_ONLY"])
+@pytest.mark.parametrize("mode", ["SORT_WORDS_ONLY", "SORT_INDEXES_ONLY", "SORT_DICTIONARY_ONLY", "SORT_OBJECTS_ONLY"])
 def test_a_partial_sort_only_reads_files_that_are_the_manifests(tmp_path, monkeypatch, mode):
     """The partial sort modes (SORT_WORDS_ONLY, SORT_INDEXES_ONLY, SORT_DICTIONARY_ONLY) rebuild a file from values.gz or
     terms.gz as they are in the Cellar. Without comparing them with the manifest's fingerprints, the new file would

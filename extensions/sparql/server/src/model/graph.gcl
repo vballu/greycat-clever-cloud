@@ -57,6 +57,10 @@
 /// triple again takes the ghost back instead of listing the subject twice: a list never holds a
 /// subject twice.
 ///
+/// Apart from the indexes, a graph keeps for each predicate the set of its distinct resource objects (`ObjectSet`), up
+/// to `Graph::OBJECTS_MAX` of them: exact or not used, never a ghost. A write looks the object up there and adds it
+/// when it is new; the first removal of a triple of the predicate marks the set `stale`, and it is no longer read.
+///
 /// A search is read page by page with a cursor: where the walk stopped, in the list it follows.
 /// The next page starts there, without reading again what was already given.
 ///
@@ -256,6 +260,28 @@ type GhostPredicate {
 type GhostValue {
     s: node<Resource>;
     h: int;
+}
+
+/// What the set of the distinct resource objects of one predicate says (`ObjectSet`). Only `exact` is ever read; a set
+/// leaves it once, and is never written again.
+enum ObjectsState {
+    /// The set names every distinct resource object of the predicate, and the predicate has no literal object.
+    exact;
+    /// The predicate has more than `Graph::OBJECTS_MAX` distinct resource objects.
+    overflow;
+    /// The predicate has a literal object.
+    mixed;
+    /// A triple of the predicate was removed one by one: the set may name an object no triple has any more.
+    stale;
+}
+
+/// The distinct resource objects of one predicate of a graph (`Graph.objects`), exact or absent: what answers
+/// `SELECT DISTINCT ?o WHERE { ?s <p> ?o }` without reading every triple of the predicate. No counter: an object stays
+/// named until the set stops being `exact`, and the first removal of a triple of the predicate makes it `stale`.
+type ObjectSet {
+    /// The objects, each once, `Graph::OBJECTS_MAX` at most. Null once the set is not `exact`.
+    members: nodeIndex<node<Resource>, bool>?;
+    state: ObjectsState;
 }
 
 /// A (subject, word) pair the background indexing has listed in the word index: `s` is listed under the word whose
@@ -1408,6 +1434,14 @@ type Graph {
     closed_lease: int?;
     /// How many ghosts are noted, both kinds together.
     ghosts: int?;
+    /// The distinct resource objects of each predicate (`ObjectSet`), by the node of the predicate. Kept by the writes
+    /// while `objects_done` is true: one lookup per triple added, a write only when the object is new for an `exact`
+    /// set, `OBJECTS_MAX + 1` writes per predicate at most over the life of the graph. Null on a graph of version 1,
+    /// and on a graph loaded in bulk until its pass of object sets (bulk_api.gcl, `bulk_objects`).
+    objects: nodeIndex<node<Resource>, node<ObjectSet>>?;
+    /// True when every predicate of the graph has its set: a set `exact` may then answer for it. False or null: the
+    /// writes leave the sets alone, and a query reads the triples.
+    objects_done: bool?;
 
     /// The graph a query reads when it names none.
     static DEFAULT: String = "default";
@@ -2103,6 +2137,96 @@ type Graph {
         list.add(subject);
     }
 
+    /// The most distinct resource objects the set of one predicate names (`ObjectSet`). Beyond, the set is `overflow`,
+    /// and the distinct objects of the predicate are read from its triples. The same number is in
+    /// extensions/sparql/tools/bulk_sort.py (`OBJECTS_MAX`).
+    static OBJECTS_MAX: int = 4096;
+
+    /// Notes that `object` is an object of `predicate`, while the graph keeps its sets (`objects_done`): one lookup,
+    /// and a write only when the object is new for an `exact` set.
+    fn note_object(predicate: node<Resource>, object: node<Resource>) {
+        if (this.objects_done == true) {
+            Graph::object_in(this.objects!!, predicate, object);
+        }
+    }
+
+    /// Notes that `predicate` has a literal object: its set is `mixed`, created so when the predicate has none yet. A
+    /// set created later by a link would otherwise say the predicate has resource objects only.
+    fn note_literal(predicate: node<Resource>) {
+        if (this.objects_done == true) {
+            Graph::object_state(this.objects!!, predicate, ObjectsState::mixed);
+        }
+    }
+
+    /// Notes that a triple whose object is a resource was removed: the set of its predicate becomes `stale`, once. No
+    /// object is taken out: that would need a count of the triples of each object, written by every write.
+    fn note_removal(predicate: node<Resource>) {
+        if (this.objects_done == true) {
+            var n = this.objects!!.get(predicate);
+            if (n != null) {
+                Graph::leave(n, ObjectsState::stale);
+            }
+        }
+    }
+
+    /// Adds `object` to the set of `predicate` in `sets`, created on the first object. An `exact` set that would name
+    /// more than `OBJECTS_MAX` objects becomes `overflow`; a set in another state is not written.
+    static fn object_in(sets: nodeIndex<node<Resource>, node<ObjectSet>>, predicate: node<Resource>, object: node<Resource>) {
+        var n = sets.get(predicate);
+        if (n == null) {
+            var members = nodeIndex<node<Resource>, bool> {};
+            members.set(object, true);
+            sets.set(predicate, node<ObjectSet> { ObjectSet { members: members, state: ObjectsState::exact } });
+            return;
+        }
+        var set = n.resolve();
+        if (set.state != ObjectsState::exact) {
+            return;
+        }
+        var members = set.members!!;
+        if (members.get(object) != null) {
+            return;
+        }
+        if (members.size() >= Graph::OBJECTS_MAX) {
+            Graph::leave(n, ObjectsState::overflow);
+            return;
+        }
+        members.set(object, true);
+    }
+
+    /// Puts the set of `predicate` in `sets` in the state `state` (not `exact`), created so when there is none yet.
+    static fn object_state(sets: nodeIndex<node<Resource>, node<ObjectSet>>, predicate: node<Resource>, state: ObjectsState) {
+        var n = sets.get(predicate);
+        if (n == null) {
+            sets.set(predicate, node<ObjectSet> { ObjectSet { members: null, state: state } });
+            return;
+        }
+        Graph::leave(n, state);
+    }
+
+    /// An `exact` set leaves that state for `state`, its objects let go. Any other set stays as it is: nothing writes
+    /// it again.
+    static fn leave(n: node<ObjectSet>, state: ObjectsState) {
+        var set = n.resolve();
+        if (set.state == ObjectsState::exact) {
+            set.members = null;
+            set.state = state;
+        }
+    }
+
+    /// The set of `predicate` when it names every distinct resource object of the predicate; null when the graph keeps
+    /// no sets, or the set is not `exact`: the triples are then read.
+    fn exact_objects(predicate: node<Resource>): node<ObjectSet>? {
+        if (this.objects_done != true) {
+            return null;
+        }
+        var n = this.objects!!.get(predicate);
+        if (n == null || n.resolve().state != ObjectsState::exact) {
+            return null;
+        }
+        return n;
+    }
+
     /// A word search reads the list of another word when it is at most this many times longer
     /// than the list of the rarest one.
     static WORDS_NARROW: int = 50;
@@ -2754,6 +2878,8 @@ type Graph {
                     closed_mark: null,
                     closed_seen: null,
                     closed_lease: null,
+                    objects: nodeIndex<node<Resource>, node<ObjectSet>> {},
+                    objects_done: true,
                 }
             };
             res.resolve().own = res;
@@ -2891,6 +3017,7 @@ type Graph {
                 this.queue_words(nS, value, object, words);
             }
             this.values = this.values + 1;
+            this.note_literal(nP);
         } else {
             var eO = this.entry(object);
             if (big) {
@@ -2915,6 +3042,7 @@ type Graph {
             this.pending_count = this.pending_count + 1;
             this.noted(file_work);
             this.links = this.links + 1;
+            this.note_object(nP, eO.n);
         }
         if (!used && !this.unghost_predicate(nS, nP)) {
             this.index_predicate(nP, nS);
@@ -2981,6 +3109,7 @@ type Graph {
             this.detach_later(nS, nP, eO, batch, clock);
             this.links = this.links - 1;
             this.ghost(nS, s, nP, null);
+            this.note_removal(nP);
         }
         this.triples = this.triples - 1;
         return true;
@@ -3213,6 +3342,7 @@ type Graph {
                 this.triples = this.triples - 1;
                 this.note_edit(subject, names[k].p, names[k].o, -1);
                 touched.set(l.predicate, true);
+                this.note_removal(l.predicate);
                 removed = removed + 1;
                 if (clock != null) {
                     // the incoming side of each object is read to find the link: see `detach_incoming`

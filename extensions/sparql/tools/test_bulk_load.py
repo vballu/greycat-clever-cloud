@@ -138,7 +138,7 @@ def test_held_lines_reads_the_count_of_a_pass():
     progress = said(terms=9, incoming=6)
     assert (bulk_load.held_lines(progress, "terms"), bulk_load.held_lines(progress, "incoming"),
             bulk_load.held_lines(progress, "keys")) == (9, 6, 0)
-    assert set(bulk_load.PROGRESS) == {name for name, _, _ in (*bulk_load.PASSES, bulk_load.WORDS_PASS)}
+    assert set(bulk_load.PROGRESS) == {name for name, _, _ in (*bulk_load.PASSES, bulk_load.WORDS_PASS, bulk_load.OBJECTS_PASS)}
 
 
 class Answers:
@@ -304,7 +304,7 @@ def test_plan_sends_everything_to_a_graph_just_created():
 
 # --- check before emptying, proof, pass counts ---------------------------------------------------------------
 
-COUNTS = {"terms": 9, "dictionary": 9, "values": 3, "links": 6, "incoming": 6, "predicates": 8, "keys": 3, "words": 4}
+COUNTS = {"terms": 9, "dictionary": 9, "values": 3, "links": 6, "incoming": 6, "predicates": 8, "keys": 3, "words": 4, "objects": 5}
 
 
 def file_lines(name, count):
@@ -319,10 +319,12 @@ def digests(counts=COUNTS):
 
 MANIFEST = {"read": 9, "triples": 9, "duplicates": 0, "addresses": 9, "predicates": 4, "values": 3, "links": 6,
             "predicate_pairs": 8, "keys": 3, "value_key": 1, "words": 4, **digests()}
+# The same set, sorted with its object sets: the loader then loads them by default.
+MANIFEST_OBJECTS = {**MANIFEST, "objects": 5, "objects_max": bulk_sort.OBJECTS_MAX}
 # The whole answer of bulk_api::bulk_progress for a new graph: GreyCat always returns all these fields, and the loader
 # stops if one is missing (`progress_of`). The fake GreyCats of the tests start from it.
 EMPTY_COUNTS = {"terms": 0, "dictionary": 0, "values": 0, "links": 0, "incoming": 0, "predicates": 0, "value_keys": 0, "words": 0,
-                "finished": False, "words_finished": False, "stamped": False, "counted": [],
+                "objects": 0, "finished": False, "words_finished": False, "objects_finished": False, "stamped": False, "counted": [],
                 "value_keys_made": 0, "words_made": 0, "adopting": 0, "adopt_terms": 0, "adopt_values": 0, "adopt_links": 0,
                 "adopt_incoming": 0, "loaded": False, "sort": 0}
 assert set(EMPTY_COUNTS) == set(bulk_load.PROGRESS_FIELDS)
@@ -338,7 +340,7 @@ FINISHED = {**EMPTY_COUNTS, "terms": 9, "dictionary": 9, "values": 3, "links": 6
             "value_keys_made": 0, "words_made": 0, "loaded": True}
 # The whole answer of load_api::stats for the graph of MANIFEST, fully loaded.
 STATS = {"resources": 9, "triples": 9, "values": 3, "links": 6, "tidied": 6, "pending": 0, "predicates_indexed": True,
-         "values_indexed": True, "words_indexed": True, "edited": False, "closed": 0}
+         "values_indexed": True, "words_indexed": True, "objects_indexed": False, "edited": False, "closed": 0}
 assert set(common.GRAPH_STATS) <= set(STATS)
 
 
@@ -422,7 +424,7 @@ class S3:
 
 
 def run_main(monkeypatch, tmp_path, gc, manifest=MANIFEST, **env):
-    for name in ("LOAD_WORDS", "RELOAD_WORDS", "RELOAD_VALUE_KEYS", "DISTRICT_SIZE", "RESULTS_SUBFOLDER"):
+    for name in ("LOAD_WORDS", "RELOAD_WORDS", "RELOAD_VALUE_KEYS", "DISTRICT_SIZE", "RESULTS_SUBFOLDER", "LOAD_OBJECTS", "RELOAD_OBJECTS"):
         monkeypatch.delenv(name, raising=False)
     for k, v in {"TARGET_GRAPH": "g", "SORTED_SET_PREFIX": "sort/g", "TARGET_NAME": "c", "WORK_DIR": str(tmp_path), **env}.items():
         monkeypatch.setenv(k, v)
@@ -1130,3 +1132,59 @@ def test_a_finished_load_that_leaves_the_graph_held_is_a_failure(tmp_path):
     with pytest.raises(bulk_load.Stop, match="RELEASE_HOLD=1"):
         bulk_load.load(gc, "g", proof_opener(tmp_path), [], lambda row: None, tmp_path, MANIFEST, log=logs.append)
     assert any("stays closed" in line for line in logs)
+
+
+def test_the_object_sets_are_loaded_when_the_sorted_set_has_them_unless_told_otherwise(tmp_path):
+    """LOAD_OBJECTS not set: loaded when the manifest counts them, left out otherwise, and said. LOAD_OBJECTS=0 leaves
+    them out, =1 asks for them; RELOAD_OBJECTS asks for them whatever LOAD_OBJECTS says."""
+    assert bulk_load.objects_requested(None, False, MANIFEST_OBJECTS)[0] is True
+    absent, why = bulk_load.objects_requested(None, False, MANIFEST)
+    assert absent is False and "SORT_OBJECTS_ONLY=1" in why
+    assert bulk_load.objects_requested(False, False, MANIFEST_OBJECTS)[0] is False
+    assert bulk_load.objects_requested(True, False, MANIFEST)[0] is True
+    assert bulk_load.objects_requested(False, True, MANIFEST_OBJECTS)[0] is True
+    # asked for on a sorted set without them: the loader stops before GreyCat, and says how to sort them
+    gc = Target(EMPTY_COUNTS)
+    with pytest.raises(bulk_load.Stop, match="SORT_OBJECTS_ONLY=1"):
+        bulk_load.load(gc, "g", proof_opener(tmp_path), [], lambda row: None, tmp_path, MANIFEST, objects=True, log=lambda _: None)
+    assert gc.calls == []
+
+
+def test_the_object_sets_come_after_the_load_under_the_stamp_and_are_declared_complete(tmp_path):
+    """A new graph: the passes, the end of the load, then the object sets, every slice and the end declaration with the
+    stamp of the sorted set, their count announced first."""
+    gc = Target(EMPTY_COUNTS)
+    bulk_load.load(gc, "g", proof_opener(tmp_path), [], lambda row: None, tmp_path, MANIFEST_OBJECTS, objects=True, log=lambda _: None)
+    stamp = bulk_load.stamp_of(MANIFEST_OBJECTS)
+    assert gc.args["bulk_api::bulk_objects"] and all(args[-1] == stamp for args in gc.args["bulk_api::bulk_objects"])
+    assert gc.args["bulk_api::bulk_objects_finish"] == [["g", stamp]]
+    assert ["g", stamp, "objects", 5, 0] in gc.args["bulk_api::bulk_expect"]
+    order = [fn for fn in gc.calls if fn in ("bulk_api::bulk_finish", "bulk_api::bulk_objects", "bulk_api::bulk_objects_finish")]
+    assert order[0] == "bulk_api::bulk_finish" and order[-1] == "bulk_api::bulk_objects_finish"
+    # complete already: nothing is sent again
+    done = Target({**FINISHED, "objects": 5, "objects_finished": True})
+    bulk_load.load(done, "g", proof_opener(tmp_path), [], lambda row: None, tmp_path, MANIFEST_OBJECTS, objects=True, log=lambda _: None)
+    assert "bulk_api::bulk_objects" not in done.calls and "bulk_api::bulk_objects_finish" not in done.calls
+
+
+def test_reloading_the_object_sets_empties_them_unless_their_reload_is_under_way(tmp_path):
+    """RELOAD_OBJECTS: complete sets may be stale after removals, they are emptied and loaded again; a reload under way
+    is carried on, not emptied a second time."""
+    assert bulk_load.objects_to_reset(said(objects=5, objects_finished=True), MANIFEST_OBJECTS)[0] is True
+    assert bulk_load.objects_to_reset(said(objects=2, objects_finished=False), MANIFEST_OBJECTS)[0] is False
+    gc = Target({**FINISHED, "objects": 5, "objects_finished": True})
+    bulk_load.load(gc, "g", proof_opener(tmp_path), [], lambda row: None, tmp_path, MANIFEST_OBJECTS, redo_objects=True,
+                   log=lambda _: None)
+    assert gc.calls.index("bulk_api::bulk_reset_objects") < gc.calls.index("bulk_api::bulk_objects")
+    assert gc.args["bulk_api::bulk_objects"][0][2] == 0
+    assert "bulk_api::bulk_objects_finish" in gc.calls
+
+
+def test_the_object_sets_must_be_complete_at_the_end_when_they_were_asked_for():
+    """The end of the load compares the counters: object sets asked for and not declared complete are a difference;
+    not asked for, their absence is none."""
+    stats = {**STATS, "objects_indexed": False}
+    assert bulk_load.check(stats, MANIFEST_OBJECTS, True, True) == ["objects_indexed: False instead of True"]
+    assert bulk_load.check(stats, MANIFEST_OBJECTS, True) == []
+    progress = {**FINISHED, "objects": 4, "counted": [*FINISHED["counted"], "objects"]}
+    assert bulk_load.check_passes(progress, MANIFEST_OBJECTS, True, True) == ["pass objects: 4 lines instead of 5"]
