@@ -139,6 +139,7 @@ For a bulk load, the Python tools read, sort, number and deduplicate the data an
 | The IRI dictionary is keyed by a numeric hash of the IRI | A text-keyed GreyCat dictionary is ordered by a hash nobody outside can follow; a numeric key keeps sorted input in order. |
 | The value index key is the predicate and the whole value | A common value such as `"France"@fr` is held by a huge number of subjects, far fewer per predicate. |
 | Reads page with a cursor, not an offset | An offset rereads from the start for every page. |
+| The GCL engine reads a query under a `LIMIT` in rounds, on a closed list of shapes, and counts the rows it returns after `DISTINCT` and `OFFSET` | Read whole before its `LIMIT`, the neighbours of a hub asked by the free tools read every link of the hub and fill the cache of a GreyCat worker. Each round starts again from nothing, so the rows are those of the whole query; a shape outside the list is read whole ([sparql-guide.md](sparql-guide.md#limit-on-the-native-engine)). |
 | Nested loop join enabled in Oxigraph's engine | Without it, the engine reads each pattern in full from GreyCat. |
 | Bulk load sorted outside GreyCat | Data that arrives in index order is written once, block after block. |
 | Incoming links are queued, then tidied by district | Writing them directly scatters writes over the whole database. |

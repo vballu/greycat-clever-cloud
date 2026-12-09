@@ -198,12 +198,14 @@ type SpLimits {
     ticks: int;
     /// How many triples the pattern being read is asked for, 0 for all of them. Set by a query made of one
     /// triple pattern and a LIMIT: its reading stops there, instead of reading every match and cutting after.
-    /// Also set for the reading of the first pattern of a join under a LIMIT, and for it alone (`first`).
+    /// Also set for each reading of the first pattern that reads triples in a query read in rounds, and for it
+    /// alone (`first`).
     wanted: int;
     /// True when a reading cut by `wanted` stopped before the end of its matches: the following graphs are not read
-    /// either (`triples_read`), and a join under a LIMIT may read further (`limited_join`).
+    /// either (`triples_read`), and a query read in rounds may read further (`rounds`).
     cut: bool;
-    /// The reading of the first pattern of a join under a LIMIT, until the join takes it (`bgp_raw`); null otherwise.
+    /// The cut of a query read in rounds, until the first pattern that reads triples takes it (`bgp_raw`), or a
+    /// UNION gives it to its branches in turn; null otherwise.
     first: SpFirstRead?;
     /// what the token of the caller lets it read; null when the caller reads everything
     rights: SpRights?;
@@ -586,8 +588,8 @@ type SpLimits {
     }
 }
 
-/// The reading of the first pattern of a join under a LIMIT (`SpEngine::limited_join`): how many triples it is asked
-/// for, and whether it stopped before the end of its matches.
+/// The cut of a query read in rounds (`SpEngine::rounds`): how many triples its first pattern that reads triples is
+/// asked for, over all the solutions it extends, and whether a reading stopped before the end of its matches.
 @volatile
 type SpFirstRead {
     wanted: int;
@@ -3543,7 +3545,7 @@ abstract type SpEngine {
             }
             if (limits.wanted > 0 && into.size() - first >= limits.wanted) {
                 if (more) {
-                    // the rest of the matches is not read: a join under a LIMIT reads further if it needs to
+                    // the rest of the matches is not read: a query read in rounds reads further if it needs to
                     limits.cut = true;
                 }
                 more = false;
@@ -3650,8 +3652,8 @@ abstract type SpEngine {
     static fn triples_read(s: String?, p: String?, o: String?, ctx: SpContext): Array<TripleRow> {
         var out = Array<TripleRow> {};
         // Under a cut (`SpLimits.wanted`), a graph that stops before the end of its matches is the last one read: the
-        // triples returned are then the first ones of the whole reading, graph after graph, as a join under a LIMIT
-        // needs (`limited_join`). Taking the first ones of each graph would put those of the next graph before the
+        // triples returned are then the first ones of the whole reading, graph after graph, as a query read in rounds
+        // needs (`rounds`). Taking the first ones of each graph would put those of the next graph before the
         // rest of the first. Cleared first: a read that returns at once leaves no cut of an earlier one.
         ctx.limits.cut = false;
         // a literal as subject, anything but an IRI as predicate: nothing can match
@@ -4045,7 +4047,7 @@ abstract type SpEngine {
 
     static fn bgp_raw(triples: Array<SpTriple>, input: Array<Map<String, String>>, ctx: SpContext, base: int): Array<Map<String, String>> {
         var limits = ctx.limits;
-        // the first join of the query under a LIMIT takes the cut of its first reading: no later pattern, no other
+        // the first pattern of the query read in rounds that reads triples takes the cut: no later pattern, no other
         // group, no EXISTS of a filter sees it
         var first = limits.first;
         limits.first = null;
@@ -4082,10 +4084,14 @@ abstract type SpEngine {
             var next = Array<Map<String, String>> {};
             var own = SpLimits::ARRAY;
             var path = t.path;
-            // The first pattern of a join under a LIMIT is read as far as asked (`limited_join`), the next ones whole:
-            // a cut left on them would stop the reading of a subject at its first triples, and lose answers. Word
-            // search and paths are read whole.
-            var capped = step == 0 && first != null && path == null && (t.p.variable || t.p.value != Words::PREDICATE);
+            // The first pattern that reads triples under a cut (`rounds`) is read as far as asked, counted over the whole
+            // step: each solution it extends reads what is left of the count, and the step stops once the count is
+            // reached or a reading stopped before the end of its matches. The rows of the step are then the first ones
+            // of the whole step, in order. The patterns before it (paths, word search) and after it are read whole: a cut
+            // left on a later pattern would stop the reading of a subject at its first triples, and lose answers.
+            var capped = first != null && path == null && (t.p.variable || t.p.value != Words::PREDICATE);
+            var taken = 0;
+            var stopped = false;
             var list_1507 = solutions;
             for (var at_1507 = 0; at_1507 < list_1507.size(); at_1507++) {
                 var solution = list_1507[at_1507];
@@ -4109,13 +4115,18 @@ abstract type SpEngine {
                         }
                     }
                 } else {
-                    if (capped) {
-                        limits.wanted = first!!.wanted;
+                    var p = SpEngine::bound(t.p, solution);
+                    // (a predicate bound to that of word search: read whole, as word search always is)
+                    var cut_here = capped && p != Words::PREDICATE;
+                    if (cut_here) {
+                        limits.wanted = first!!.wanted - taken;
                     }
-                    var rows = SpEngine::triples(SpEngine::bound(t.s, solution), SpEngine::bound(t.p, solution), SpEngine::bound(t.o, solution), ctx);
-                    if (capped) {
-                        first!!.cut = limits.cut;
+                    var rows = SpEngine::triples(SpEngine::bound(t.s, solution), p, SpEngine::bound(t.o, solution), ctx);
+                    if (cut_here) {
                         limits.wanted = 0;
+                        taken = taken + rows.size();
+                        // (a reading that returns at once has cleared the cut of the one before it: `triples_read`)
+                        stopped = limits.cut || (taken >= first!!.wanted && at_1507 + 1 < list_1507.size());
                     }
                     for (_, r in rows) {
                         // (a row read has already been counted by its size during the read: one step here)
@@ -4132,6 +4143,14 @@ abstract type SpEngine {
                 }
                 // the rows read for this solution are released: the previous array and the one being built remain
                 limits.live = base + held_before + own;
+                if (stopped) {
+                    first!!.cut = true;
+                    break;
+                }
+            }
+            if (capped) {
+                // the cut is given to this pattern alone
+                first = null;
             }
             solutions = next;
             // the previous array is released
@@ -4513,18 +4532,28 @@ abstract type SpEngine {
             return SpEngine::bgp(pattern.triples, input, ctx);
         }
         if (pattern.kind == "union") {
+            // Under the cut of a query read in rounds (`rounds`), each branch takes it in turn, and a branch whose
+            // reading was cut is the last one read: the solutions returned are then the first ones of the whole UNION.
+            var first = limits.first;
+            limits.first = null;
             var out = Array<Map<String, String>> {};
             var own = SpLimits::ARRAY;
             var list_1611 = pattern.parts;
             for (var at_1611 = 0; at_1611 < list_1611.size(); at_1611++) {
                 var branch = list_1611[at_1611];
+                limits.first = first;
                 for (_, s in SpEngine::nested(branch, input, ctx)) {
                     out.add(s);
                     own = own + limits.solution(s);
                     ctx.limits.step(out.size());
                 }
+                // (a branch that reads nothing leaves the cut to no other part of the query)
+                limits.first = null;
                 // the array of this branch is released: its solutions are in the array of the union
                 limits.settle(base, own);
+                if (first?.cut == true) {
+                    break;
+                }
             }
             return out;
         }
@@ -5166,49 +5195,75 @@ abstract type SpEngine {
         return pattern.kind == "group" && pattern.filters.size() == 0 && pattern.parts.size() == 1 && SpEngine::short_read(pattern.parts[0], graph_variable, limits);
     }
 
-    /// True for a join of triple patterns that a LIMIT may cut at its first pattern (`limited_join`): a group of
-    /// several triple patterns, with or without filters, alone or under GRAPH with a graph named. Its solutions come
-    /// in the order of the triples read for its first pattern, so those of its first triples are the first solutions
-    /// of the whole join. Not under GRAPH ?g: the solutions of each graph follow each other there, and a cut in a
-    /// graph would put those of the next one before the rest of its own.
-    static fn short_join(pattern: SpPattern): bool {
+    /// True for a pattern that a LIMIT may cut at its first pattern that reads triples (`rounds`): triple patterns; a
+    /// group made of such a pattern followed by BINDs only, with or without filters; GRAPH with a graph named over such
+    /// a pattern; a UNION of such patterns. Its solutions come in the order of the triples read for that first
+    /// pattern, so those of its first triples are the first solutions of the whole. Not under GRAPH ?g: the solutions
+    /// of each graph follow each other there, and a cut in a graph would put those of the next one before the rest of
+    /// its own. Not after VALUES, nor with OPTIONAL, MINUS or a subquery: these are read whole, as written.
+    static fn cuttable(pattern: SpPattern, limits: SpLimits): bool {
         if (pattern.kind == "bgp") {
-            return pattern.triples.size() > 1;
+            return pattern.triples.size() > 0;
         }
         if (pattern.kind == "graph") {
-            return !pattern.graph!!.variable && SpEngine::short_join(pattern.parts[0]);
+            return !pattern.graph!!.variable && SpEngine::cuttable(pattern.parts[0], limits);
         }
-        return pattern.kind == "group" && pattern.parts.size() == 1 && SpEngine::short_join(pattern.parts[0]);
+        var parts = pattern.parts;
+        if (pattern.kind == "union") {
+            for (var i = 0; i < parts.size(); i++) {
+                limits.work(1);
+                if (!SpEngine::cuttable(parts[i], limits)) {
+                    return false;
+                }
+            }
+            return parts.size() > 0;
+        }
+        if (pattern.kind != "group" || parts.size() == 0 || !SpEngine::cuttable(parts[0], limits)) {
+            return false;
+        }
+        for (var i = 1; i < parts.size(); i++) {
+            limits.work(1);
+            if (parts[i].kind != "bind") {
+                return false;
+            }
+        }
+        return true;
     }
 
-    /// The solutions of a join under a LIMIT (`short_join`), `wanted` of them at least when there are so many: the
-    /// first pattern the engine chooses (`cost`) is read `wanted` triples at most, then twice as many each time the join
-    /// gives fewer solutions and the reading stopped before the end of its matches. Each round starts again from
-    /// nothing, so a solution never comes twice. The solutions are the first ones of the whole join, in the same order:
-    /// the join extends the triples of its first pattern in the order they are read, and a reading cut is the start of
-    /// a whole one.
+    /// The rows of a query under a LIMIT whose pattern a cut may stop (`cuttable`), as the query returns them
+    /// (`rendered`): projected, each once under DISTINCT, after the OFFSET. The first pattern that reads triples is read
+    /// `offset + limit` triples at most (`bgp_raw`), then twice as many each time the rows are fewer than the LIMIT
+    /// and a reading stopped before the end of its matches. Each round starts again from nothing, so a row never comes
+    /// twice. The rows are the first ones of the whole query, in the same order: each pattern extends the solutions of
+    /// the one before in order, BIND and FILTER keep that order, a UNION gives its branches one after the other, and
+    /// the first distinct rows of the first solutions are the first distinct rows of all of them.
     ///
     /// On French DBpedia, `?film a <Film> . ?film rdfs:label ?t` LIMIT 20 read whole would read every film of a large
-    /// graph, then the literals and the links of each, and the worker of GreyCat would run out of cache.
+    /// graph, then the literals and the links of each, and the worker of GreyCat would run out of cache. So would the
+    /// neighbours of a resource with many links, asked with DISTINCT over a UNION of its outgoing and incoming links.
     ///
-    /// What a round holds is released before the next one, which reads at most twice the triples of the one before,
-    /// except what its reads loaded from storage: it stays in the cache of the worker, and the next round reads it
-    /// again without counting it again (`ReadLedger`).
-    static fn limited_join(pattern: SpPattern, input: Array<Map<String, String>>, ctx: SpContext, wanted: int): Array<Map<String, String>> {
+    /// What a round holds, the keys of DISTINCT and the values it computed included, is released before the next one,
+    /// which reads at most twice the triples of the one before, except what its reads loaded from storage: it stays in
+    /// the cache of the worker, and the next round reads it again without counting it again (`ReadLedger`). When the
+    /// query has fewer rows than its LIMIT, the rounds go to the end of the matches: about twice the reading of one
+    /// round over all of them.
+    static fn rounds(q: SpQuery, input: Array<Map<String, String>>, ctx: SpContext): Array<Map<String, String>> {
         var limits = ctx.limits;
         var live = limits.live;
         var made = limits.made;
         var read_made = limits.read_made;
-        var first = SpFirstRead { wanted: wanted, cut: false };
-        var found = Array<Map<String, String>> {};
+        var limit = q.limit!!;
+        var first = SpFirstRead { wanted: q.offset + limit, cut: false };
+        var rows = Array<Map<String, String>> {};
         var more = true;
         // bounded: each round reads twice the triples of the one before, until the end of the matches of the pattern
         while (more) {
             limits.first = first;
-            found = SpEngine::eval(pattern, input, ctx);
-            // (a graph that cannot be read gives no join to take it)
+            var found = SpEngine::eval(q.pattern, input, ctx);
+            // (a graph that cannot be read gives no pattern to take the cut)
             limits.first = null;
-            more = first.cut && found.size() < wanted;
+            rows = SpEngine::rendered(q, found, ctx);
+            more = first.cut && rows.size() < limit;
             if (more) {
                 limits.live = live;
                 limits.made = made + limits.read_made - read_made;
@@ -5216,7 +5271,7 @@ abstract type SpEngine {
                 first.cut = false;
             }
         }
-        return found;
+        return rows;
     }
 
     /// The solutions of the pattern of a query, joined with the VALUES written after it when it is not grouped.
@@ -5247,7 +5302,7 @@ abstract type SpEngine {
     ///
     /// Memory: the solutions of the pattern, the groups, the projected rows, the sort keys and the returned array
     /// are held together and counted together. The keys of GROUP BY and DISTINCT are counted until the end of the
-    /// query. On return, only the returned array stays counted.
+    /// query, or of the round that made them (`rounds`). On return, only the returned array stays counted.
     static fn solutions(q: SpQuery, input: Array<Map<String, String>>, outer: SpContext): Array<Map<String, String>> {
         var base = outer.limits.live;
         var found = SpEngine::solutions_raw(q, input, outer);
@@ -5275,29 +5330,35 @@ abstract type SpEngine {
         if (q.from.size() > 0 || q.from_named.size() > 0) {
             ctx = SpContext { graph: outer.graph, union: outer.union, defaults: q.from, named: q.from_named, limits: outer.limits, outer: outer.outer };
         }
-        // A LIMIT and nothing that needs every solution: one triple pattern stops its reading at the limit, a join
-        // reads its first pattern only as far as it needs to (`limited_join`)
+        // A LIMIT and nothing that needs every solution: one triple pattern stops its reading at the limit, a pattern
+        // that a cut may stop is read only as far as the rows it returns need (`rounds`)
         var limit = q.limit;
         if (limit != null && limit == 0 && !q.grouped) {
             // nothing is asked for: nothing is read
             return Array<Map<String, String>> {};
         }
         // (a limit beyond any graph is no limit: adding the offset to it would overflow)
-        var bounded = limit != null && limit < 1000000000000 && q.offset < 1000000000000 && !q.grouped && !q.distinct && q.order.size() == 0 && q.having.size() == 0 && q.values == null
+        var bounded = limit != null && limit < 1000000000000 && q.offset < 1000000000000 && !q.grouped && q.order.size() == 0 && q.having.size() == 0 && q.values == null
             && input.size() == 1 && input[0].size() == 0;
-        var early = bounded && SpEngine::one_triple(q.pattern, limits);
+        // (under DISTINCT, the first triples may give fewer rows than they are: the pattern is read in rounds)
+        var early = bounded && !q.distinct && SpEngine::one_triple(q.pattern, limits);
         if (early) {
             ctx.limits.wanted = q.offset + limit!!;
         }
-        // VALUES written after the query: joined with its solutions, or with its groups when it is grouped
-        var values = q.values;
-        var found = Array<Map<String, String>> {};
-        if (bounded && !early && SpEngine::short_join(q.pattern)) {
-            found = SpEngine::limited_join(q.pattern, input, ctx, q.offset + limit!!);
-        } else {
-            found = SpEngine::with_values(q.pattern, values, q.grouped, input, ctx);
+        if (bounded && !early && SpEngine::cuttable(q.pattern, limits)) {
+            return SpEngine::rounds(q, input, ctx);
         }
+        var found = SpEngine::with_values(q.pattern, q.values, q.grouped, input, ctx);
         ctx.limits.wanted = 0;
+        return SpEngine::rendered(q, found, ctx);
+    }
+
+    /// The rows a query returns from the solutions of its pattern: its groups and aggregates, what it returns, its
+    /// ordering, DISTINCT, OFFSET and LIMIT.
+    static fn rendered(q: SpQuery, found: Array<Map<String, String>>, ctx: SpContext): Array<Map<String, String>> {
+        var limits = ctx.limits;
+        // VALUES written after the query: joined with its groups when it is grouped
+        var values = q.values;
         // one entry per row to return: what it binds, and the solutions it was made from when grouped
         var rows = Array<Map<String, String>> {};
         var groups = Array<Array<Map<String, String>>?> {};
@@ -5489,7 +5550,7 @@ abstract type SpEngine {
                     continue;
                 }
                 seen.set(text, true);
-                // the key of each distinct row is held until the end of the query
+                // the key of each distinct row is held until the end of the query, or of its round (`rounds`)
                 limits.key(text);
             }
             if (skipped < q.offset) {

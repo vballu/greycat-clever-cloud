@@ -70,6 +70,18 @@ Without `Accept`, results come in JSON and graphs in N-Triples. Add `--compresse
 Name a graph with `GRAPH <iri> { … }` or `FROM <iri>`, read all named graphs with `GRAPH ?g`, or pass `default-graph-uri` and `named-graph-uri`.
 A query that names no graph reads the default graph: the union of all graphs if the operator set `BRIDGE_UNION_DEFAULT_GRAPH=1` (the service description then lists `sd:UnionDefaultGraph`), otherwise a graph of its own. A query that finds nothing although data was loaded usually reads an empty default graph: name the graph.
 
+### LIMIT on the native engine
+
+On `/greycat/sparql`, a query under a `LIMIT` reads only as far as the rows it returns need, when nothing in it needs every solution: a `LIMIT` keeps a query on a large graph short.
+
+| Query under a `LIMIT` | How it is read |
+|---|---|
+| One triple pattern, without `DISTINCT` | The pattern stops after `OFFSET` + `LIMIT` triples |
+| Triple patterns; a group of them followed by `BIND` only, with or without `FILTER`; `GRAPH <iri>` over such a group; a `UNION` of such groups. With or without `DISTINCT` and `OFFSET` | In rounds. The first pattern that reads triples, after any path or word search, stops after `OFFSET` + `LIMIT` triples, then twice as many each round, until the query has its rows or the pattern has no more triples. A `UNION` reads its branches in turn and stops at the branch that has enough |
+| `GROUP BY`, aggregates, `ORDER BY`, `HAVING`, `VALUES` after the query or before the pattern, `GRAPH ?g`, `OPTIONAL`, `MINUS`, a subquery | Every solution, then the `LIMIT` |
+
+A subquery with its own `LIMIT` follows the same rules. When a query has fewer rows than its `LIMIT` (few distinct values under `DISTINCT`, a `FILTER` that keeps few rows), the rounds go to the end of the triples, about twice the reading of one pass: the query may then be refused for its memory ([settings.md](settings.md#what-a-query-reads)).
+
 ### Word search
 
 Not standard SPARQL: GreyCat's word index finds values containing given words.

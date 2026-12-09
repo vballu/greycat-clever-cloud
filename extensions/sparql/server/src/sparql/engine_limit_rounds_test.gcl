@@ -1,0 +1,147 @@
+// A query under a LIMIT whose pattern a cut may stop is read in rounds: its first pattern that reads triples is read as
+// far as the rows it returns need, after DISTINCT and OFFSET, then twice as far each round. Its rows are those of the
+// whole query, cut. The helpers `joined_films`, `joined_json`, `joined_values`, `joined_column` and `joined_slice` are
+// those of engine_join_limit_test.gcl.
+
+/// `n` resources `<e:t{i}>` in `graph`, each of the type `<e:T{i % types}>`.
+fn rounds_typed(graph: String, n: int, types: int) {
+    var lines = Array<String> {};
+    for (var i = 0; i < n; i++) {
+        lines.add("<e:t${i}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <e:T${i % types}> .");
+    }
+    ingest(graph, lines);
+}
+
+@test
+fn test_distinct_under_a_limit_reads_in_rounds() {
+    joined_films("<e:sorted>", "f", 300, 3, 4, true);
+    // each film has four links, read first: the first two triples give one film, one row after DISTINCT, and the
+    // rounds read further
+    Assert::equals(joined_column("SELECT DISTINCT ?f { GRAPH <e:sorted> { ?f <e:cast> ?p . ?f <e:label> ?t } } LIMIT 2", "f", true), ["e:f0", "e:f3"]);
+    var query = "SELECT DISTINCT ?f { GRAPH <e:sorted> { ?f <e:cast> ?p . ?f <e:label> ?t } }";
+    var all = joined_column(query, "f", true);
+    Assert::equals(all.size(), 100);
+    Assert::equals(joined_column("${query} OFFSET 7 LIMIT 3", "f", true), joined_slice(all, 7, 3));
+    // a step that may hold 20 solutions or triples answers: the first pattern is read 16 triples at most, of 1,200
+    Assert::isTrue(joined_json("${query} LIMIT 2", true, SpLimits::of(60, 20)).contains("\"f\":{"));
+    Assert::isTrue(joined_json(query, true, SpLimits::of(60, 20)).startsWith("ERR execution: limit exceeded"));
+    // The rounds given up are released, the keys of DISTINCT included: LIMIT 101, past the 100 films, reads five
+    // rounds to the end and holds no more at its highest than LIMIT 5000, which reads everything in one round (the
+    // same query apart from its LIMIT: the text of a query counts in what it holds, and "101" is the shorter one).
+    var whole = SpLimits::of(60, 0);
+    Assert::equals(joined_values(joined_json("${query} LIMIT 5000", true, whole), "f").size(), 100);
+    var rounds = SpLimits::of(60, 0);
+    Assert::equals(joined_values(joined_json("${query} LIMIT 101", true, rounds), "f").size(), 100);
+    Assert::isTrue(rounds.peak <= whole.peak);
+    // fewer distinct values than the LIMIT, over one pattern: four links over 1,200 triples, read to the end
+    var links = "SELECT DISTINCT ?p { GRAPH <e:sorted> { ?f <e:cast> ?p } }";
+    var few_whole = SpLimits::of(60, 0);
+    var distinct_links = joined_values(joined_json("${links} LIMIT 5000", true, few_whole), "p");
+    Assert::equals(distinct_links.size(), 4);
+    var few_rounds = SpLimits::of(60, 0);
+    Assert::equals(joined_values(joined_json("${links} LIMIT 5", true, few_rounds), "p"), distinct_links);
+    Assert::isTrue(few_rounds.peak <= few_whole.peak);
+    drop_graph("<e:sorted>");
+}
+
+@test
+fn test_the_types_of_a_graph_under_a_limit_are_read_as_far_as_the_limit() {
+    // `SELECT DISTINCT ?t WHERE { ?s a ?t } LIMIT 5` when the graph has more types than the LIMIT: the type triples are
+    // read as far as five types, not to the end
+    rounds_typed("<e:typed>", 1000, 50);
+    var query = "SELECT DISTINCT ?t WHERE { ?s a ?t }";
+    var all = joined_column(query, "t", true);
+    Assert::equals(all.size(), 50);
+    var small = joined_json("${query} LIMIT 5", true, SpLimits::of(60, 20));
+    Assert::isFalse(small.startsWith("ERR"));
+    Assert::equals(joined_values(small, "t"), joined_slice(all, 0, 5));
+    drop_graph("<e:typed>");
+}
+
+@test
+fn test_a_repeated_variable_under_a_limit_reads_in_rounds() {
+    // `?s <e:same> ?s` keeps a triple read in ten: the first triples read give no row, and the rounds read further
+    var lines = Array<String> {};
+    for (var i = 0; i < 100; i++) {
+        if (i % 10 == 9) {
+            lines.add("<e:s${i}> <e:same> <e:s${i}> .");
+            lines.add("<e:s${i}> <e:copy> <e:s${i}> .");
+        } else {
+            lines.add("<e:s${i}> <e:same> <e:o${i}> .");
+        }
+    }
+    ingest("<e:loops>", lines);
+    for (_, query in ["SELECT ?s { GRAPH <e:loops> { ?s <e:same> ?s } }", "SELECT DISTINCT ?s { GRAPH <e:loops> { ?s <e:same> ?s } }",
+        "SELECT DISTINCT ?s { GRAPH <e:loops> { ?s <e:same> ?s . ?s <e:copy> ?s } }"]) {
+        var all = joined_column(query, "s", true);
+        Assert::equals(all.size(), 10);
+        Assert::equals(joined_column("${query} LIMIT 2", "s", true), joined_slice(all, 0, 2));
+        Assert::equals(joined_column("${query} OFFSET 8 LIMIT 5", "s", true), joined_slice(all, 8, 5));
+    }
+    drop_graph("<e:loops>");
+}
+
+@test
+fn test_distinct_and_a_limit_with_a_union() {
+    joined_films("<e:sorted>", "f", 300, 3, 4, true);
+    // DISTINCT over a UNION whose first branch is cut: the second branch is not read
+    var union = "SELECT DISTINCT ?f { { GRAPH <e:sorted> { ?f <e:cast> ?p } } UNION { GRAPH <e:sorted> { ?f <e:label> ?t } } }";
+    var all = joined_column(union, "f", true);
+    Assert::equals(all.size(), 300);
+    Assert::equals(joined_column("${union} LIMIT 3", "f", true), joined_slice(all, 0, 3));
+    Assert::isTrue(joined_json("${union} LIMIT 3", true, SpLimits::of(60, 20)).contains("\"f\":{"));
+    // a first branch read to its end gives the first rows, the second branch the next ones
+    var labels_first = "SELECT DISTINCT ?f { { GRAPH <e:sorted> { ?f <e:label> \"f 9\"@fr } } UNION { GRAPH <e:sorted> { ?f <e:cast> ?p } } }";
+    var listed = joined_column(labels_first, "f", true);
+    Assert::equals(listed[0], "e:f9");
+    Assert::equals(joined_column("${labels_first} LIMIT 3", "f", true), joined_slice(listed, 0, 3));
+    // a subquery with DISTINCT and a LIMIT, as a branch of a UNION: its own rounds, the same rows as read whole
+    var branch = "SELECT ?f { { SELECT DISTINCT ?f { GRAPH <e:sorted> { ?f <e:cast> ?p . ?f <e:label> ?t } } LIMIT 2 } UNION { GRAPH <e:sorted> { ?f <e:label> \"f 9\"@fr } } }";
+    Assert::equals(joined_column(branch, "f", true), ["e:f0", "e:f3", "e:f9"]);
+    Assert::equals(joined_column("${branch} LIMIT 3", "f", true), ["e:f0", "e:f3", "e:f9"]);
+    // a subquery with DISTINCT and a LIMIT over a UNION whose branches have a BIND and a FILTER (the neighbours queries of
+    // the free tools), its answer joined with what follows it
+    var inner = "SELECT DISTINCT ?f ?d { { GRAPH <e:sorted> { ?f <e:label> \"f 9\"@fr BIND(\"label\" AS ?d) FILTER(isIRI(?f)) } } UNION { GRAPH <e:sorted> { ?f <e:cast> <e:p2> BIND(\"cast\" AS ?d) FILTER(isIRI(?f)) } } }";
+    // the film with the label "f 9" comes twice: once from each branch
+    var found = joined_column(inner, "f", true);
+    Assert::equals(found.size(), 301);
+    // (the OPTIONAL holds a triple pattern only: it is asked with each row, as each of these tools asks it)
+    var neighbours = "SELECT ?f ?d ?t { { ${inner} LIMIT 3 } OPTIONAL { ?f <e:label> ?t } }";
+    Assert::equals(joined_column(neighbours, "f", true), joined_slice(found, 0, 3));
+    Assert::equals(joined_column(neighbours, "d", true), ["label", "cast", "cast"]);
+    Assert::isTrue(joined_json(neighbours, true, SpLimits::of(60, 20)).contains("\"f\":{"));
+    drop_graph("<e:sorted>");
+}
+
+@test
+fn test_rounds_after_a_cut_read_end() {
+    // Each new shape read in rounds, after a subquery whose reading was cut: a reading that returns before reading
+    // anything (a literal as subject, a graph absent or closed by the token, a UNION branch that reads nothing) does
+    // not keep the cut of the one before. The query answers without reading again until the deadline.
+    engine_data();
+    var cut = "{ SELECT ?a { ?a <e:pop> ?n } LIMIT 1 }";
+    for (_, second in [
+        "{ SELECT ?x { \"v\" <e:p> ?x FILTER(isIRI(?x)) } LIMIT 1 }",
+        "{ SELECT DISTINCT ?x { \"v\" <e:p> ?x } LIMIT 1 }",
+        "{ SELECT DISTINCT ?x { GRAPH <e:absent> { ?x <e:pop> ?n } } LIMIT 1 }",
+        "{ SELECT DISTINCT ?x { { \"v\" <e:p> ?x } UNION { GRAPH <e:absent> { ?x <e:pop> ?n } } } LIMIT 1 }",
+    ]) {
+        var answer = joined_json("SELECT * { ${cut} ${second} }", false, SpLimits::of(10, 0));
+        Assert::isFalse(answer.startsWith("ERR"));
+        Assert::isFalse(answer.contains("\"a\":{"));
+    }
+    // a UNION whose first branch reads nothing: the second branch takes the cut, and answers
+    var union = joined_json("SELECT * { ${cut} { SELECT DISTINCT ?x { { \"v\" <e:p> ?x } UNION { ?x <e:country> ?c } } LIMIT 1 } }", false, SpLimits::of(10, 0));
+    Assert::isFalse(union.startsWith("ERR"));
+    Assert::isTrue(union.contains("\"x\":{"));
+    // a graph closed by the token: nothing read in it, and the query answers
+    var closed = "SELECT * { ${cut} { SELECT DISTINCT ?x { GRAPH <e:g> { ?x <e:country> ?c } } LIMIT 1 } }";
+    Assert::equals(joined_values(joined_json(closed, false, SpLimits::of(10, 0)), "x"), ["e:Lyon"]);
+    var shut = SpLimits::of(10, 0);
+    shut.rights = SpRights::of(null, ["e:g"], null, null, false);
+    var answer = joined_json(closed, false, shut);
+    Assert::isFalse(answer.startsWith("ERR"));
+    Assert::isFalse(answer.contains("\"x\":{"));
+    drop_graph("default");
+    drop_graph("<e:g>");
+}

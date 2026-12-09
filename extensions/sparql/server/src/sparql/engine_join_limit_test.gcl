@@ -159,12 +159,11 @@ fn test_a_join_under_a_limit_gives_the_first_solutions_of_the_whole_join() {
 @test
 fn test_what_needs_every_solution_reads_them_all() {
     joined_films("<e:sorted>", "f", 300, 3, 4, true);
-    // aggregates, sorts, groups, DISTINCT and VALUES after the pattern: the answers of the whole join
+    // aggregates, sorts, groups and VALUES after the pattern: the answers of the whole join (DISTINCT is read in
+    // rounds: engine_limit_rounds_test.gcl)
     Assert::equals(joined_column("SELECT (COUNT(*) AS ?k) { GRAPH <e:sorted> { ?f a <e:Film> . ?f <e:label> ?t } } LIMIT 1", "k", true), ["100"]);
     Assert::equals(joined_column("SELECT ?t { GRAPH <e:sorted> { ?f a <e:Film> . ?f <e:label> ?t } } ORDER BY DESC(?t) LIMIT 3", "t", true), ["f 99", "f 96", "f 93"]);
     Assert::equals(joined_column("SELECT ?p (COUNT(*) AS ?k) { GRAPH <e:sorted> { ?f a <e:Film> . ?f <e:cast> ?p } } GROUP BY ?p ORDER BY ?p LIMIT 2", "k", true), ["300", "300"]);
-    // each film has four links, read first: a cut at two triples would give one film twice, and one film after DISTINCT
-    Assert::equals(joined_column("SELECT DISTINCT ?f { GRAPH <e:sorted> { ?f <e:cast> ?p . ?f <e:label> ?t } } LIMIT 2", "f", true), ["e:f0", "e:f3"]);
     // the VALUES keep one link in four: a cut at two triples would give one row, or ignore them
     Assert::equals(joined_column("SELECT ?f ?p { GRAPH <e:sorted> { ?f a <e:Film> . ?f <e:cast> ?p } } LIMIT 2 VALUES ?p { <e:p3> }", "f", true), ["e:f0", "e:f1"]);
     Assert::equals(joined_column("SELECT ?f ?p { GRAPH <e:sorted> { ?f a <e:Film> . ?f <e:cast> ?p } } LIMIT 2 VALUES ?p { <e:p3> }", "p", true), ["e:p3", "e:p3"]);
