@@ -1,0 +1,195 @@
+// What the engine reads when it passes the values already bound to a part of a query, or joins a VALUES first. Each
+// query here answers on 1.1.0 under a small ceiling, and must keep answering so: passing values in, or a VALUES moved
+// first, must never read a part once per solution where 1.1.0 read it once. Counted in solutions a step holds and in
+// steps of work, never in time.
+
+/// The graph of the costs, `<e:cost>`: `n` resources `<e:r{i}>`, each of a type `<e:T{i % 3}>`, linked to the next
+/// one, with a note, a value `<e:o{i}>` by `<e:p>` that `<e:k{i}>` also links to by `<e:q>`, the country `<e:FR>` and an
+/// identifier "id{i}". `<e:o7>` alone has a `<e:pp2>`.
+fn cost_graph(n: int) {
+    drop_graph("<e:cost>");
+    var lines = Array<String> {"<e:o7> <e:pp2> \"x\" ."};
+    for (var i = 0; i < n; i++) {
+        var r = "<e:r${i}>";
+        lines.add("${r} <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <e:T${i % 3}> .");
+        lines.add("${r} <e:next> <e:r${i + 1}> .");
+        lines.add("${r} <e:note> \"note ${i}\" .");
+        lines.add("${r} <e:p> <e:o${i}> .");
+        lines.add("<e:k${i}> <e:q> <e:o${i}> .");
+        lines.add("${r} <e:country> <e:FR> .");
+        lines.add("${r} <e:id> \"id${i}\" .");
+    }
+    ingest("<e:cost>", lines);
+    // bounded: one district tidied at each turn, until none waits
+    var written = tidy("<e:cost>");
+    while (written > 0) {
+        written = tidy("<e:cost>");
+    }
+}
+
+/// Limits of `rows` solutions a step (0: none), 256 MiB, reads not counted: set here, not read from the environment.
+fn cost_limits(rows: int): SpLimits {
+    var limits = SpLimits::of(60, rows);
+    limits.made_max = 268435456;
+    limits.read_share = 0;
+    return limits;
+}
+
+/// The refusal of a query under a ceiling of `rows` solutions a step, `none` when it answers.
+fn cost_error(query: String, rows: int): String {
+    try {
+        SpEngine::json_within(query, true, null, null, cost_limits(rows));
+        return "none";
+    } catch (e) {
+        return "ERR ${e.message}";
+    }
+}
+
+/// The steps of work of a query, without ceiling.
+fn cost_work(query: String): int {
+    var limits = cost_limits(0);
+    SpEngine::json_within(query, true, null, null, limits);
+    return limits.ticks;
+}
+
+/// The values of one variable in the answer of a query, sorted.
+fn cost_values(query: String, variable: String): Array<String> {
+    var json = SpEngine::json_within(query, true, null, null, cost_limits(0));
+    var out = Array<String> {};
+    var key = "\"${variable}\":{";
+    var i = json.indexOfStringFrom(key, json.indexOfString("\"bindings\""));
+    // bounded: each turn moves past the binding found
+    while (i >= 0) {
+        var value = json.indexOfStringFrom("\"value\":\"", i) + 9;
+        out.add(json.slice(value, json.indexOfFrom('"', value)));
+        i = json.indexOfStringFrom(key, value);
+    }
+    out.sort(SortOrder::asc);
+    return out;
+}
+
+/// `count` resources `<e:r{from}>`… as VALUES data, each in brackets when `rows`.
+fn cost_list(from: int, count: int, rows: bool): String {
+    var b = Buffer {};
+    for (var i = from; i < from + count; i++) {
+        if (rows) {
+            b.add(" (<e:r${i}>)");
+        } else {
+            b.add(" <e:r${i}>");
+        }
+    }
+    return b.toString();
+}
+
+@test
+fn test_a_group_whose_first_part_no_solution_narrows_is_read_once() {
+    cost_graph(600);
+    var fifty = cost_list(1, 50, false);
+    // The first part read is a UNION: no row binds ?w, which its branches read. Read once, then joined, it gives
+    // about 400 solutions; asked row by row, 50 times as many in a step.
+    var union = "{ { ?w a <e:T0> } UNION { ?w a <e:T1> } ?w <e:next> ?x }";
+    for (_, query in [
+        "SELECT ?x ?w WHERE { VALUES ?x {${fifty} } ${union} }",
+        "SELECT ?x ?w WHERE ${union} VALUES ?x {${fifty} }",
+        "SELECT ?x ?w WHERE { { ?w a <e:T0> } UNION { ?w a <e:T1> } ?w <e:next> ?x VALUES ?x {${fifty} } }",
+    ]) {
+        Assert::equals(cost_error(query, 4000), "none");
+        Assert::equals(cost_values(query, "x").size(), 34);
+    }
+    // a UNION whose second branch does not name ?s: it is not narrowed by ?s, and is read once
+    var branches = "{ ?s <e:p> ?o } UNION { ?k <e:q> ?o . ?o <e:pp2> ?w }";
+    for (_, query in [
+        "SELECT ?s ?o WHERE { ?s a <e:T0> . { ${branches} } }",
+        "SELECT ?s ?o WHERE { ?s a <e:T0> . { ${branches} ?s <e:next> ?z } }",
+        "SELECT ?s ?o WHERE { { ${branches} } } VALUES ?s {${cost_list(0, 200, false)} }",
+        "SELECT ?s ?o WHERE { { ${branches} } VALUES ?s {${cost_list(0, 200, false)} } }",
+    ]) {
+        Assert::equals(cost_error(query, 2000), "none");
+    }
+    drop_graph("<e:cost>");
+}
+
+@test
+fn test_an_optional_or_a_graph_whose_first_part_no_solution_narrows_is_read_once() {
+    cost_graph(600);
+    var fifty = cost_list(1, 50, false);
+    // the first part read is a UNION of 400 resources that no row narrows; read once, the group gives one solution
+    var body = "{ { ?w a <e:T0> } UNION { ?w a <e:T1> } ?w <e:next> ?x . ?w <e:id> \"id7\" }";
+    // the group read once, alone, as a reference: asked row by row, it would be read 50 times
+    var once = cost_work("SELECT ?x ?w WHERE ${body}");
+    var optional = cost_work("SELECT ?x ?w WHERE { VALUES ?x {${fifty} } OPTIONAL ${body} }");
+    var graph = cost_work("SELECT ?x ?w WHERE { VALUES ?x {${fifty} } GRAPH <e:cost> ${body} }");
+    Assert::isTrue(optional < 3 * once);
+    Assert::isTrue(graph < 3 * once);
+    drop_graph("<e:cost>");
+}
+
+@test
+fn test_the_order_of_patterns_follows_what_the_first_solution_binds() {
+    cost_graph(600);
+    // Nine rows of ten bind ?a: the patterns are ordered for the first row, as in 1.1.0, and `?a <e:next> ?n` is read
+    // first. Ordered for what every row binds, `?n <e:note> ?t` would be read whole for each row.
+    var rows = "(1 <e:r4>) (2 <e:r8>) (3 <e:r12>) (4 <e:r16>) (5 <e:r20>) (6 <e:r24>) (7 <e:r28>) (8 <e:r32>) (9 <e:r36>) (10 UNDEF)";
+    var query = "SELECT ?a ?n ?t WHERE { VALUES (?k ?a) { ${rows} } OPTIONAL { ?k <e:none> ?z } ?n <e:note> ?t . ?a <e:next> ?n }";
+    Assert::equals(cost_error(query, 1000), "none");
+    drop_graph("<e:cost>");
+}
+
+@test
+fn test_a_values_is_not_joined_before_a_pattern_with_a_constant() {
+    cost_graph(600);
+    // `?s <e:id> "id7"` reads one triple; joined first, the VALUES would weigh `?s <e:country> ?c` as much, and read
+    // the 600 resources of the country first
+    for (_, query in [
+        "SELECT ?s WHERE { ?s <e:country> ?c . ?s <e:id> \"id7\" . VALUES ?c { <e:FR> } }",
+        "SELECT ?s WHERE { ?s <e:country> ?c . ?s <e:id> \"id7\" } VALUES ?c { <e:FR> }",
+    ]) {
+        Assert::equals(cost_error(query, 20), "none");
+        Assert::equals(cost_values(query, "s"), ["e:r7"]);
+    }
+    drop_graph("<e:cost>");
+}
+
+@test
+fn test_values_joined_first_stay_under_their_cap() {
+    cost_graph(1000);
+    // the links between the elements shown, 1,000 by 1,000 (Graph Explorer and Reactodia): the sources first, the
+    // targets after the pattern, as their product would be a million rows before any reading
+    var sources = cost_list(0, 1000, true);
+    var links = "SELECT ?source ?type ?target WHERE { ?source ?type ?target VALUES (?source) {${sources} } VALUES (?target) {${sources} } }";
+    Assert::equals(cost_error(links, 20000), "none");
+    Assert::equals(cost_values(links, "type").size(), 999);
+    // above the cap, the VALUES stay after the pattern, which holds one triple
+    var values = Buffer {};
+    for (var i = 0; i < 1001; i++) {
+        values.add(" <e:o${i}>");
+    }
+    var many = "SELECT ?x ?y WHERE { ?x <e:pp2> ?y } VALUES ?x {${values.toString()} }";
+    Assert::equals(cost_error(many, 800), "none");
+    Assert::equals(cost_values(many, "y"), ["x"]);
+    // with a row that binds nothing the pattern reads, they stay after it too: joined first, each such row would ask
+    // the pattern whole
+    var filtered = "{ ?x <e:next> ?y FILTER(?x = <e:r1>) }";
+    var unbound = Buffer {};
+    for (var i = 0; i < 20; i++) {
+        unbound.add(" (UNDEF ${i})");
+    }
+    var nothing = "SELECT ?x ?y WHERE ${filtered} VALUES (?x ?k) {${unbound.toString()} (<e:r1> 99) }";
+    Assert::equals(cost_error(nothing, 2000), "none");
+    Assert::equals(cost_values(nothing, "y").size(), 21);
+    drop_graph("<e:cost>");
+}
+
+@test
+fn test_a_bind_in_exists_replaces_a_value_bound_outside_as_in_1_1_0() {
+    drop_graph("<e:trap>");
+    var typed = "^^<http://www.w3.org/2001/XMLSchema#integer>";
+    ingest("<e:trap>", [
+        "<e:a> <e:v> \"1\"${typed} .", "<e:a> <e:w> \"2\"${typed} .", "<e:a> <e:w> \"0\"${typed} .", "<e:b> <e:v> \"5\"${typed} .",
+        "<e:b> <e:w> \"3\"${typed} .", "<e:c> <e:v> \"2\"${typed} .",
+    ]);
+    // the group of an EXISTS receives the solution it tests: its BIND replaces ?v, as in 1.1.0 and pyoxigraph
+    Assert::equals(cost_values("SELECT ?x WHERE { ?x <e:v> ?v FILTER EXISTS { ?x <e:w> ?y BIND(?y AS ?v) } }", "x"), ["e:a", "e:b"]);
+    Assert::equals(cost_values("SELECT ?x WHERE { VALUES (?x ?k) { (<e:a> \"1\") (<e:b> \"9\") } FILTER EXISTS { ?x <e:v> ?v BIND(STR(?v) AS ?k) } }", "x"), ["e:a", "e:b"]);
+    drop_graph("<e:trap>");
+}

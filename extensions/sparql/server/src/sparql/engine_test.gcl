@@ -404,7 +404,7 @@ fn test_a_query_stops_at_its_limits() {
         Assert::isTrue("${e}".contains("TRIPLESTORE_SOLUTIONS_MAX"));
     }
     // a query whose time is over
-    var late = SpLimits { deadline: time::now() - duration::new(1, DurationUnit::seconds), rows_max: 0, ticks: 0, wanted: 0, cut: false, first: null, rights: null, value_max: 0, blank: 0, mark: "", made_max: 0, made: 0, live: 0, read_share: 0, read_made: 0, peak: 0, now: null, nonce: null, text_max: 0, answer_max: 0, clock: Clock::until(null) };
+    var late = SpLimits { deadline: time::now() - duration::new(1, DurationUnit::seconds), rows_max: 0, ticks: 0, wanted: 0, cut: false, first: null, rights: null, value_max: 0, blank: 0, mark: "", made_max: 0, made: 0, live: 0, read_share: 0, read_made: 0, peak: 0, now: null, nonce: null, text_max: 0, answer_max: 0, asked_groups: 0, clock: Clock::until(null) };
     try {
         SpEngine::json_within(query, true, null, null, late);
         Assert::isTrue(false);
