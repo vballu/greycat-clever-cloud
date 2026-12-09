@@ -145,6 +145,13 @@ fn test_an_optional_whose_filters_hold_exists_is_asked_row_by_row_only_as_one_pa
     var query = "SELECT ?t ?y WHERE { VALUES ?t { <e:T0> <e:T1> } OPTIONAL { ?y a ?t . ?y <e:id> \"id6\" FILTER NOT EXISTS { ?y <e:note> \"none\" } } }";
     Assert::equals(cost_error(query, 20), "none");
     Assert::equals(cost_values(query, "y"), ["e:r6"]);
+    // one triple pattern followed by another part, a nested group: read once, then joined with the 600 rows; asked
+    // row by row, the 200 resources of the row's type would be read for each row
+    var nested = "{ ?y a ?t { ?y <e:id> \"id6\" } FILTER NOT EXISTS { ?y <e:note> \"none\" } }";
+    var rows = cost_work("SELECT ?x ?t WHERE { ?x a ?t }");
+    var once = cost_work("SELECT ?y ?t WHERE ${nested}");
+    var optional = cost_work("SELECT ?x ?y WHERE { ?x a ?t OPTIONAL ${nested} }");
+    Assert::isTrue(optional < 3 * (rows + once));
     // a word search whose words come from outside, with an EXISTS: read alone, as before, where its words are unbound
     var words = "SELECT ?s WHERE { VALUES ?w { \"note\" } ?s <e:id> \"id6\" OPTIONAL { ?s <urn:greycat:words> ?w FILTER EXISTS { ?s <e:next> ?n } } }";
     Assert::isTrue(cost_error(words, 0).startsWith("ERR execution: <urn:greycat:words> needs the words asked for as its object"));
