@@ -102,8 +102,9 @@ The query file is a JSON array of objects with `id`, `family`, `text` (`{x}` for
 The `test_*.py` files are the tests; `test_integration_*.py` start a real GreyCat and bridge. They run in the full verification tier:
 
 ```bash
-scripts/verify.sh full --step tools --accept-partial         # all but four bridge integration files
-scripts/verify.sh full --step integration --accept-partial   # those four (INTEGRATION in scripts/verify.sh)
+scripts/verify.sh full --step tools --accept-partial         # all but the files of the two steps below
+scripts/verify.sh full --step tools-store --accept-partial   # four store files (TOOLS_STORE in scripts/verify.sh)
+scripts/verify.sh full --step integration --accept-partial   # four bridge integration files (INTEGRATION)
 ```
 
 Other files: `common.py` holds the shared settings and clients, `endpoint_probe.py` checks that each architecture answers, `measure_reads.sh` measures what queries read from storage. The rest support the tests and the GCL engine.

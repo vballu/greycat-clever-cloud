@@ -302,7 +302,7 @@ def every_index(greycat, graph, nt):
 # four classes: pytest-xdist (--dist loadscope, scripts/verify.sh) makes each class a unit of its own, which may run on
 # another process than the rest of the module, where the GreyCat of the module is started again; two classes may also
 # share a process. Each case loads its own graph. In one unit, they would run for about 6 min on that runner, the
-# longest of the tools step.
+# longest of the tools-store step.
 CUT_CASES = [(name, cut_pass, size) for size in (1, 3) for cut_pass in PASS_NAMES for name in sorted(SETS)]
 CUT_PARTS = 4
 

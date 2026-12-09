@@ -66,9 +66,9 @@ SECRETS_SCRIPT = (ROOT / SECRETS_NAME).read_text()
 PULL_REQUEST_SCRIPT = ROOT / "scripts" / "ci" / "open_pull_request.py"
 PLATFORM_NAME = "scripts/platform/verify_on_platform.sh"
 PLATFORM = (ROOT / PLATFORM_NAME).read_text()
-# The runners a full-tier run asks for at once, as ci.yml and docs/verification.md state it: `secrets` and the seven
+# The runners a full-tier run asks for at once, as ci.yml and docs/verification.md state it: `secrets` and the eight
 # groups.
-RUNNERS_OF_A_FULL_RUN = 8
+RUNNERS_OF_A_FULL_RUN = 9
 # The two repository variables of the runner tags, set by each installation.
 RUNNER_TAGS = {"SECRETS_RUNNER_TAG", "CHECKS_RUNNER_TAG"}
 JOBS = CI["jobs"]
@@ -353,8 +353,8 @@ def test_a_full_run_asks_for_the_runners_the_documents_state():
     """An installation sizes its runners from the number the documents give: `secrets` and the groups of the full
     tier."""
     assert 1 + len(level_groups("full")) == RUNNERS_OF_A_FULL_RUN
-    assert "A full-tier run asks for eight runners at once" in CI_PATH.read_text()
-    assert "`secrets` and the seven groups ask for eight runners at once" in (ROOT / "docs" / "verification.md").read_text()
+    assert "A full-tier run asks for nine runners at once" in CI_PATH.read_text()
+    assert "`secrets` and the eight groups ask for nine runners at once" in (ROOT / "docs" / "verification.md").read_text()
 
 
 @pytest.mark.parametrize("ref", ["refs/heads/feature/x", "refs/heads/develop"])

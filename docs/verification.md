@@ -47,7 +47,8 @@ Each step belongs to one group, defined in `verify.sh` (`CI_GROUPS`). `scripts/v
 | Group | What it holds | Quick tier |
 |---|---|---|
 | `greycat` | The GCL tests of each program; the local walkthrough at the full tier. | Yes |
-| `tools` | The tests of `extensions/sparql/tools`. | No |
+| `tools` | The tests of `extensions/sparql/tools`, outside `tools-store` and the bridge integration tests. | No |
+| `tools-store` | The longest tools tests, which load, cut and reload the store (`TOOLS_STORE` in `verify.sh`). | No |
 | `bridge` | Format, clippy, builds, bridge tests; conformance tests and smoke test at the full tier. | Yes |
 | `bridge-stack` | Bridge integration tests and the six W3C conformance runs. | No |
 | `bridge-debug` | The bridge tests again, in the debug build. | No |
@@ -91,7 +92,7 @@ Three workflows live in `.forgejo/workflows/`:
 | Push to a branch with an open pull request | `secrets` only: the pull request run verifies the same commit. |
 | Tag push, scheduled run | `secrets` only. |
 
-The verification jobs start only once `secrets` has passed. At the full tier, `secrets` and the seven groups ask for eight runners at once, and `security checks`, which runs on the same events without waiting for `secrets`, a ninth; the quick tier asks for five.
+The verification jobs start only once `secrets` has passed. At the full tier, `secrets` and the eight groups ask for nine runners at once, and `security checks`, which runs on the same events without waiting for `secrets`, a tenth; the quick tier asks for five.
 
 ### Runner tags
 

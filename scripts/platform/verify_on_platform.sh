@@ -154,7 +154,7 @@ if [ "${FORGEJO_ACTIONS:-}" = true ] || [ "${GITHUB_ACTIONS:-}" = true ]; then
     [ "$level" = full ] || fail "tier $level in a run that requires the full tier (.forgejo/workflows/ci.yml): set PLATFORM_VERIFY_LEVEL as the workflow does"
   fi
   # Each job carries its group in its id, verify-<group>: both must name the same group, so that one group set
-  # in the wrong place cannot pass for the seven.
+  # in the wrong place cannot pass for the eight.
   [ -n "$group" ] || fail "PLATFORM_VERIFY_GROUP is missing: each continuous integration job passes a group (.forgejo/workflows/ci.yml)"
   [ "${GITHUB_JOB:-}" = "verify-$group" ] \
     || fail "group $group is not the one the job id names (verify-<group>): fix PLATFORM_VERIFY_GROUP in .forgejo/workflows/ci.yml"

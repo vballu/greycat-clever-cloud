@@ -524,7 +524,7 @@ def test_a_group_does_not_go_with_a_reduction(tmp_path, setting):
                                         ("bridge", "verify-bridge-debug"), ("bridge", None)],
                          ids=["other in the tools job", "empty group", "prefix of another group", "no job id"])
 def test_the_group_of_a_job_must_be_the_one_its_id_names(tmp_path, group, job):
-    """PLATFORM_VERIFY_GROUP=other set for the seven jobs would run other seven times, run green. In the continuous
+    """PLATFORM_VERIFY_GROUP=other set for the eight jobs would run other eight times, run green. In the continuous
     integration, the group must be the one the job id names, or everything stops before the installation."""
     root, out = platform_repo(tmp_path)
     extra = {**CI_PUSH, "GITHUB_REF": "refs/heads/develop", "PLATFORM_VERIFY_GROUP": group}

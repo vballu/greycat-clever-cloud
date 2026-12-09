@@ -279,7 +279,7 @@ def test_the_long_suites_run_in_parallel_unless_one_process_is_asked():
                               env={**env, **extra})
         return {line.split()[0]: line for line in done.stdout.splitlines()}
     default, alone, four = listed(), listed(VERIFY_PROCESSES="1"), listed(VERIFY_PROCESSES="4")
-    for name, spread in (("tools", "loadscope"), ("integration", "loadscope"), ("launcher", "load"), ("linux", "load"), ("verify-scripts", "load")):
+    for name, spread in (("tools", "loadscope"), ("tools-store", "loadscope"), ("integration", "loadscope"), ("launcher", "load"), ("linux", "load"), ("verify-scripts", "load")):
         assert f" -n 8 --dist {spread}" in default[name] and " -q " not in default[name]
         assert f" -n 4 --dist {spread}" in four[name]
         assert " -n " not in alone[name] and "-p no:xdist" in alone[name]
@@ -941,7 +941,7 @@ def test_the_groups_cover_every_step_of_the_tier_once(level):
         assert members, name
         assert members == [step for step in steps if step in members], name
         assert [line.split()[0] for line in listed(level, "--group", name, "--list")] == members
-    assert set(groups) <= {"greycat", "tools", "bridge", "bridge-stack", "bridge-debug", "deploy", "other"}
+    assert set(groups) <= {"greycat", "tools", "tools-store", "bridge", "bridge-stack", "bridge-debug", "deploy", "other"}
 
 
 def test_the_groups_of_the_two_tiers():
@@ -950,7 +950,7 @@ def test_the_groups_of_the_two_tiers():
     quick = {line.split()[0]: line.split()[1:] for line in listed("quick", "--groups")}
     full = {line.split()[0]: line.split()[1:] for line in listed("full", "--groups")}
     assert list(quick) == ["greycat", "bridge", "deploy", "other"]
-    assert list(full) == ["greycat", "tools", "bridge", "bridge-stack", "bridge-debug", "deploy", "other"]
+    assert list(full) == ["greycat", "tools", "tools-store", "bridge", "bridge-stack", "bridge-debug", "deploy", "other"]
     # the checks of the bridge sources come first: they take seconds, the builds minutes
     assert full["bridge"][:3] == quick["bridge"][:3] == ["format", "clippy", "build"]
     # the local walkthrough builds its own bridge in its copy: it goes with the shortest group
@@ -1019,7 +1019,7 @@ def test_a_group_passes_whole_and_its_final_line_says_the_tier_and_the_group(tmp
     assert (tmp_path / "python.txt").read_text().split() == ["3.15", "only-managed", "unset", "unset"]
     total = len(listed("full", "--list"))
     headline = (f"full verification, group bridge-debug, 1 step of 1 in the group: passed. The tier, {total} steps "
-                "in 7 groups (greycat tools bridge bridge-stack bridge-debug deploy other), passes only when each group passes")
+                "in 8 groups (greycat tools tools-store bridge bridge-stack bridge-debug deploy other), passes only when each group passes")
     assert headline in done.stdout
     assert "PARTIAL" not in done.stdout + done.stderr
     assert headline in (tmp_path / "logs" / "summary.txt").read_text()

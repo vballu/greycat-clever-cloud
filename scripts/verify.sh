@@ -159,7 +159,7 @@ if [ -n "$only" ] && [ -n "$from" ]; then fail "--step cannot be combined with -
 if [ -n "$group" ] && [ -n "$only$from" ]; then fail "--group cannot be combined with --step or --from: a group runs whole"; fi
 # The continuous integration groups, in order: one job per group, each on its own machine, in parallel. Each
 # step is in exactly one group (the fifth field of `step`, below), and these groups exist only here.
-CI_GROUPS=(greycat tools bridge bridge-stack bridge-debug deploy other)
+CI_GROUPS=(greycat tools tools-store bridge bridge-stack bridge-debug deploy other)
 if [ -n "$group" ] && [[ " ${CI_GROUPS[*]} " != *" $group "* ]]; then
   echo "verify: unknown group '$group'. Groups: ${CI_GROUPS[*]}" >&2
   exit 2
@@ -226,7 +226,7 @@ pyoxigraph_version() {
   [ -n "$version" ] || fail "the pyoxigraph version cannot be read from extensions/sparql/tools/pyproject.toml (\"pyoxigraph==…\")"
   echo "$version"
 }
-# The four integration files of the bridge, run on their own before the whole tools suite, which leaves them out.
+# The four integration files of the bridge, run on their own before the tools steps, which leave them out.
 # The long suites run in parallel (pytest-xdist), VERIFY_PROCESSES processes. A failing test is never run
 # again. No step runs in -q: pytest then writes how many tests it collected ("collected 812 items" in
 # series, "6 workers [812 items]" in parallel), and the script checks that each one reported a result (`count_items`).
@@ -315,6 +315,14 @@ spread() {
   if [ "$PROCESSES" = 1 ]; then echo "-p no:xdist"; else echo "-n $PROCESSES --dist $1"; fi
 }
 INTEGRATION="test_integration_writes.py test_integration_tokens.py test_integration_formats.py test_integration_native_timeout.py"
+# The tools files of the tools-store step, a group of its own: the longest tests that load, cut and reload the store,
+# about half the time of the tools tests, none of which starts the bridge. The tools step runs every other file of the
+# folder, each of these left out by `!FILE`: each file runs in exactly one of the two steps (checked by the coverage
+# step), and a name here that matches no file fails both the tools-store step (pytest: file not found) and the
+# coverage step. Each file stays whole in its step, so that its tests keep sharing the GreyCat of their module. On
+# GreyCat 8.4.666 and a 16-core Linux x86_64 runner, the module-level tests of test_integration_index_reload.py, one
+# unit of about 2 to 4 minutes, set the length of the tools-store step.
+TOOLS_STORE="test_integration_concurrent_actions.py test_integration_held_graph.py test_integration_index_reload.py test_integration_structures.py"
 plan() {
   if [ -n "${VERIFY_PLAN:-}" ]; then
     # A VERIFY_PLAN left over from a test would replace the whole plan silently: it is shown at the top and in the
@@ -324,7 +332,7 @@ plan() {
     source "$VERIFY_PLAN"
     return
   fi
-  local pyox parallel not_integration="" file verify_scripts conformance_tests in_parallel
+  local pyox parallel tools_rest="./" file verify_scripts conformance_tests in_parallel
   pyox="$(pyoxigraph_version)"
   # The tests of one tools module stay together, in their order (loadscope): many share the GreyCat of the module.
   # The few long tests sit in classes: loadscope makes each class a unit of its own, which may run on another process
@@ -333,7 +341,7 @@ plan() {
   # pytest-xdist 3.8.0 cannot group by mark under pytest 9.2 (--dist loadgroup groups nothing: it renames
   # item._nodeid, which pytest 9 does not read).
   parallel="uv run --locked --with $PYTEST --with $XDIST --with $TIMEOUT pytest $PYTEST_OPTIONS $(spread loadscope)"
-  for file in $INTEGRATION; do not_integration="$not_integration !$file"; done
+  for file in $INTEGRATION $TOOLS_STORE; do tools_rest="$tools_rest !$file"; done
   verify_scripts="scripts/test_verify.py scripts/test_hooks.py scripts/test_walkthrough.py scripts/test_greycat_test_parallel.py scripts/platform/test_platform.py scripts/platform/test_continuous_integration.py scripts/ci/test_security_workflow.py"
   conformance_tests="test_sparql_suite.py test_compare_w3c.py test_run_local.py"
   # from the fastest to the slowest; the optimised bridge binary is built before any suite that starts it
@@ -417,10 +425,11 @@ plan() {
   # each test copies the launcher into its tmp_path.
   step default-settings pytest . "$in_parallel" deploy "tests/test_default_settings.py"
   if [ "$level" = full ]; then
-    # The tools tests start the optimised bridge binary, and are skipped when it is missing (bridge_binary.py). The
-    # tools group runs on its own machine, without the build step: the step builds it first. After the build step,
-    # cargo has nothing left to do.
-    step tools pytest extensions/sparql/tools "(cd ../bridge && cargo build --release) && $parallel" tools "./$not_integration"
+    # The tools tests, in two groups, each on its own machine, without the build step. Some tests of the tools step
+    # start the optimised bridge binary, and are skipped when it is missing (bridge_binary.py): the step builds it
+    # first. After the build step, cargo has nothing left to do. The tests of the tools-store step start no bridge.
+    step tools pytest extensions/sparql/tools "(cd ../bridge && cargo build --release) && $parallel" tools "$tools_rest"
+    step tools-store pytest extensions/sparql/tools "$parallel" tools-store "$TOOLS_STORE"
   fi
 }
 
