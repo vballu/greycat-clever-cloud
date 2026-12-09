@@ -204,6 +204,24 @@ fn test_one_source_of_rows_comes_before_the_first_part_read() {
 }
 
 @test
+fn test_a_values_stays_in_place_beside_a_word_search_bound_from_outside() {
+    drop_graph("<e:words>");
+    var lines = Array<String> {};
+    for (var i = 0; i < 2000; i++) {
+        lines.add("<e:r${i}> <e:near> <e:hub> .");
+        lines.add("<e:r${i}> <e:next> <e:r${i + 1}> .");
+        lines.add("<e:r${i}> <e:note> \"note ${i}\" .");
+    }
+    ingest("<e:words>", lines);
+    // The group takes its words from ?w, bound outside: it is asked with the 2,000 rows that come in. Its VALUES,
+    // moved to its head, would meet each of them before any pattern; written after `?s <e:next> ?o`, it filters.
+    var query = "SELECT ?s ?o WHERE { VALUES ?w { \"note\" } ?s <e:near> <e:hub> . { ?s <e:next> ?o VALUES ?o {${cost_list(1, 700, false)} } ?s <urn:greycat:words> ?w } }";
+    Assert::equals(cost_error(query, 5000), "none");
+    Assert::equals(cost_values(query, "s").size(), 700);
+    drop_graph("<e:words>");
+}
+
+@test
 fn test_rows_that_bind_different_variables_do_not_ask_a_group_row_by_row() {
     cost_graph(600);
     // The rows of a UNION bind ?a or ?k, never both. The patterns of a group are ordered for the first row: asked row

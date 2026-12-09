@@ -4833,32 +4833,35 @@ abstract type SpEngine {
 
     /// The parts of a run that joins (`ordered`), added to `into` in the order they are evaluated. Before the first
     /// part the run reads, one source of several rows at most: a VALUES goes first only when no other VALUES of the
-    /// run stands before that part, it narrows that part (`leads`), and no triple pattern of the run has a constant
-    /// subject or object; one VALUES at most goes first. The rows of two VALUES joined before any pattern would
-    /// multiply. A constant reads little where it is: a VALUES joined first would bind a term that the order of the
-    /// patterns (`cost`) weighs the same, and could take a pattern of many matches first.
+    /// run stands before that part, it narrows that part (`leads`), no triple pattern of the run has a constant
+    /// subject or object, and no part of the run runs a word search whose words come from a variable; one VALUES at
+    /// most goes first. The rows of two VALUES joined before any pattern would multiply. A constant reads little where
+    /// it is: a VALUES joined first would bind a term that the order of the patterns (`cost`) weighs the same, and
+    /// could take a pattern of many matches first. A group that runs such a word search is asked with every row
+    /// passed in (`SpShape.takes_words`): a VALUES moved to its head would meet all of them before any pattern.
     static fn run_ordered(run: Array<SpPattern>, into: Array<SpPattern>, limits: SpLimits) {
         // the first part read after the VALUES: the first that runs no word search, else the first word search, which
         // every other part of the run comes before
         var reader = -1;
         var anchored = false;
+        var searches = false;
         for (var i = 0; i < run.size(); i++) {
             limits.work(1);
             var s = SpEngine::shape(run[i], limits);
             anchored = anchored || s.anchored;
+            searches = searches || s.words;
             if (run[i].kind != "values" && (reader < 0 || (SpEngine::shape(run[reader], limits).words && !s.words))) {
                 reader = i;
             }
         }
-        // a VALUES stands before the first part read: written before it, or anywhere before a word search, read last
-        var searched = reader >= 0 && SpEngine::shape(run[reader], limits).words;
+        // a VALUES written before the first part read
         var before = false;
-        for (var i = 0; i < run.size(); i++) {
+        for (var i = 0; i < reader; i++) {
             limits.work(1);
-            before = before || (run[i].kind == "values" && (i < reader || searched));
+            before = before || run[i].kind == "values";
         }
         var narrowing = Map<String, bool> {};
-        if (reader >= 0 && !anchored && !before) {
+        if (reader >= 0 && !anchored && !before && !searches) {
             SpEngine::names_into(SpEngine::shape(run[reader], limits).narrowing, narrowing, limits);
         }
         var moved = false;
