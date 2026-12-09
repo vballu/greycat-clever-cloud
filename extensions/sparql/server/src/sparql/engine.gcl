@@ -265,7 +265,8 @@ type SpLimits {
     asked: Array<String>?;
     /// How many groups being evaluated were asked with what is already bound (`SpEngine::eval_asked`): inside them, a
     /// BIND whose variable is already bound checks that both values agree. Elsewhere, in the group of an EXISTS, it
-    /// overwrites the value.
+    /// overwrites the value: an EXISTS sets it to 0 while it evaluates its group, also in the filters of an OPTIONAL
+    /// asked with what is already bound.
     asked_groups: int;
 
     /// A whole number read in the environment, `fallback` when the variable is not set.
@@ -1849,7 +1850,12 @@ abstract type SpEngine {
                 }
             }
             var inside_exists = SpContext { graph: ctx.graph, union: ctx.union, defaults: ctx.defaults, named: ctx.named, limits: ctx.limits, outer: bound_inside };
+            // its group receives the solution it tests, and is not a group asked with known values (`eval_asked`),
+            // even when the filter is that of an OPTIONAL asked so: a BIND in it replaces a value already bound
+            var asked = ctx.limits.asked_groups;
+            ctx.limits.asked_groups = 0;
             var found = SpEngine::eval(e.pattern!!, one, inside_exists).size() > 0;
+            ctx.limits.asked_groups = asked;
             return SpEngine::boolean(found == (e.op == "EXISTS"));
         }
         if (SpParser::is_aggregate(e.op)) {
@@ -4635,11 +4641,12 @@ abstract type SpEngine {
             var out = Array<Map<String, String>> {};
             var own = SpLimits::ARRAY;
             var body_shape = SpEngine::shape(body, limits);
-            // Asked with what each solution binds: a body of triple patterns alone, or one that gives the same
-            // solutions so (`shape`, its own filters left aside), runs no word search whose words come from a variable,
-            // and whose reading each solution narrows (`narrows`). Its own filters then see the two sides together, as
-            // the condition of the left join.
-            if (!body_shape.exists && (body_shape.triples_only || (!body_shape.words && body_shape.joins && SpEngine::narrows(body_shape, input, limits)))) {
+            // Asked with what each solution binds: a body of triple patterns alone without EXISTS, or one that gives the
+            // same solutions so (`shape`, its own filters left aside), runs no word search whose words come from a
+            // variable, and whose reading each solution narrows (`narrows`). Its own filters then see the two sides
+            // together, as the condition of the left join, an EXISTS among them too: evaluated alone then joined, they
+            // are judged on the same merged solution.
+            if ((!body_shape.exists && body_shape.triples_only) || (!body_shape.words && body_shape.joins && SpEngine::narrows(body_shape, input, limits))) {
                 var list_1624 = input;
                 for (var at_1624 = 0; at_1624 < list_1624.size(); at_1624++) {
                     var solution = list_1624[at_1624];

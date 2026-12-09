@@ -1,0 +1,18 @@
+# Tool: Sparklis, opening on EuroVoc 1000 (sparklis/?engine=greycat), the direct superclass ("image") of each class shown, for the class hierarchy; request 4 of 7 at the opening
+# Shape: OPTIONAL over rdfs:subClassOf with two FILTER NOT EXISTS, after a VALUES of two classes (not in the closed list 01 to 16)
+# Cause: the filters of the OPTIONAL hold EXISTS, so its body was evaluated alone over every rdfs:subClassOf triple of the graph, then joined, though its filters decide on the merged solution either way
+# v1.2.0-rc.1: refused on the demo (500 in 1,270 ms: limit exceeded, 271,408,045 bytes held, 269,957,176 of them read from storage, for a ceiling of 268,435,456); refused in its test (a step of 3,996 solutions for a ceiling of 20)
+# After the fix: answers, asking the OPTIONAL with each class shown, its filters judged on the merged solution
+# Test: engine_refused_shapes_test::test_sparklis_class_images_read_the_classes_shown_alone
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+PREFIX n2: <http://eurovoc.europa.eu/schema#>
+SELECT ?uri ?image
+WHERE { VALUES ?uri { n2:ThesaurusConcept skos:Concept}
+        OPTIONAL { ?uri rdfs:subClassOf ?image .
+                   FILTER ( ?uri != ?image )
+                   FILTER ( NOT EXISTS { ?image rdfs:subClassOf ?uri . } )
+                   FILTER ( NOT EXISTS { ?uri rdfs:subClassOf ?middle .
+                                         ?middle rdfs:subClassOf ?image .
+                                         FILTER ( (  ?middle != ?uri
+                                                  && ?middle != ?image ) ) } ) } }

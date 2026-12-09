@@ -334,3 +334,35 @@ fn test_the_few_types_of_a_graph_are_found_without_reading_every_type_triple() {
     Assert::equals(small, whole);
     drop_graph("<e:shapes>");
 }
+
+@test
+fn test_sparklis_class_images_read_the_classes_shown_alone() {
+    // Sparklis, the direct superclass ("image") of each class shown: an OPTIONAL over rdfs:subClassOf whose own
+    // filters hold two NOT EXISTS. The filters of an OPTIONAL decide on the merged solution, an EXISTS among them too:
+    // the body is asked class by class, instead of being read alone over every rdfs:subClassOf triple, then joined.
+    // The graph: 2,000 classes in a tree, each also under its grandparent, and <e:C3> under <e:C6> under <e:C3>.
+    drop_graph("<e:classes>");
+    var sub = "<http://www.w3.org/2000/01/rdf-schema#subClassOf>";
+    var lines = Array<String> {"<e:C3> ${sub} <e:C6> ."};
+    for (var i = 1; i < 2000; i++) {
+        lines.add("<e:C${i}> ${sub} <e:C${i / 2}> .");
+        if (i >= 4) {
+            lines.add("<e:C${i}> ${sub} <e:C${i / 4}> .");
+        }
+    }
+    ingest("<e:classes>", lines);
+    var query = "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\nSELECT ?uri ?image\nWHERE { VALUES ?uri { <e:C10> <e:C11> <e:C6> <e:C0> }\n        OPTIONAL { ?uri rdfs:subClassOf ?image .\n                   FILTER ( ?uri != ?image )\n                   FILTER ( NOT EXISTS { ?image rdfs:subClassOf ?uri . } )\n                   FILTER ( NOT EXISTS { ?uri rdfs:subClassOf ?middle .\n                                         ?middle rdfs:subClassOf ?image .\n                                         FILTER ( (  ?middle != ?uri\n                                                  && ?middle != ?image ) ) } ) } }";
+    // the answer of pyoxigraph: <e:C5> for <e:C10> and <e:C11> (<e:C2> sits above it), none for <e:C6> (<e:C3> is
+    // also under it, <e:C1> above <e:C3>) and for the root <e:C0>
+    var whole = shapes_answer(query, shapes_limits(0));
+    Assert::equals(shapes_error(whole), "none");
+    Assert::equals(shapes_values(whole, "uri"), ["e:C0", "e:C10", "e:C11", "e:C6"]);
+    Assert::equals(shapes_values(whole, "image"), ["e:C5", "e:C5"]);
+    // without its NOT EXISTS, the OPTIONAL is asked class by class: answered under the ceiling
+    var plain = "SELECT ?uri ?image WHERE { VALUES ?uri { <e:C10> <e:C11> <e:C6> <e:C0> } OPTIONAL { ?uri <http://www.w3.org/2000/01/rdf-schema#subClassOf> ?image FILTER(?uri != ?image) } }";
+    Assert::equals(shapes_error(shapes_answer(plain, shapes_limits(20))), "none");
+    var small = shapes_answer(query, shapes_limits(20));
+    Assert::equals(shapes_error(small), "none");
+    Assert::equals(small, whole);
+    drop_graph("<e:classes>");
+}

@@ -328,3 +328,27 @@ fn test_values_join_first_only_where_the_answer_stays_the_same() {
     Assert::equals(trap_column("SELECT (COUNT(*) AS ?n) WHERE { ?x <e:w> ?y } VALUES ?x { <e:a> }", "n"), ["3"]);
     drop_graph("<e:trap>");
 }
+
+@test
+fn test_an_exists_among_the_filters_of_an_optional_sees_both_sides() {
+    trap_graph();
+    // The filters of an OPTIONAL are the condition of its left join: an EXISTS among them reads the merged solution,
+    // the variables of the group and those bound before it. The answers are those of pyoxigraph.
+    var cases = [
+        // EXISTS on a variable of both sides, NOT EXISTS on a variable of the group alone
+        ["SELECT ?x ?y WHERE { ?x <e:v> ?v OPTIONAL { ?x <e:w> ?y FILTER EXISTS { ?x <e:name> ?n } } } ORDER BY ?x ?y", "e:a e:a e:b e:c", "0 2"],
+        ["SELECT ?x ?y WHERE { ?x <e:v> ?v OPTIONAL { ?x <e:w> ?y FILTER NOT EXISTS { ?z <e:v> ?y } } } ORDER BY ?x ?y", "e:a e:b e:c", "0 3"],
+        // a FILTER inside the EXISTS reads ?v, bound before the OPTIONAL, and ?y, bound by its group
+        ["SELECT ?x ?y WHERE { ?x <e:v> ?v OPTIONAL { ?x <e:w> ?y FILTER EXISTS { ?z <e:v> ?t FILTER(?t > ?v && ?t > ?y) } } } ORDER BY ?x ?y", "e:a e:a e:b e:c", "0 2"],
+        ["SELECT ?x ?y WHERE { VALUES ?x { <e:a> <e:b> <e:c> } OPTIONAL { ?x <e:w> ?y FILTER(?y > 0) FILTER NOT EXISTS { ?x <e:name> \"A\" } } } ORDER BY ?x ?y", "e:a e:b e:c", "3"],
+        ["SELECT ?x ?y WHERE { ?x <e:v> ?v OPTIONAL { { ?x <e:w> ?y } UNION { ?x <e:v> ?y } FILTER NOT EXISTS { ?q <e:w> ?y } } } ORDER BY ?x ?y", "e:a e:b e:c", "1 5"],
+        ["SELECT ?x ?y WHERE { ?x <e:v> ?v OPTIONAL { ?x <e:w> ?y FILTER (EXISTS { ?x <e:name> ?n } || ?y > ?v) } } ORDER BY ?x ?y", "e:a e:a e:b e:c", "0 2"],
+        // a BIND in the EXISTS replaces ?v, bound outside, as in 1.1.0 and pyoxigraph
+        ["SELECT ?x ?y WHERE { ?x <e:v> ?v OPTIONAL { ?x <e:w> ?y FILTER EXISTS { ?x <e:w> ?y2 BIND(?y2 AS ?v) } } } ORDER BY ?x ?y", "e:a e:a e:b e:c", "0 2 3"],
+    ];
+    for (_, c in cases) {
+        Assert::equals(trap_column(c[0], "x"), c[1].split(' '));
+        Assert::equals(trap_column(c[0], "y"), c[2].split(' '));
+    }
+    drop_graph("<e:trap>");
+}

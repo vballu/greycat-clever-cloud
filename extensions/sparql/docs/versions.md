@@ -21,6 +21,7 @@ Newest first.
 ## Next version
 
 - Added: each graph keeps, for each predicate, the set of its distinct resource objects, up to 4,096 ([data-model.md](data-model.md#object-sets)). On `/greycat/sparql`, `SELECT DISTINCT ?o WHERE { ?s <p> ?o }`, such as `SELECT DISTINCT ?t WHERE { ?s a ?t }`, answers from it with or without `LIMIT`, instead of reading every triple of the predicate; `/sparql` (embedded Oxigraph) is unchanged. A graph loaded in bulk gets its sets by a pass of the loader (`objects.gz` from the sort, `LOAD_OBJECTS`, `RELOAD_OBJECTS`, `SORT_OBJECTS_ONLY`); `verify.py` compares them with the triples; `load_api::stats` gives `objects_indexed`, `load_api::objects_of` a set. The pass is refused on a graph that received or lost triples one by one since its sorted set until it is proved against a sort of what it holds now (`bulk_api::bulk_adopt`). A store of version 1.1 opens as it is and answers as before; it holds sets from the first graph created or cleared after the upgrade, and from each pass. Going back to version 1.1 keeps the store working: it drops the sets, which this version then rebuilds only by a pass, after that proof for a graph edited meanwhile.
+- Changed: on `/greycat/sparql`, an OPTIONAL whose own filters hold `EXISTS` or `NOT EXISTS` is asked with the values already found under the same conditions as any other group, instead of being read whole first; its filters are still judged on the merged solution. The class hierarchy query of Sparklis reads only the classes shown.
 
 ## Version 1, 9 December 2026
 

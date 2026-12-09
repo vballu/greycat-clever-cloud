@@ -125,6 +125,18 @@ fn test_an_optional_or_a_graph_whose_first_part_no_solution_narrows_is_read_once
 }
 
 @test
+fn test_an_optional_whose_filters_hold_exists_is_read_once_when_no_solution_narrows_it() {
+    cost_graph(600);
+    // the filters of the OPTIONAL hold a NOT EXISTS; no row binds ?w, so its group is read once, alone, then joined
+    var body = "{ ?w a <e:T0> . ?w <e:id> \"id6\" FILTER NOT EXISTS { ?w <e:note> \"none\" } }";
+    var once = cost_work("SELECT ?w WHERE ${body}");
+    var optional = cost_work("SELECT ?x ?w WHERE { VALUES ?x {${cost_list(1, 50, false)} } OPTIONAL ${body} }");
+    Assert::isTrue(optional < 3 * once);
+    Assert::equals(cost_values("SELECT ?x ?w WHERE { VALUES ?x {${cost_list(1, 50, false)} } OPTIONAL ${body} }", "w").size(), 50);
+    drop_graph("<e:cost>");
+}
+
+@test
 fn test_the_order_of_patterns_follows_what_the_first_solution_binds() {
     cost_graph(600);
     // Nine rows of ten bind ?a: the patterns are ordered for the first row, and `?a <e:next> ?n` is read
