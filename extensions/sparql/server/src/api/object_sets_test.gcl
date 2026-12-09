@@ -386,6 +386,8 @@ fn test_the_pass_must_cover_every_predicate_with_the_ceiling_of_greycat() {
     }
     Assert::isTrue(refused);
     // a file without the line of <e:capital> (5): its next write would make it a set of one object, said exact
+    // the count of the file announced, with GreyCat's ceiling: the end is refused for the missing predicate alone
+    bulk_expect(graph, held_stamp(graph), "objects", 4, Graph::OBJECTS_MAX);
     Assert::equals(os_pass(graph, Array<String> {"6\t2", "7\t-2", "8\t0", "8\t1"}, 0).lines, 4);
     Assert::isTrue(os_finish_refused(graph));
     Assert::isFalse(stats(graph)!!.objects_indexed);
