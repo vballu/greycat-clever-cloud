@@ -1,7 +1,6 @@
-# Tool: Sparklis, commit 8a2f573 (lexicon.ml, sparql_lexicon), labels of the classes and properties shown (rdfs:label then skos:prefLabel; fr, en, no language)
-# Cause: the same OPTIONAL as 01 (C1)
-# 1.1.0: same shape as 01, not measured apart
-# After the fix: answers, reading the labels of the listed classes and properties only
+# Tool: Sparklis, commit 8a2f573 (lexicon.ml, sparql_lexicon), labels of the classes and properties shown, rdfs:label then skos:prefLabel, in French, English or no language
+# Shape: as 01, for classes and properties
+# What the native engine does: answers, the OPTIONAL asked about the listed classes and properties, so it reads their labels only
 # Test: engine_refused_shapes_test::test_sparklis_labels_of_a_few_resources_are_read_for_them_alone
 SELECT ?u ?l ?p
 WHERE { VALUES ?u { <http://dbpedia.org/ontology/Person> <http://dbpedia.org/ontology/birthPlace> }

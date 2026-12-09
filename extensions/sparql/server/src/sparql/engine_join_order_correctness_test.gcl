@@ -1,6 +1,6 @@
 // The answers of the queries whose evaluation order a planner may change: a part asked with what is already bound
 // instead of evaluated alone, VALUES joined first, a reading cut at a LIMIT counted after DISTINCT. Each answer is the
-// one SPARQL gives, whatever the order: these tests pass on 1.1.0 and must still pass after such a change.
+// one SPARQL gives, whatever the order the engine chooses.
 
 /// The graph of the traps, `<e:trap>`. Three resources with a number `<e:v>`: `<e:a>` (1, with the numbers 2 and 0 by
 /// `<e:w>` and the name "A"), `<e:b>` (5, with 3), `<e:c>` (2, none). Two nicknames, "A" of `<e:p>` and "B" of `<e:q>`.

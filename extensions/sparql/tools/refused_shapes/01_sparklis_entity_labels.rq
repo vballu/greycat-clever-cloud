@@ -1,7 +1,6 @@
-# Tool: Sparklis, commit 8a2f573 (lexicon.ml, sparql_lexicon), labels of the entities shown, as the demo sets them (skos:prefLabel then rdfs:label; fr, en, no language)
-# Cause: OPTIONAL whose body holds a UNION of patterns with a BIND, and a FILTER: evaluated alone over every label of the graph, then joined (C1, OPTIONAL gate; BIND is not accepted by joins_only either)
-# 1.1.0: refused on the demo (limit exceeded, 269 MB for 256 MiB); refused in its test (a step of 400 solutions for a ceiling of 20)
-# After the fix: answers, reading the labels of the listed entities only
+# Tool: Sparklis, commit 8a2f573 (lexicon.ml, sparql_lexicon), labels of the entities shown, skos:prefLabel then rdfs:label, in French, English or no language
+# Shape: a VALUES of the entities, then an OPTIONAL whose group holds a UNION of two label patterns, each with a BIND, and a FILTER on the language
+# What the native engine does: answers, the OPTIONAL asked about the listed entities, so it reads their labels only
 # Test: engine_refused_shapes_test::test_sparklis_labels_of_a_few_resources_are_read_for_them_alone
 SELECT ?u ?l ?p
 WHERE { VALUES ?u { <http://fr.dbpedia.org/resource/Nantes> <http://eurovoc.europa.eu/1000> }

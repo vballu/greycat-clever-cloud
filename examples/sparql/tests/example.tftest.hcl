@@ -156,6 +156,17 @@ run "bridge_settings_cannot_change_the_default_graph" {
   expect_failures = [var.bridge_settings]
 }
 
+run "bridge_engine_without_a_benchmark_accepted" {
+  command = plan
+  variables {
+    bridge_settings = { BRIDGE_ENGINE = "greycat" }
+  }
+  assert {
+    condition     = jsonencode(local.bridge_settings) == jsonencode({ BRIDGE_ENGINE = "greycat", BRIDGE_UNION_DEFAULT_GRAPH = "1" })
+    error_message = "Without a benchmark, bridge_settings may set BRIDGE_ENGINE, which reaches the bridge."
+  }
+}
+
 run "bridge_engine_with_a_benchmark_refused" {
   command = plan
   variables {

@@ -1,7 +1,6 @@
-# Tool: Reactodia 0.35.2 element query (04) with 20 hubs at once, its default chunk
-# Cause: inherently large: the triples of 20 hubs read whole, even when each is read with its own binding
-# 1.1.0: not tested: the demo notes that 20 DBpedia hubs at once exceed the read guard, 7 do not, and asks 8 at a time
-# After the fix: accepted refusal while the triples of the hubs exceed the budget; the fix makes the reading proportional to these 20 hubs, not to the graph
+# Tool: Reactodia 0.35.2, the element query of 04 for 20 resources at once, its default chunk
+# Shape: as 04, with 20 resources that each hold many triples
+# What the native engine does: reads the triples of these 20 resources only, which the answer needs; when they hold more than the limits of a query allow, it is refused by design. Ask fewer resources at a time
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 PREFIX owl: <http://www.w3.org/2002/07/owl#>
@@ -12,7 +11,7 @@ CONSTRUCT {
     ?inst <urn:reactodia:sparql:label> ?label .
     ?inst ?propType ?propValue.
 } WHERE {
-    VALUES (?inst) { ( <http://fr.dbpedia.org/resource/Paris> ) ( <http://fr.dbpedia.org/resource/France> ) ( <http://fr.dbpedia.org/resource/Europe> ) ( <http://fr.dbpedia.org/resource/London> ) ( <http://fr.dbpedia.org/resource/Germany> ) ( <http://fr.dbpedia.org/resource/Italy> ) ( <http://fr.dbpedia.org/resource/Spain> ) ( <http://fr.dbpedia.org/resource/Berlin> ) ( <http://fr.dbpedia.org/resource/Rome> ) ( <http://fr.dbpedia.org/resource/Madrid> ) ( <http://fr.dbpedia.org/resource/United_States> ) ( <http://fr.dbpedia.org/resource/Canada> ) ( <http://fr.dbpedia.org/resource/Japan> ) ( <http://fr.dbpedia.org/resource/China> ) ( <http://fr.dbpedia.org/resource/India> ) ( <http://fr.dbpedia.org/resource/Brazil> ) ( <http://fr.dbpedia.org/resource/Russia> ) ( <http://fr.dbpedia.org/resource/Africa> ) ( <http://fr.dbpedia.org/resource/Asia> ) ( <http://fr.dbpedia.org/resource/Lyon> )}
+    VALUES (?inst) { ( <http://fr.dbpedia.org/resource/Paris> ) ( <http://fr.dbpedia.org/resource/France> ) ( <http://fr.dbpedia.org/resource/Europe> ) ( <http://fr.dbpedia.org/resource/Londres> ) ( <http://fr.dbpedia.org/resource/Allemagne> ) ( <http://fr.dbpedia.org/resource/Italie> ) ( <http://fr.dbpedia.org/resource/Espagne> ) ( <http://fr.dbpedia.org/resource/Berlin> ) ( <http://fr.dbpedia.org/resource/Rome> ) ( <http://fr.dbpedia.org/resource/Madrid> ) ( <http://fr.dbpedia.org/resource/États-Unis> ) ( <http://fr.dbpedia.org/resource/Canada> ) ( <http://fr.dbpedia.org/resource/Japon> ) ( <http://fr.dbpedia.org/resource/Chine> ) ( <http://fr.dbpedia.org/resource/Inde> ) ( <http://fr.dbpedia.org/resource/Brésil> ) ( <http://fr.dbpedia.org/resource/Russie> ) ( <http://fr.dbpedia.org/resource/Afrique> ) ( <http://fr.dbpedia.org/resource/Asie> ) ( <http://fr.dbpedia.org/resource/Lyon> )}
     OPTIONAL { ?inst a ?class }
     OPTIONAL {
         ?inst rdfs:label|skos:prefLabel ?label

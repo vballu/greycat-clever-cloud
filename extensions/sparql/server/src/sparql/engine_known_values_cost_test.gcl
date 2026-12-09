@@ -1,7 +1,7 @@
 // What the engine reads when it passes the values already bound to a part of a query, or joins a VALUES first. Each
-// query here answers on 1.1.0 under a small ceiling, and must keep answering so: passing values in, or a VALUES moved
-// first, must never read a part once per solution where 1.1.0 read it once. Counted in solutions a step holds and in
-// steps of work, never in time.
+// query here answers under a small ceiling with each part evaluated once alone, then joined, and must keep answering
+// so: passing values in, or a VALUES moved first, must never read a part once per solution where evaluating it once
+// alone suffices. Counted in solutions a step holds and in steps of work, never in time.
 
 /// The graph of the costs, `<e:cost>`: `n` resources `<e:r{i}>`, each of a type `<e:T{i % 3}>`, linked to the next
 /// one, with a note, a value `<e:o{i}>` by `<e:p>` that `<e:k{i}>` also links to by `<e:q>`, the country `<e:FR>` and an
@@ -127,7 +127,7 @@ fn test_an_optional_or_a_graph_whose_first_part_no_solution_narrows_is_read_once
 @test
 fn test_the_order_of_patterns_follows_what_the_first_solution_binds() {
     cost_graph(600);
-    // Nine rows of ten bind ?a: the patterns are ordered for the first row, as in 1.1.0, and `?a <e:next> ?n` is read
+    // Nine rows of ten bind ?a: the patterns are ordered for the first row, and `?a <e:next> ?n` is read
     // first. Ordered for what every row binds, `?n <e:note> ?t` would be read whole for each row.
     var rows = "(1 <e:r4>) (2 <e:r8>) (3 <e:r12>) (4 <e:r16>) (5 <e:r20>) (6 <e:r24>) (7 <e:r28>) (8 <e:r32>) (9 <e:r36>) (10 UNDEF)";
     var query = "SELECT ?a ?n ?t WHERE { VALUES (?k ?a) { ${rows} } OPTIONAL { ?k <e:none> ?z } ?n <e:note> ?t . ?a <e:next> ?n }";
@@ -183,7 +183,7 @@ fn test_values_joined_first_stay_under_their_cap() {
 @test
 fn test_one_source_of_rows_comes_before_the_first_part_read() {
     cost_graph(1001);
-    // Each time, the sources are joined before the pattern and the targets after it, as in 1.1.0: the rows of two
+    // Each time, the sources are joined before the pattern and the targets after it: the rows of two
     // VALUES, or of a VALUES and of the rows passed in, would multiply before any pattern is read.
     var targets = cost_list(0, 300, true);
     var sources = cost_list(0, 300, true);
@@ -246,14 +246,14 @@ fn test_rows_that_bind_different_variables_do_not_ask_a_group_row_by_row() {
 }
 
 @test
-fn test_a_bind_in_exists_replaces_a_value_bound_outside_as_in_1_1_0() {
+fn test_a_bind_in_exists_replaces_a_value_bound_outside() {
     drop_graph("<e:trap>");
     var typed = "^^<http://www.w3.org/2001/XMLSchema#integer>";
     ingest("<e:trap>", [
         "<e:a> <e:v> \"1\"${typed} .", "<e:a> <e:w> \"2\"${typed} .", "<e:a> <e:w> \"0\"${typed} .", "<e:b> <e:v> \"5\"${typed} .",
         "<e:b> <e:w> \"3\"${typed} .", "<e:c> <e:v> \"2\"${typed} .",
     ]);
-    // the group of an EXISTS receives the solution it tests: its BIND replaces ?v, as in 1.1.0 and pyoxigraph
+    // the group of an EXISTS receives the solution it tests: its BIND replaces ?v, as in pyoxigraph
     Assert::equals(cost_values("SELECT ?x WHERE { ?x <e:v> ?v FILTER EXISTS { ?x <e:w> ?y BIND(?y AS ?v) } }", "x"), ["e:a", "e:b"]);
     Assert::equals(cost_values("SELECT ?x WHERE { VALUES (?x ?k) { (<e:a> \"1\") (<e:b> \"9\") } FILTER EXISTS { ?x <e:v> ?v BIND(STR(?v) AS ?k) } }", "x"), ["e:a", "e:b"]);
     drop_graph("<e:trap>");

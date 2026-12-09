@@ -54,7 +54,7 @@ fn test_a_path_or_a_word_search_before_the_cut_is_read_twice_at_most() {
 fn test_a_word_search_under_a_limit_is_read_once() {
     // The search shape of the guide: a word search, then a label of each subject found, a FILTER on its language that
     // keeps half, LIMIT 20. Cut after the search, the first round gives 10 rows of 20 and a second round reads the search
-    // again. Read once, as 1.1.0 does, it costs no more than the same query read outside the rounds (a VALUES after
+    // again. Read once, it costs no more than the same query read outside the rounds (a VALUES after
     // it keeps it out), and no more than 1.1 times the same query without a LIMIT. Read in two rounds, it costs 1.09
     // times the first and 1.05 times the second: only the first catches it.
     word_search_frequent_word(4000);

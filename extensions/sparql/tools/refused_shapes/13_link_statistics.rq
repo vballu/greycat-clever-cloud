@@ -1,7 +1,6 @@
 # Tool: Reactodia 0.35.2 and Zazuko Graph Explorer 2.1.0, OWL and RDFS linkTypesStatisticsQuery, one link type
-# Cause: aggregate: COUNT reads every link of the type before the LIMIT 101 cuts its one row
-# 1.1.0: not tested: a COUNT reads every row [inference: refused on a DBpedia hub]; the demo counts in a subquery cut at 101, shown as 100+
-# After the fix: accepted refusal on a hub: a COUNT needs every row
+# Shape: two subqueries that each COUNT the links of one type from or to a resource, with a LIMIT 101 on the one row of the count
+# What the native engine does: answers by reading every link of that type from and to the resource: a COUNT needs every row, and the LIMIT cuts only its result. On a resource with very many links, it may exceed the limits of a query, by design. To count up to 101 links, count the rows of a subquery that holds the LIMIT
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 PREFIX owl: <http://www.w3.org/2002/07/owl#>

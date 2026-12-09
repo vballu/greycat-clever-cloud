@@ -261,7 +261,7 @@ type SpLimits {
     asked: Array<String>?;
     /// How many groups being evaluated were asked with what is already bound (`SpEngine::eval_asked`): inside them, a
     /// BIND whose variable is already bound checks that both values agree. Elsewhere, in the group of an EXISTS, it
-    /// overwrites the value, as in version 1.1.0.
+    /// overwrites the value.
     asked_groups: int;
 
     /// A whole number read in the environment, `fallback` when the variable is not set.
@@ -4094,9 +4094,10 @@ abstract type SpEngine {
             // read for each solution it extends, and a cut there would stop each one at its first triples, which would
             // only make more rounds.
             if (first != null && path == null && !t.p.variable && t.p.value == Words::PREDICATE) {
-                // A word search read under the cut gives it up: the query is read whole, in one reading, as 1.1.0 reads
-                // it. Read again for a second round, the search costs more than the cut saves: the French labels of the
-                // resources matching two words, LIMIT 20, took half as long again on French DBpedia.
+                // A word search read under the cut gives it up: the query is read whole, in one reading, as without a
+                // LIMIT. Read again for a second round, the search costs more than the cut saves: each round repeats
+                // the search, and a FILTER that keeps half of its rows is enough to need a second round
+                // (engine_limit_rounds_test.gcl).
                 first!!.whole = true;
             }
             var cutting = first != null && !first!!.whole;
@@ -4414,10 +4415,11 @@ abstract type SpEngine {
     }
 
     /// True when a group nested in another one, a branch of a UNION or the group of a GRAPH is asked with what
-    /// `input` binds rather than evaluated alone then joined. As in version 1.1.0, a group of triple patterns alone is
-    /// always asked so, and a group whose word search takes its words from outside must be (`SpShape.takes_words`). Any other
-    /// pushable group is asked so when `input` narrows its reading (`narrows`) and it runs no word search: with a known
-    /// subject, a word search reads the literals of each subject. Otherwise it is evaluated once, alone, then joined.
+    /// `input` binds rather than evaluated alone then joined. A group of triple patterns alone is always asked so, and
+    /// a group whose word search takes its words from outside must be (`SpShape.takes_words`). Any other pushable group
+    /// is asked so when `input` narrows its reading (`narrows`) and it runs no word search whose words come from a
+    /// variable (`SpShape.words`): a group with such a search is asked so only when it takes its words from outside.
+    /// Otherwise it is evaluated once, alone, then joined.
     static fn asked(pattern: SpPattern, input: Array<Map<String, String>>, limits: SpLimits): bool {
         var s = SpEngine::shape(pattern, limits);
         if (s.triples_only && pattern.filters.size() == 0) {
@@ -4578,10 +4580,10 @@ abstract type SpEngine {
             var out = Array<Map<String, String>> {};
             var own = SpLimits::ARRAY;
             var body_shape = SpEngine::shape(body, limits);
-            // Asked with what each solution binds: a body of triple patterns alone, as in version 1.1.0, or one that
-            // gives the same solutions so (`shape`, its own filters left aside), runs no word search, and whose reading
-            // each solution narrows (`narrows`). Its own filters then see the two sides together, as the condition of
-            // the left join.
+            // Asked with what each solution binds: a body of triple patterns alone, or one that gives the same
+            // solutions so (`shape`, its own filters left aside), runs no word search whose words come from a variable,
+            // and whose reading each solution narrows (`narrows`). Its own filters then see the two sides together, as
+            // the condition of the left join.
             if (!body_shape.exists && (body_shape.triples_only || (!body_shape.words && body_shape.joins && SpEngine::narrows(body_shape, input, limits)))) {
                 var list_1624 = input;
                 for (var at_1624 = 0; at_1624 < list_1624.size(); at_1624++) {
@@ -4786,8 +4788,7 @@ abstract type SpEngine {
                 // A variable already bound. In a group asked with what is already bound (`eval_asked`), the group
                 // evaluated alone, then joined, would keep the solution when both values agree, or when the expression
                 // fails and leaves its variable unbound, and drop it otherwise: the value bound is never overwritten.
-                // Elsewhere (the group of an EXISTS receives the solution it tests), the value is replaced, as in
-                // version 1.1.0.
+                // Elsewhere (the group of an EXISTS receives the solution it tests), the value is replaced.
                 var held = solution.get(name);
                 if (limits.asked_groups == 0 || held == null || v == null || held == v) {
                     if (v != null) {
@@ -5266,9 +5267,9 @@ abstract type SpEngine {
     ///
     /// A path read before the pattern cut, in its group or in a UNION branch before it, would be read whole again in each
     /// round: after a first round that falls short, such a query is read once more without a cut, the last round. A word
-    /// search read before it gives the cut up: one reading, whole (`bgp_raw`). Read again in each round, a word search
-    /// of 40,000 subjects cost five to seven times one whole reading, and even a single second round slows the search
-    /// of a few labels by half.
+    /// search read before it gives the cut up: one reading, whole (`bgp_raw`). Read again for a second round, the search
+    /// costs more than the cut saves: each round repeats the search, and a FILTER that keeps half of its rows is enough
+    /// to need a second round (engine_limit_rounds_test.gcl).
     static fn rounds(q: SpQuery, input: Array<Map<String, String>>, ctx: SpContext): Array<Map<String, String>> {
         var limits = ctx.limits;
         var live = limits.live;

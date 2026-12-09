@@ -72,15 +72,15 @@ A query that names no graph reads the default graph: the union of all graphs if 
 
 ### LIMIT on the native engine
 
-On `/greycat/sparql`, a query under a `LIMIT` reads only as far as the rows it returns need, when nothing in it needs every solution: a `LIMIT` keeps a query on a large graph short.
+On `/greycat/sparql`, a `SELECT` under a `LIMIT` reads only as far as the rows it returns need, when nothing in it needs every solution: a `LIMIT` keeps a query on a large graph short. An `ASK` is read as under `LIMIT 1`.
 
 | Query under a `LIMIT` | How it is read |
 |---|---|
-| One triple pattern, without `DISTINCT`, without `FILTER`, and without a variable written twice | The pattern stops after `OFFSET` + `LIMIT` triples |
+| One triple pattern, also under `GRAPH ?g`, without `DISTINCT`, without `FILTER`, and without a variable written twice | The pattern stops after `OFFSET` + `LIMIT` triples, in each graph under `GRAPH ?g` |
 | Triple patterns; a group of them followed by `BIND` only, with or without `FILTER`; `GRAPH <iri>` over such a group; a `UNION` of such groups. With or without `DISTINCT` and `OFFSET` | In rounds. The first pattern that reads triples, after any path, stops after `OFFSET` + `LIMIT` triples, then twice as many each round, until the query has its rows or the pattern has no more triples. A `UNION` reads its branches in turn and stops after the branch whose reading was cut. When a path is read before the pattern cut, in its group or in an earlier `UNION` branch, a round that falls short is followed by one reading without a cut, the last. When a word search is read before it, in the same places, the query is read whole, once |
-| `GROUP BY`, aggregates, `ORDER BY`, `HAVING`, `VALUES` anywhere in the query, `GRAPH ?g`, `OPTIONAL`, `MINUS`, a subquery | Every solution, then the `LIMIT` |
+| Anything else, such as `GROUP BY`, aggregates, `ORDER BY`, `HAVING`, `VALUES` anywhere in the query, `GRAPH ?g` other than over one triple pattern as in the first row, `OPTIONAL`, `MINUS`, `SERVICE`, a subquery, a `BIND` before the first pattern, two groups side by side. Every `CONSTRUCT` and `DESCRIBE` | Every solution, then the `LIMIT` |
 
-A subquery with its own `LIMIT` follows the same rules. When a query has fewer rows than its `LIMIT` (few distinct values under `DISTINCT`, a `FILTER` that keeps few rows), the rounds go to the end of the triples: two to three times the work of one reading, the same memory at its highest. The risk is the time limit.
+A subquery with its own `LIMIT` follows the same rules. When a query has fewer rows than its `LIMIT` (few distinct values under `DISTINCT`, a `FILTER` that keeps few rows, an `ASK` that answers false), the rounds go to the end of the triples: two to three times the work of one reading, the same memory at its highest. The risk is the time limit.
 
 ### Word search
 
@@ -94,14 +94,14 @@ SELECT ?s WHERE { ?s <urn:greycat:words> "secteur agricole"@fr }
 
 ### What the native engine reads first
 
-The engine of `/greycat/sparql` reads a query in the order written, and asks each pattern with the values already found, so a query that names its resources early reads only them.
+The engine of `/greycat/sparql` reads the parts of a query in the order written, except as the table below says, and asks each pattern with the values already found, so a query that names its resources early reads only them.
 
 | Part of the query | How it is read |
 |---|---|
 | Triple patterns of a group | Together, the pattern with the most terms known first, as the first row found so far binds them |
 | `VALUES` in a group, among triple patterns, groups, UNION or GRAPH | First, wherever it is written, when it has 1,000 rows at most, a column without `UNDEF` that is a subject or an object of the first part read after it, no triple pattern of these parts has a constant subject or object, none runs a word search whose words come from a variable, and no other `VALUES` stands before that part. One `VALUES` at most goes first. Otherwise where it is written |
 | `VALUES` after the query | First, under the same conditions, when the query is not grouped and its pattern could be asked with the values already found, as below. Otherwise last |
-| A group in braces, a UNION branch, the group of an OPTIONAL or of a GRAPH | With the values already found when it holds only triple patterns, or runs a word search whose words come from outside, as in version 1.1.0. When it also holds VALUES, UNION, GRAPH, groups of these, a `BIND` that reads only what the parts before it always bind, or filters on what the group always binds: with the values already found when a single row is found so far, or when one subject or object of the first part the group reads is bound in every row; a group whose order of evaluation starts with a `VALUES`, written first or moved first as above, only for a single row. Otherwise once alone, then joined. The filters of the group of an OPTIONAL read the rows found so far either way |
+| A group in braces, a UNION branch, the group of an OPTIONAL or of a GRAPH | With the values already found when it holds only triple patterns, or runs a word search whose words come from outside. When it also holds VALUES, UNION, GRAPH, groups of these, a `BIND` that reads only what the parts before it always bind, or filters on what the group always binds: with the values already found when a single row is found so far, or when one subject or object of the first part the group reads is bound in every row; a group whose order of evaluation starts with a `VALUES`, written first or moved first as above, only for a single row. Otherwise once alone, then joined. The filters of the group of an OPTIONAL read the rows found so far either way |
 | `MINUS`, a subquery, a group that holds `OPTIONAL`, `EXISTS`, or a `BIND` of `RAND`, `UUID`, `STRUUID` or `BNODE` | Once alone, then joined, as SPARQL defines them |
 
 Rows come in no set order without `ORDER BY`.

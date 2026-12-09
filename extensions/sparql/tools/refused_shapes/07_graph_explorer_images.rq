@@ -1,7 +1,6 @@
 # Tool: Zazuko Graph Explorer 2.1.0, attachImages with OWLRDFSSettings.imageQueryPattern
-# Cause: UNION branch with a BIND: `[] ?linkType ?inst` evaluated alone, every triple of the graph, ?linkType unbound too (C1, nested gate; BIND is not accepted by joins_only)
-# 1.1.0: refused in its test (a step of 10,000 solutions for a ceiling of 50); on the Oxigraph engine of the bridge, more than 170 s with the predicate bound by VALUES
-# After the fix: answers, reading the triples of the listed elements only
+# Shape: a VALUES of the elements and of the image property, then a UNION whose second branch `[] ?linkType ?inst` has a BIND, in a group doubled
+# What the native engine does: answers, each UNION branch asked about the listed elements, so it reads their triples only
 # Test: engine_refused_shapes_test::test_images_of_a_few_elements_are_read_for_them_alone
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>

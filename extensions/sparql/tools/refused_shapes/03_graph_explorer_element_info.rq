@@ -1,7 +1,6 @@
-# Tool: Zazuko Graph Explorer 2.1.0, OWLRDFSSettings.elementInfoQuery, open world properties, label property of the demo
-# Cause: third OPTIONAL holds a nested group and a FILTER: `{ ?inst ?propType ?propValue }` evaluated alone, every triple of the graph (C1, OPTIONAL gate)
-# 1.1.0: the tool's own queries were refused on the demo and rewritten; refused in its test (a step of 10,000 solutions for a ceiling of 50)
-# After the fix: answers, reading the triples of the listed elements only
+# Tool: Zazuko Graph Explorer 2.1.0, OWLRDFSSettings.elementInfoQuery, open world properties, rdfs:label or skos:prefLabel as label
+# Shape: a CONSTRUCT over a VALUES of the elements and three OPTIONALs; the third holds a nested group `{ ?inst ?propType ?propValue }` and a FILTER
+# What the native engine does: answers, each OPTIONAL asked about the listed elements, so it reads their triples only
 # Test: engine_refused_shapes_test::test_graph_explorer_element_info_reads_its_elements_alone
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>

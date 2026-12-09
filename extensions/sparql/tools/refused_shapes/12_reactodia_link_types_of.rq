@@ -1,7 +1,6 @@
 # Tool: Reactodia 0.35.2, connectedLinkStats with OwlRdfsSettings.linkTypesOfQuery (Graph Explorer 2.1.0 sends the same without ?direction)
-# Cause: inherently large: the link types of a hub without a LIMIT read every link of the hub, in and out
-# 1.1.0: not tested: on a hub it reads every link [inference: refused on a DBpedia hub]; the demo counts the incoming links on a sample
-# After the fix: accepted refusal on a hub: the answer needs every incoming link; answers on an ordinary resource
+# Shape: the distinct link types of a resource, out and in, a UNION whose branches have a BIND, without a LIMIT
+# What the native engine does: answers by reading every link of the resource, which the answer needs; on a resource with very many links, it may exceed the limits of a query, by design. To list the types of a sample of links, read the links in a subquery with a LIMIT
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 PREFIX owl: <http://www.w3.org/2002/07/owl#>

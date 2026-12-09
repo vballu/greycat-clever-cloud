@@ -105,3 +105,5 @@ scripts/verify.sh full --step integration --accept-partial   # those four (INTEG
 ```
 
 Other files: `common.py` holds the shared settings and clients, `endpoint_probe.py` checks that each architecture answers, `measure_reads.sh` measures what queries read from storage. The rest support the tests and the GCL engine.
+
+`refused_shapes/` holds queries that free SPARQL tools (Sparklis, Graph Explorer, Reactodia) send and that are heavy on a large graph, each headed by what the native engine does with it. Replay one with the `sparql` function of the [SPARQL guide](../docs/sparql-guide.md#connecting): `sparql --data-urlencode query@refused_shapes/01_sparklis_entity_labels.rq "$endpoint/greycat/sparql"`.

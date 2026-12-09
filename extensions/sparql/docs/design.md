@@ -150,7 +150,7 @@ For a bulk load, the Python tools read, sort, number and deduplicate the data an
 | Federation only to listed instances, never forwarding the client's identity | No remote instance is trusted (zero trust). |
 | Each bridge computation runs in a separate process | A computation that reads no data still stops at its deadline, and a fatal error does not take the bridge down. |
 | The GCL engine caps its own recursion depth | GreyCat crashes on too deep a stack. |
-| The GCL engine asks a group with the values already found only when it gives the same rows and every row binds the same subject or object of the first part the group reads | The free tools put the resources they show in VALUES, then ask OPTIONALs and UNIONs about them: read alone first, those groups would read every label or link of the graph. A group that no row narrows is read once alone, rather than once per row ([sparql-guide.md](sparql-guide.md#what-the-native-engine-reads-first)). |
+| The GCL engine asks a group of triple patterns alone, or one whose word search takes its words from outside, with the values already found; any other group only when it gives the same rows, runs no word search whose words come from a variable, and a single row is found so far or every row binds the same subject or object of the first part the group reads | The free tools put the resources they show in VALUES, then ask OPTIONALs and UNIONs about them: read alone first, those groups would read every label or link of the graph. A group that no row narrows is read once alone, rather than once per row ([sparql-guide.md](sparql-guide.md#what-the-native-engine-reads-first)). |
 
 ## Which architecture for which need
 
