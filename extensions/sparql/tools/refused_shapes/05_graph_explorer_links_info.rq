@@ -10,6 +10,6 @@ PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
 SELECT ?source ?type ?target
             WHERE {
                 { ?source ?type ?target }
-                VALUES (?source) { ( <http://dbpedia.org/resource/Nantes> ) ( <http://dbpedia.org/resource/Paris> )}
-                VALUES (?target) { ( <http://dbpedia.org/resource/Nantes> ) ( <http://dbpedia.org/resource/Paris> )}
+                VALUES (?source) { ( <http://fr.dbpedia.org/resource/Nantes> ) ( <http://fr.dbpedia.org/resource/Paris> )}
+                VALUES (?target) { ( <http://fr.dbpedia.org/resource/Nantes> ) ( <http://fr.dbpedia.org/resource/Paris> )}
             }

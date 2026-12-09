@@ -9,7 +9,7 @@ PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
 
         SELECT DISTINCT ?link ?direction
         WHERE {
-            { <http://dbpedia.org/resource/Paris> ?link ?outObject BIND("out" AS ?direction) }
+            { <http://fr.dbpedia.org/resource/Paris> ?link ?outObject BIND("out" AS ?direction) }
 UNION
-{ ?inObject ?link <http://dbpedia.org/resource/Paris> BIND("in" AS ?direction) }
+{ ?inObject ?link <http://fr.dbpedia.org/resource/Paris> BIND("in" AS ?direction) }
         }

@@ -10,7 +10,7 @@ PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
 
             SELECT ?inst ?linkType ?image
             WHERE {{
-                VALUES (?inst) { ( <http://dbpedia.org/resource/Nantes> ) ( <http://dbpedia.org/resource/Paris> )}
+                VALUES (?inst) { ( <http://fr.dbpedia.org/resource/Nantes> ) ( <http://fr.dbpedia.org/resource/Paris> )}
                 VALUES (?linkType) { ( <http://dbpedia.org/ontology/thumbnail> )}
                 { ?inst ?linkType ?image } UNION { [] ?linkType ?inst. BIND(?inst as ?image) }
             }}

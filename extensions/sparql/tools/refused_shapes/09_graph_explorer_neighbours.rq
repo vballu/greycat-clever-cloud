@@ -12,9 +12,9 @@ PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
         WHERE {
             {
                 SELECT DISTINCT ?inst ?link ?direction WHERE {
-                    { <http://dbpedia.org/resource/Paris> ?link ?inst BIND("out" as ?direction)  FILTER(isIri(?inst)) }
+                    { <http://fr.dbpedia.org/resource/Paris> ?link ?inst BIND("out" as ?direction)  FILTER(isIri(?inst)) }
 UNION
-{ ?inst ?link <http://dbpedia.org/resource/Paris> BIND("in" as ?direction)  FILTER(isIri(?inst)) }
+{ ?inst ?link <http://fr.dbpedia.org/resource/Paris> BIND("in" as ?direction)  FILTER(isIri(?inst)) }
                 }
                 LIMIT 100 OFFSET 0
             }

@@ -13,7 +13,7 @@ CONSTRUCT {
     ?inst <urn:reactodia:sparql:label> ?label .
     ?inst ?propType ?propValue.
 } WHERE {
-    VALUES (?inst) { ( <http://dbpedia.org/resource/Nantes> ) ( <http://eurovoc.europa.eu/1000> )}
+    VALUES (?inst) { ( <http://fr.dbpedia.org/resource/Nantes> ) ( <http://eurovoc.europa.eu/1000> )}
     OPTIONAL { ?inst a ?class }
     OPTIONAL {
         ?inst rdfs:label|skos:prefLabel ?label

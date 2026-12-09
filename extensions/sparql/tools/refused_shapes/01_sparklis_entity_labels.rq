@@ -4,7 +4,7 @@
 # After the fix: answers, reading the labels of the listed entities only
 # Test: engine_refused_shapes_test::test_sparklis_labels_of_a_few_resources_are_read_for_them_alone
 SELECT ?u ?l ?p
-WHERE { VALUES ?u { <http://dbpedia.org/resource/Nantes> <http://eurovoc.europa.eu/1000> }
+WHERE { VALUES ?u { <http://fr.dbpedia.org/resource/Nantes> <http://eurovoc.europa.eu/1000> }
 OPTIONAL { { ?u <http://www.w3.org/2004/02/skos/core#prefLabel> ?l .
   BIND (<http://www.w3.org/2004/02/skos/core#prefLabel> AS ?p) }
 UNION { ?u <http://www.w3.org/2000/01/rdf-schema#label> ?l .
