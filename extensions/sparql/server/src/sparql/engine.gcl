@@ -589,11 +589,13 @@ type SpLimits {
 }
 
 /// The cut of a query read in rounds (`SpEngine::rounds`): how many triples its first pattern that reads triples is
-/// asked for, over all the solutions it extends, and whether a reading stopped before the end of its matches.
+/// asked for, over all the solutions it extends, whether a reading stopped before the end of its matches, and whether
+/// a pattern read whole came before the one cut (a path, a word search).
 @volatile
 type SpFirstRead {
     wanted: int;
     cut: bool;
+    prefixed: bool;
 }
 
 /// What the engine works out about a pattern before it evaluates it (`SpEngine::shape`), once per pattern: whether it
@@ -4087,8 +4089,9 @@ abstract type SpEngine {
             // The first pattern that reads triples under a cut (`rounds`) is read as far as asked, counted over the whole
             // step: each solution it extends reads what is left of the count, and the step stops once the count is
             // reached or a reading stopped before the end of its matches. The rows of the step are then the first ones
-            // of the whole step, in order. The patterns before it (paths, word search) and after it are read whole: a cut
-            // left on a later pattern would stop the reading of a subject at its first triples, and lose answers.
+            // of the whole step, in order. The patterns before it (paths, word search) and after it are read whole: a
+            // later pattern is read for each solution it extends, and a cut there would stop each one at its first
+            // triples, which would only make more rounds.
             var capped = first != null && path == null && (t.p.variable || t.p.value != Words::PREDICATE);
             var taken = 0;
             var stopped = false;
@@ -4145,6 +4148,8 @@ abstract type SpEngine {
                 limits.live = base + held_before + own;
                 if (stopped) {
                     first!!.cut = true;
+                    // (the patterns read before this one are read again whole in each round: `rounds`)
+                    first!!.prefixed = first!!.prefixed || step > 0;
                     break;
                 }
             }
@@ -5245,20 +5250,25 @@ abstract type SpEngine {
     /// What a round holds, the keys of DISTINCT and the values it computed included, is released before the next one,
     /// which reads at most twice the triples of the one before, except what its reads loaded from storage: it stays in
     /// the cache of the worker, and the next round reads it again without counting it again (`ReadLedger`). When the
-    /// query has fewer rows than its LIMIT, the rounds go to the end of the matches: about twice the reading of one
-    /// round over all of them.
+    /// query has fewer rows than its LIMIT, the rounds go to the end of the matches: two to three times the work of
+    /// one reading of all of them, the same memory at its highest. The risk is the time limit.
+    ///
+    /// A path or a word search read before the pattern cut would be read whole again in each round: with a word search
+    /// of 40,000 subjects first, five to six times the work of one whole reading. After a first round that falls short,
+    /// such a query is read once more without a cut, and that round is the last.
     static fn rounds(q: SpQuery, input: Array<Map<String, String>>, ctx: SpContext): Array<Map<String, String>> {
         var limits = ctx.limits;
         var live = limits.live;
         var made = limits.made;
         var read_made = limits.read_made;
         var limit = q.limit!!;
-        var first = SpFirstRead { wanted: q.offset + limit, cut: false };
+        var first = SpFirstRead { wanted: q.offset + limit, cut: false, prefixed: false };
+        var given: SpFirstRead? = first;
         var rows = Array<Map<String, String>> {};
         var more = true;
         // bounded: each round reads twice the triples of the one before, until the end of the matches of the pattern
         while (more) {
-            limits.first = first;
+            limits.first = given;
             var found = SpEngine::eval(q.pattern, input, ctx);
             // (a graph that cannot be read gives no pattern to take the cut)
             limits.first = null;
@@ -5267,7 +5277,11 @@ abstract type SpEngine {
             if (more) {
                 limits.live = live;
                 limits.made = made + limits.read_made - read_made;
-                first.wanted = first.wanted * 2;
+                if (first.prefixed) {
+                    given = null;
+                } else {
+                    first.wanted = first.wanted * 2;
+                }
                 first.cut = false;
             }
         }

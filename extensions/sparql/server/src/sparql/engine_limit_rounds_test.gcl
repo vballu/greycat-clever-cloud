@@ -1,7 +1,7 @@
 // A query under a LIMIT whose pattern a cut may stop is read in rounds: its first pattern that reads triples is read as
 // far as the rows it returns need, after DISTINCT and OFFSET, then twice as far each round. Its rows are those of the
 // whole query, cut. The helpers `joined_films`, `joined_json`, `joined_values`, `joined_column` and `joined_slice` are
-// those of engine_join_limit_test.gcl.
+// those of engine_join_limit_test.gcl, `word_search_frequent_word` that of engine_word_search_and_literals_test.gcl.
 
 /// `n` resources `<e:t{i}>` in `graph`, each of the type `<e:T{i % types}>`.
 fn rounds_typed(graph: String, n: int, types: int) {
@@ -10,6 +10,60 @@ fn rounds_typed(graph: String, n: int, types: int) {
         lines.add("<e:t${i}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <e:T${i % types}> .");
     }
     ingest(graph, lines);
+}
+
+/// `classes` classes `<e:{root}{c}>` under `<e:{root}>` by `<e:sub>` in `graph`, each with `each` instances.
+fn rounds_classes(graph: String, root: String, classes: int, each: int) {
+    var lines = Array<String> {};
+    for (var c = 0; c < classes; c++) {
+        lines.add("<e:${root}${c}> <e:sub> <e:${root}> .");
+        for (var k = 0; k < each; k++) {
+            lines.add("<e:${root}${c}i${k}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <e:${root}${c}> .");
+        }
+    }
+    ingest(graph, lines);
+}
+
+/// The work a query on the default graph counts (`SpLimits.ticks`).
+fn rounds_ticks(query: String): int {
+    var limits = SpLimits::of(60, 0);
+    Assert::isFalse(joined_json(query, false, limits).startsWith("ERR"));
+    return limits.ticks;
+}
+
+@test
+fn test_a_path_or_a_word_search_before_the_cut_is_read_twice_at_most() {
+    // No row, so fewer than the LIMIT, behind a word search of 4,000 subjects and behind a path to 1,000 classes: a
+    // round that falls short is followed by one reading without a cut. Read again in each round, the word search or
+    // the path would cost their work as many times as there are rounds.
+    word_search_frequent_word(4000);
+    rounds_classes("default", "K", 1000, 2);
+    for (_, query in ["SELECT ?s { ?s <urn:greycat:words> \"fr\"@fr . ?s <search:l> ?l FILTER(lang(?l) = \"de\") }",
+        "SELECT ?x { ?c <e:sub>* <e:K> . ?x a ?c FILTER(?x = <e:none>) }"]) {
+        var whole = rounds_ticks(query);
+        var rounds = rounds_ticks("${query} LIMIT 10");
+        Assert::isTrue(rounds <= 2 * whole);
+    }
+    drop_graph("default");
+}
+
+@test
+fn test_the_cut_counts_over_the_whole_step() {
+    // Behind a path, the type pattern is read for each class: the LIMIT counts the triples of all the classes together.
+    // With nine instances a class, each class asked for the whole count would read 18 triples for 10 rows; with five,
+    // a step that went on once the count is reached would ask the third class for no count, every triple. Both pass
+    // the ceiling.
+    rounds_classes("<e:tree>", "A", 4, 9);
+    rounds_classes("<e:tree>", "B", 4, 5);
+    for (_, root in ["A", "B"]) {
+        var query = "SELECT ?x { GRAPH <e:tree> { ?c <e:sub>* <e:${root}> . ?x a ?c } }";
+        var all = joined_column(query, "x", true);
+        Assert::isTrue(all.size() >= 20);
+        var small = joined_json("${query} LIMIT 10", true, SpLimits::of(60, 10));
+        Assert::isFalse(small.startsWith("ERR"));
+        Assert::equals(joined_values(small, "x"), joined_slice(all, 0, 10));
+    }
+    drop_graph("<e:tree>");
 }
 
 @test

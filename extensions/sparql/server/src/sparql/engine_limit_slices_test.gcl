@@ -1,0 +1,55 @@
+// The rows of a query read in rounds are a slice of its whole answer: each `OFFSET o LIMIT l` of the matrix of
+// engine_join_limit_test.gcl gives, for each variable, the slice of the same query without a LIMIT, which is read whole,
+// without rounds. Each shape below fails without one guard of the rounds: the stop of one pattern alone not taken under
+// DISTINCT, the predicate of word search read whole, the cut taken back after each UNION branch, GRAPH ?g read whole.
+// The helpers `joined_*` are those of engine_join_limit_test.gcl, `word_search_frequent_word` that of
+// engine_word_search_and_literals_test.gcl.
+
+/// Asserts that every slice of the matrix of `query` is the slice of its whole answer, for each of `variables`.
+fn slices_hold(query: String, variables: Array<String>, union: bool) {
+    var whole = joined_json(query, union, SpLimits::of(60, 0));
+    Assert::isFalse(whole.startsWith("ERR"));
+    Assert::isTrue(joined_values(whole, variables[0]).size() > 1);
+    var offsets = [0, 0, 3, 0, 40, 0, 500];
+    var limits = [1, 5, 10, 43, 10, 1000, 1];
+    for (i, offset in offsets) {
+        var cut = joined_json("${query} OFFSET ${offset} LIMIT ${limits[i]}", union, SpLimits::of(60, 0));
+        Assert::isFalse(cut.startsWith("ERR"));
+        for (_, v in variables) {
+            Assert::equals(joined_values(cut, v), joined_slice(joined_values(whole, v), offset, limits[i]));
+        }
+    }
+}
+
+@test
+fn test_the_rows_of_the_rounds_are_slices_of_the_whole_answer() {
+    joined_films("<e:sorted>", "f", 300, 3, 4, true);
+    joined_films("<e:other>", "o", 50, 1, 4, true);
+    // DISTINCT over one pattern whose first triples repeat a value: four links a film. Stopped as one pattern alone,
+    // five triples would give two films.
+    slices_hold("SELECT DISTINCT ?f { GRAPH <e:sorted> { ?f <e:cast> ?p } }", ["f"], true);
+    slices_hold("SELECT ?f ?p { GRAPH <e:sorted> { ?f <e:cast> ?p FILTER(?p = <e:p3>) } }", ["f", "p"], true);
+    slices_hold("SELECT DISTINCT ?f { GRAPH <e:sorted> { ?f <e:cast> ?p . ?f <e:label> ?t } }", ["f"], true);
+    slices_hold("SELECT DISTINCT ?f ?d { { GRAPH <e:sorted> { ?f <e:label> ?t BIND(\"l\" AS ?d) FILTER(STRENDS(?t, \"1\")) } } UNION { GRAPH <e:sorted> { ?f <e:cast> <e:p2> BIND(\"c\" AS ?d) } } }", ["f", "d"], true);
+    // A UNION of a branch read to its end and an absent graph, under a FILTER EXISTS of two patterns: a cut left after
+    // the last branch would go to the EXISTS of the first row, which would then read too few triples to find "f 27".
+    slices_hold("SELECT ?p { { GRAPH <e:sorted> { ?f <e:label> \"f 9\"@fr . ?f <e:cast> ?p } } UNION { GRAPH <e:absent> { ?f <e:cast> ?p } } FILTER EXISTS { ?x <e:cast> ?q . ?x <e:label> ?l FILTER(?l = \"f 27\"@fr) } }", ["p"], true);
+    // GRAPH ?g: the rows of each graph follow each other, and a cut in the first graph would put those of the next one
+    // before the rest of its own
+    slices_hold("SELECT ?g ?f { GRAPH ?g { ?f <e:cast> ?p FILTER(?p = <e:p3>) } }", ["g", "f"], true);
+    slices_hold("SELECT DISTINCT ?g ?f { GRAPH ?g { ?f <e:cast> ?p } }", ["g", "f"], true);
+    drop_graph("<e:sorted>");
+    drop_graph("<e:other>");
+}
+
+@test
+fn test_a_predicate_bound_to_word_search_is_read_whole() {
+    // A path binds ?p to the predicate of word search: its reading is a word search, which a cut would stop at its
+    // first subjects without saying that it stopped, and the FILTER keeps one subject in ten.
+    word_search_frequent_word(300);
+    ingest("default", ["<e:start> <e:to> <urn:greycat:words> ."]);
+    var query = "SELECT ?s { <e:start> <e:to>* ?p . ?s ?p \"fr\"@fr FILTER(STRENDS(STR(?s), \"7\")) }";
+    Assert::equals(joined_values(joined_json(query, false, SpLimits::of(60, 0)), "s").size(), 30);
+    slices_hold(query, ["s"], false);
+    drop_graph("default");
+}
