@@ -304,3 +304,27 @@ fn test_groups_nested_deep_receive_the_outer_values() {
     Assert::isTrue(refused.startsWith("query nested too deeply: "));
     drop_graph("<e:trap>");
 }
+
+@test
+fn test_values_join_first_only_where_the_answer_stays_the_same() {
+    trap_graph();
+    // ?y is bound only by the OPTIONAL: joined first, the VALUES would turn the left join into a filter on <e:b>
+    for (_, query in [
+        "SELECT ?x ?y WHERE { ?x <e:v> ?v OPTIONAL { ?x <e:w> ?y } } ORDER BY ?x VALUES ?y { 2 }",
+        "SELECT ?x ?y WHERE { ?x <e:v> ?v OPTIONAL { ?x <e:w> ?y } VALUES ?y { 2 } } ORDER BY ?x",
+    ]) {
+        Assert::equals(trap_column(query, "x"), ["e:a", "e:c"]);
+        Assert::equals(trap_column(query, "y"), ["2", "2"]);
+    }
+    // UNDEF, after the pattern in its group or after the query: a row that binds nothing joins with every solution
+    for (_, query in [
+        "SELECT ?x ?y WHERE { ?x <e:w> ?y VALUES (?x ?y) { (UNDEF UNDEF) (<e:a> UNDEF) } } ORDER BY ?x ?y",
+        "SELECT ?x ?y WHERE { ?x <e:w> ?y } ORDER BY ?x ?y VALUES (?x ?y) { (UNDEF UNDEF) (<e:a> UNDEF) }",
+    ]) {
+        Assert::equals(trap_column(query, "x"), ["e:a", "e:a", "e:a", "e:a", "e:b"]);
+        Assert::equals(trap_column(query, "y"), ["0", "0", "2", "2", "3"]);
+    }
+    // after a grouped query, the VALUES join with its groups: the count holds every triple, not those of <e:a> only
+    Assert::equals(trap_column("SELECT (COUNT(*) AS ?n) WHERE { ?x <e:w> ?y } VALUES ?x { <e:a> }", "n"), ["3"]);
+    drop_graph("<e:trap>");
+}

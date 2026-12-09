@@ -646,6 +646,9 @@ abstract type SpEngine {
     static XSD: String = "http://www.w3.org/2001/XMLSchema#";
     /// Triples read per call to the graph.
     static PAGE: int = 10000;
+    /// The most rows of a VALUES joined before the patterns written with it (`leads`). Each row is one reading of
+    /// those patterns: above it, the VALUES keep the place they are written in.
+    static VALUES_FIRST_MAX: int = 1000;
 
     // ---------------------------------------------------------------- terms
 
@@ -4796,40 +4799,87 @@ abstract type SpEngine {
         return kept;
     }
 
-    /// The parts of a group, in the order in which they are evaluated (`SpShape.order`, worked out once). Word search
-    /// needs the words it is asked for. In each run of parts that join (patterns, VALUES, groups, GRAPH, UNION,
-    /// subqueries), those that run a word search come after the others, wherever they are written: a join gives the
-    /// same solutions in both orders. OPTIONAL, MINUS and BIND depend on what precedes them: they bound these runs, and
-    /// nothing crosses them.
+    /// The parts of a group, in the order in which they are evaluated (`SpShape.order`, worked out once). A run of
+    /// parts that join (patterns, VALUES, groups, GRAPH, UNION, subqueries) gives the same solutions in any order: in
+    /// each run, wherever they are written, the VALUES that narrow the reading of the other parts come first (`leads`),
+    /// then the other parts in the order written, then those that run a word search, which needs the words it is asked
+    /// for. OPTIONAL, MINUS and BIND depend on what precedes them: they bound these runs, and nothing crosses them.
     static fn ordered(parts: Array<SpPattern>, limits: SpLimits): Array<SpPattern> {
-        var searches = false;
-        for (var i = 0; i < parts.size(); i++) {
-            limits.work(1);
-            if (SpEngine::shape(parts[i], limits).words) {
-                searches = true;
-            }
-        }
-        if (!searches) {
-            return parts;
-        }
         var out = Array<SpPattern> {};
-        var waiting = Array<SpPattern> {};
+        var run = Array<SpPattern> {};
         for (var i = 0; i < parts.size(); i++) {
             limits.work(1);
             var part = parts[i];
-            var joined = part.kind == "bgp" || part.kind == "values" || part.kind == "group" || part.kind == "graph" || part.kind == "union" || part.kind == "subquery";
-            if (!joined) {
-                out.add_all(waiting);
-                waiting = Array<SpPattern> {};
-                out.add(part);
-            } else if (SpEngine::shape(part, limits).words) {
-                waiting.add(part);
+            var kind = part.kind;
+            if (kind == "bgp" || kind == "values" || kind == "group" || kind == "graph" || kind == "union" || kind == "subquery") {
+                run.add(part);
             } else {
+                SpEngine::run_ordered(run, out, limits);
+                run = Array<SpPattern> {};
                 out.add(part);
             }
         }
-        out.add_all(waiting);
+        SpEngine::run_ordered(run, out, limits);
         return out;
+    }
+
+    /// The parts of a run that joins (`ordered`), added to `into` in the order they are evaluated.
+    static fn run_ordered(run: Array<SpPattern>, into: Array<SpPattern>, limits: SpLimits) {
+        // what the parts read in subject or object position (VALUES read nothing)
+        var ends = Map<String, bool> {};
+        for (var i = 0; i < run.size(); i++) {
+            limits.work(1);
+            SpEngine::ends_into(SpEngine::shape(run[i], limits), ends, limits);
+        }
+        var middle = Array<SpPattern> {};
+        var last = Array<SpPattern> {};
+        for (var i = 0; i < run.size(); i++) {
+            limits.work(1);
+            var part = run[i];
+            if (part.kind == "values" && SpEngine::leads(part, ends, limits)) {
+                into.add(part);
+            } else if (SpEngine::shape(part, limits).words) {
+                last.add(part);
+            } else {
+                middle.add(part);
+            }
+        }
+        into.add_all(middle);
+        into.add_all(last);
+    }
+
+    /// Adds the ends of a shape to `ends`.
+    static fn ends_into(s: SpShape, ends: Map<String, bool>, limits: SpLimits) {
+        var names = s.ends;
+        for (var i = 0; i < names.size(); i++) {
+            limits.work(1);
+            ends.set(names[i], true);
+        }
+    }
+
+    /// True when VALUES may be joined before the patterns written with it, in its group or before the query it
+    /// follows: it has `VALUES_FIRST_MAX` rows at most, and each row binds a variable that these patterns read in
+    /// subject or object position (`ends`). Each row then narrows their reading. A row that binds none of them would
+    /// read them whole, and many rows would read them as many times: such VALUES keep the place they are written in.
+    static fn leads(values: SpPattern, ends: Map<String, bool>, limits: SpLimits): bool {
+        var rows = values.rows!!;
+        if (rows.size() > SpEngine::VALUES_FIRST_MAX) {
+            return false;
+        }
+        var names = values.names!!;
+        for (var r = 0; r < rows.size(); r++) {
+            limits.work(names.size() + 1);
+            var row = rows[r];
+            var shared = false;
+            // counted: the names, just above, in a single call
+            for (var i = 0; i < names.size() && !shared; i++) {
+                shared = row[i] != null && ends.get(names[i]) != null;
+            }
+            if (!shared) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /// The solutions of `a` and `b` that agree on the variables they share, merged.
@@ -5137,12 +5187,22 @@ abstract type SpEngine {
     }
 
     /// The solutions of the pattern of a query, joined with the VALUES written after it when it is not grouped.
-    /// When the pattern runs a word search and waits for its words, the VALUES are joined first: they supply them.
+    /// The VALUES are joined first, and the pattern asked with each of their rows, when that gives the same solutions:
+    /// the pattern runs a word search and waits for its words, which the VALUES supply; or it is pushable (`shape`),
+    /// runs no word search, and the VALUES narrow its reading (`leads`). Otherwise they are joined after it.
     static fn with_values(pattern: SpPattern, values: SpPattern?, grouped: bool, input: Array<Map<String, String>>, ctx: SpContext): Array<Map<String, String>> {
         if (values == null || grouped) {
             return SpEngine::eval(pattern, input, ctx);
         }
-        if (SpEngine::takes_words(pattern, ctx.limits)) {
+        var limits = ctx.limits;
+        var s = SpEngine::shape(pattern, limits);
+        var first = s.takes_words;
+        if (!first && !s.words && s.joins && s.scoped) {
+            var ends = Map<String, bool> {};
+            SpEngine::ends_into(s, ends, limits);
+            first = SpEngine::leads(values, ends, limits);
+        }
+        if (first) {
             return SpEngine::eval(pattern, SpEngine::eval(values, input, ctx), ctx);
         }
         return SpEngine::eval(values, SpEngine::eval(pattern, input, ctx), ctx);

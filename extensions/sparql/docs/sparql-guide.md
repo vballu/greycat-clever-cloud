@@ -87,6 +87,8 @@ The engine of `/greycat/sparql` reads a query in the order written, and asks eac
 | Part of the query | How it is read |
 |---|---|
 | Triple patterns of a group | Together, the pattern with the most terms known first |
+| `VALUES` in a group, among triple patterns, groups, UNION or GRAPH | First, wherever it is written, when it has 1,000 rows at most and each row binds a subject or an object of these parts. Otherwise where it is written |
+| `VALUES` after the query | First, under the same two conditions, when the query is not grouped and its pattern could be asked so as a group in braces. Otherwise last |
 | A group in braces, a UNION branch, the group of an OPTIONAL or of a GRAPH | With the values already found when it holds only triple patterns. When it also holds VALUES, UNION, GRAPH, groups of these, a `BIND` that reads only what the group always binds, or filters on what the group always binds: the same, provided each row found so far binds one of its subjects or objects. Otherwise once alone, then joined |
 | `MINUS`, a subquery, a group that holds `OPTIONAL`, `EXISTS`, or a `BIND` of `RAND`, `UUID`, `STRUUID` or `BNODE` | Once alone, then joined, as SPARQL defines them |
 
