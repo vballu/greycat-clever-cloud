@@ -29,8 +29,9 @@ def test_the_lock_file_of_the_providers_is_tracked_and_matches_their_constraints
 
 
 def test_the_module_gets_the_default_graph_of_the_bridge():
-    # example.tftest.hcl checks the value of local.bridge_settings; this checks that the module receives it, and that no
-    # benchmark query names a graph, which the union default graph would not need.
+    # example.tftest.hcl checks the value of local.bridge_settings, the bridge_settings variable with the union default
+    # graph; this checks that the module receives it, and that no benchmark query names a graph, which the union
+    # default graph would not need.
     main = (ROOT / "main.tf").read_text()
     assert re.search(r"^  bridge_settings\s+= local\.bridge_settings$", main, re.MULTILINE)
     for tutorial in ("eurovoc", "dbpedia"):

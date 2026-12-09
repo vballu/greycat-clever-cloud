@@ -137,6 +137,44 @@ run "default_graph_of_the_bridge_is_the_union" {
   }
 }
 
+run "bridge_settings_join_the_default_graph" {
+  command = plan
+  variables {
+    bridge_settings = { BRIDGE_CORS_ORIGIN = "https://example.org" }
+  }
+  assert {
+    condition     = jsonencode(local.bridge_settings) == jsonencode({ BRIDGE_CORS_ORIGIN = "https://example.org", BRIDGE_UNION_DEFAULT_GRAPH = "1" })
+    error_message = "bridge_settings reach the bridge beside the union default graph of the example."
+  }
+}
+
+run "bridge_settings_cannot_change_the_default_graph" {
+  command = plan
+  variables {
+    bridge_settings = { BRIDGE_UNION_DEFAULT_GRAPH = "0" }
+  }
+  expect_failures = [var.bridge_settings]
+}
+
+run "bridge_engine_with_a_benchmark_refused" {
+  command = plan
+  variables {
+    bridge_settings = { BRIDGE_ENGINE = "greycat" }
+    automate = {
+      cellar_id     = "cellar_00000000-0000-0000-0000-000000000010"
+      cellar_bucket = "datasets"
+      tasks         = ["benchmark"]
+    }
+    benchmark = {
+      bridge_url   = "http://app-00000000-0000-0000-0000-000000000006.m.ng-00000000-0000-0000-0000-000000000008.cc-ng.cloud:8080"
+      queries_file = "eurovoc/benchmark_queries.json"
+    }
+    benchmark_password = "fake"
+  }
+  # /sparql would answer with the native engine, and the benchmark would compare it with itself.
+  expect_failures = [var.bridge_settings]
+}
+
 run "bridge_reached_over_the_network_group" {
   command = plan
   assert {

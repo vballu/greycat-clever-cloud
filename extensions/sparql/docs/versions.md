@@ -18,6 +18,10 @@ A version title is `Version <major>`, then the release date for later releases o
 
 Newest first.
 
+## Next version
+
+- Added: in `examples/sparql`, `bridge_settings` gives the bridge further settings, beside `BRIDGE_UNION_DEFAULT_GRAPH=1` that the example keeps.
+
 ## Version 1, 8 December 2026, second release
 
 Tag `v1.1.0`.

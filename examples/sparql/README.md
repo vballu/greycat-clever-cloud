@@ -37,6 +37,7 @@ tofu apply -var target=linux                   # cke is refused
 | `automate` | null | The automation application: `flavor`, `cellar_id`, `cellar_bucket`, `tasks`, `settings`. |
 | `greycat_flavor`, `greycat_cache`, `bridge_flavor` | `M`, `2GB`, `M` | Sizes. The reference measurements run on 16 cores and 32 GB. |
 | `triplestore_settings` | `{}` | Engine limits ([settings](../../extensions/sparql/docs/settings.md)). |
+| `bridge_settings` | `{}` | Further settings of the bridge, such as `BRIDGE_CORS_ORIGIN` ([settings](../../extensions/sparql/docs/settings.md#bridge)). The example always sets `BRIDGE_UNION_DEFAULT_GRAPH` to `1`, which the benchmark queries need, and refuses it in `bridge_settings`. `BRIDGE_ENGINE` is refused while `benchmark` is set. A client rate such as `BRIDGE_CLIENT_REQUESTS_PER_MINUTE` also applies to the reader account of the benchmark: leave it unset for a benchmark run. |
 | `public_domain`, `bridge_domain` | null | Public domains of GreyCat and the bridge. |
 | `network_group` | `{}` | A new group, or `{ id = "ng_..." }`. |
 | `backup` | off | Restic backups ([Backups](../../deploy/linux/docs/backups.md)). |

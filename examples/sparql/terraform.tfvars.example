@@ -49,6 +49,11 @@ code = {
 # writer_username = "writer"
 # editor          = true
 
+# Further settings of the bridge (extensions/sparql/docs/settings.md#bridge). The example always sets
+# BRIDGE_UNION_DEFAULT_GRAPH to 1, which the benchmark queries need. A client rate (BRIDGE_CLIENT_REQUESTS_PER_MINUTE)
+# also applies to the reader account of the benchmark: leave it unset for a benchmark run.
+# bridge_settings = { BRIDGE_CORS_ORIGIN = "https://example.org" }
+
 # Build sizes, and an existing Network Group.
 # greycat_build_flavor = "M"
 # bridge_build_flavor  = "XL"

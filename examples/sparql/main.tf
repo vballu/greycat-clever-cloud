@@ -76,8 +76,8 @@ resource "terraform_data" "benchmark_target" {
 
 locals {
   # The default graph of the bridge is the union of the named graphs: the tutorials load each dataset into a named
-  # graph, and the benchmark queries name no graph.
-  bridge_settings = { BRIDGE_UNION_DEFAULT_GRAPH = "1" }
+  # graph, and the benchmark queries name no graph. bridge_settings adds further settings of the bridge.
+  bridge_settings = merge(var.bridge_settings, { BRIDGE_UNION_DEFAULT_GRAPH = "1" })
 
   # Both architectures of the bridge, benchmarked over the Network Group with the reader account.
   benchmark_settings = var.benchmark == null ? tomap({}) : merge(

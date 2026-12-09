@@ -120,6 +120,22 @@ variable "bridge_build_flavor" {
   default     = null
 }
 
+variable "bridge_settings" {
+  description = "Further BRIDGE_* settings of the bridge, such as BRIDGE_CORS_ORIGIN (extensions/sparql/docs/settings.md#bridge). This example always sets BRIDGE_UNION_DEFAULT_GRAPH to 1 and refuses that key here. BRIDGE_ENGINE is refused while benchmark is set: the benchmark compares the embedded engine on /sparql with the native one. extensions/sparql/deploy checks the others, and its variables.tf lists those it refuses."
+  type        = map(string)
+  default     = {}
+  nullable    = false
+
+  validation {
+    condition     = !contains(keys(var.bridge_settings), "BRIDGE_UNION_DEFAULT_GRAPH")
+    error_message = "bridge_settings cannot set BRIDGE_UNION_DEFAULT_GRAPH, which this example sets to 1: the benchmark queries name no graph and read the union of the named graphs."
+  }
+  validation {
+    condition     = var.benchmark == null || !contains(keys(var.bridge_settings), "BRIDGE_ENGINE")
+    error_message = "bridge_settings cannot set BRIDGE_ENGINE while benchmark is set: the benchmark compares the embedded engine on /sparql with the native one on /greycat/sparql."
+  }
+}
+
 variable "automate" {
   description = "The automation application, off when null (default). flavor: its instance size. tasks: the tools of extensions/sparql/tools it runs in order at start, such as [\"bulk_sort\", \"bulk_load\", \"verify\"]. cellar_id and cellar_bucket: the Cellar add-on and bucket of the datasets. settings: the environment of the tools (the tutorials of this folder)."
   type = object({

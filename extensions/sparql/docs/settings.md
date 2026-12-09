@@ -44,6 +44,8 @@ Every setting is an environment variable. Most keep their default. To get starte
 
 ## Bridge
 
+On Clever Cloud, `extensions/sparql/deploy` takes these settings in its `bridge_settings` variable, except those its `variables.tf` refuses. `examples/sparql` passes its own `bridge_settings` variable to it and always adds `BRIDGE_UNION_DEFAULT_GRAPH=1`.
+
 The last column says what the client gets when the limit is reached.
 
 ### Limits of a request
@@ -189,7 +191,7 @@ Read by GreyCat on every request, checked by the launcher at start-up. 0 means n
 | `TRIPLESTORE_GRAPHS_MAX` | 100,000 | Most graphs, default graph included. A write that would create one more is refused whole (413). 1 to 1,000,000. | |
 | `TRIPLESTORE_GRAPH_CREATIONS_PER_MINUTE` | 5,000 | Graph creations per minute for the bridge accounts together (a bucket of this size). Beyond it: 429. 1 to 1,000,000. | |
 
-On Clever Cloud, `examples/sparql` sets the three ceilings GreyCat shares with the bridge once, for both (`twin_ceilings`).
+On Clever Cloud, `extensions/sparql/deploy` sets the three ceilings GreyCat shares with the bridge once, for both, in its `twin_ceilings` variable.
 
 ### What a query reads
 
