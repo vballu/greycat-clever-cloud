@@ -2,5 +2,5 @@
 # Cause: few distinct values (C4): with fewer types than the LIMIT, a reading cut at the LIMIT still reads every type triple
 # 1.1.0: refused in its test (a step of 2,000 solutions for a ceiling of 20)
 # After the fix: answers from the distinct objects of rdf:type, kept apart; a cut alone (B) does not suffice
-# Test: engine_refused_shapes_test::test_the_few_types_of_a_graph_are_found_without_reading_every_type_triple
+# Test: engine_refused_shapes_test::test_the_few_types_of_a_graph_are_found_without_reading_every_type_triple, with the distinct objects of a property, planned for version 1.3.0
 SELECT DISTINCT ?t WHERE { ?s a ?t } LIMIT 5
