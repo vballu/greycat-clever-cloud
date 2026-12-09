@@ -787,7 +787,7 @@ fn bulk_objects_finish(graph: String, stamp: int): bool {
     // bounded: one entry per predicate of the graph, read once
     for (p, _ in g.predicate_index!!) {
         if (sets.get(p) == null) {
-            throw "the object sets of graph ${graph} name no set for the predicate ${p.resolve().term()}: objects.gz does not cover the graph, sort it again (SORT_OBJECTS_ONLY=1)";
+            throw "the object sets of graph ${graph} name no set for the predicate ${p.resolve().term()}: objects.gz does not cover the graph, sort it again (SORT_OBJECTS_ONLY=1). If the graph has no triple of that predicate left (added, then removed one by one), sorting again does not help: load the sorted set into a new graph, which gets its object sets by its own pass";
         }
     }
     g.objects_done = true;

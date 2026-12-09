@@ -3592,7 +3592,8 @@ abstract type SpEngine {
         for (object, _ in members) {
             limits.work(1);
             if (limits.wanted > 0 && into.size() - first >= limits.wanted) {
-                // the rest is not read: a join under a LIMIT reads further if it needs to
+                // the rest is not read: a join under a LIMIT reads further if it needs to. The cut also spares the
+                // next graph of a round, which the next round reads, twice as far, if the rows fall short
                 limits.cut = true;
                 break;
             }

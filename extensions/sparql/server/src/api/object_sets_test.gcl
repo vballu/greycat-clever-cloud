@@ -442,6 +442,15 @@ fn test_the_shapes_the_set_does_not_answer_read_the_triples() {
         "SELECT ?s ?o WHERE { { SELECT DISTINCT ?o WHERE { GRAPH %G% { ?x <e:tag> ?o } } } UNION { GRAPH %G% { ?s <e:tag> ?o } } }",
         "SELECT ?s ?y WHERE { { SELECT DISTINCT ?o WHERE { GRAPH %G% { ?x <e:tag> ?o } } } { GRAPH %G% { ?s <e:tag> ?y } } }",
     };
+    // a VALUES after the query too long to be joined first (over 1,000 rows): joined with the solutions of the pattern,
+    // it needs their ?s
+    var long = "<e:r1>";
+    for (var i = 0; i < 1000; i++) {
+        long = "${long} <e:none${i}>";
+    }
+    var trailing = "SELECT DISTINCT ?o WHERE { GRAPH %G% { ?s <e:tag> ?o } } VALUES ?s { ${long} }";
+    shapes.add(trailing);
+    Assert::equals(os_values(os_answer(trailing.replace("%G%", kept), os_limits(0)), "o"), Array<String> {"e:tag1"});
     for (_, q in shapes) {
         var variables = Array<String> {"o"};
         if (q.startsWith("SELECT DISTINCT ?s")) {
