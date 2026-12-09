@@ -80,6 +80,18 @@ SELECT ?s WHERE { ?s <urn:greycat:words> "secteur agricole"@fr }
 
 `<urn:greycat:contains>(?value, "words")` checks one value in a `FILTER`. A bulk-loaded graph has a word index only if it was loaded with one. A token that hides predicates cannot use word search.
 
+### What the native engine reads first
+
+The engine of `/greycat/sparql` reads a query in the order written, and asks each pattern with the values already found, so a query that names its resources early reads only them.
+
+| Part of the query | How it is read |
+|---|---|
+| Triple patterns of a group | Together, the pattern with the most terms known first |
+| A group in braces, a UNION branch, the group of an OPTIONAL or of a GRAPH | With the values already found when it holds only triple patterns. When it also holds VALUES, UNION, GRAPH, groups of these, a `BIND` that reads only what the group always binds, or filters on what the group always binds: the same, provided each row found so far binds one of its subjects or objects. Otherwise once alone, then joined |
+| `MINUS`, a subquery, a group that holds `OPTIONAL`, `EXISTS`, or a `BIND` of `RAND`, `UUID`, `STRUUID` or `BNODE` | Once alone, then joined, as SPARQL defines them |
+
+Rows come in no set order without `ORDER BY`.
+
 ### Federated queries
 
 A `SERVICE <address> { … }` block reads another triple store, if the operator turned federation on and listed that address. The bridge never forwards your identity: give each remote instance its own in a header line, ideally a token narrowed to that instance and a short lifetime ([security.md](security.md#federated-queries)).

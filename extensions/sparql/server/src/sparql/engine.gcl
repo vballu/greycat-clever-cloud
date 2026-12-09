@@ -590,6 +590,31 @@ type SpFirstRead {
     cut: bool;
 }
 
+/// What the engine works out about a pattern before it evaluates it (`SpEngine::shape`), once per pattern: whether it
+/// may be asked with what is already bound, what it binds, what narrows its reading, the order of its parts.
+@volatile
+type SpShape {
+    /// a pattern of triples, or a group of such patterns alone
+    triples_only: bool;
+    /// its parts give the same solutions asked with what is already bound as evaluated alone then joined, its own
+    /// filters left aside (`SpEngine::pushable`)
+    joins: bool;
+    /// one of its own filters holds EXISTS or NOT EXISTS
+    exists: bool;
+    /// its own filters read only variables it binds for certain, and hold no EXISTS
+    scoped: bool;
+    /// it runs a word search whose words come from a variable: the variable must be bound before it is read
+    words: bool;
+    /// it runs such a word search, and is asked with what is already bound to receive its words (`SpEngine::takes_words`)
+    takes_words: bool;
+    /// the variables bound in every one of its solutions
+    certain: Map<String, bool>;
+    /// the variables it reads in subject or object position, each once: a solution that binds one narrows its reading
+    ends: Array<String>;
+    /// a group: its parts in the order they are evaluated (`SpEngine::ordered`)
+    order: Array<SpPattern>?;
+}
+
 /// An instant: its whole seconds since 1 January 1970, and the digits of its fraction of a second, without
 /// trailing zeros. Two instants compare exactly, whatever their year and precision.
 @volatile
@@ -4012,11 +4037,39 @@ abstract type SpEngine {
         // what the `solutions` array costs when it is made here (the one received is counted by the caller)
         var held_before = 0;
         var solutions = input;
+        // What every solution received binds: the order of the patterns is chosen once for all of them, so a variable
+        // that some bind and others do not (after a UNION, an OPTIONAL, a VALUES with UNDEF) is not known.
         var known = Map<String, bool> {};
         if (input.size() > 0) {
+            var names = Array<String> {};
             for (k, _ in input[0]) {
                 limits.work(1);
-                known.set(k, true);
+                names.add(k);
+            }
+            for (var i = 1; i < input.size() && names.size() > 0; i++) {
+                limits.work(names.size());
+                var solution = input[i];
+                var missing = 0;
+                // counted: the names left, just above, in a single call
+                for (var j = 0; j < names.size(); j++) {
+                    if (solution.get(names[j]) == null) {
+                        missing = missing + 1;
+                    }
+                }
+                if (missing > 0) {
+                    var still = Array<String> {};
+                    // counted: the names left, above, in a single call
+                    for (var j = 0; j < names.size(); j++) {
+                        if (solution.get(names[j]) != null) {
+                            still.add(names[j]);
+                        }
+                    }
+                    names = still;
+                }
+            }
+            // counted: the names of the first solution, each counted when it was listed
+            for (var j = 0; j < names.size(); j++) {
+                known.set(names[j], true);
             }
         }
         var done = Array<bool> {};
@@ -4110,34 +4163,231 @@ abstract type SpEngine {
         return solutions;
     }
 
-    /// True for a group made of triple patterns only, with or without filters. Such a group gives
-    /// the same solutions whether it is evaluated alone and then joined, or asked directly with
-    /// what is already bound, which reads far less. Any other group has to be evaluated alone:
-    /// what is bound outside it is not in scope inside.
-    static fn plain(pattern: SpPattern, with_filters: bool, limits: SpLimits): bool {
-        if (pattern.kind == "bgp") {
-            return true;
+    /// What the engine needs to know about a pattern before it evaluates it, worked out at its first evaluation and
+    /// kept on the pattern: an OPTIONAL, a GRAPH or the solutions of a query evaluate the same pattern again and again.
+    ///
+    /// A pattern is pushable (`pushable`) when asking it with what is already bound gives the solutions of its
+    /// evaluation alone, joined with what is bound, and reads far less: patterns of triples, VALUES, and groups, GRAPHs
+    /// and UNIONs made of them. The filters of such a group must read only variables it binds for certain: a variable
+    /// bound only outside is not in scope inside. A BIND may be part of it when its expression reads only variables
+    /// that the parts before it bind for certain, and holds neither EXISTS nor a function that draws a new value at
+    /// each call (`draws`): asked solution by solution, it would draw one value per solution instead of one for the
+    /// whole group. OPTIONAL, MINUS and subqueries are evaluated alone, as SPARQL defines them.
+    ///
+    /// Bound for certain: by a pattern of triples, each of its variables; by a group, those of its parts; by a UNION,
+    /// those of every branch; by VALUES, its columns without UNDEF; by GRAPH, those of its group and its name.
+    static fn shape(pattern: SpPattern, limits: SpLimits): SpShape {
+        var known = pattern.shape;
+        if (known != null) {
+            return known;
         }
-        if (pattern.kind != "group" || (!with_filters && pattern.filters.size() > 0)) {
-            return false;
+        limits.work(1);
+        var s = SpShape {
+            triples_only: false, joins: false, exists: false, scoped: true, words: false, takes_words: false,
+            certain: Map<String, bool> {}, ends: Array<String> {}, order: null,
+        };
+        var kind = pattern.kind;
+        var ended = Map<String, bool> {};
+        if (kind == "bgp") {
+            s.triples_only = true;
+            s.joins = true;
+            var triples = pattern.triples;
+            for (var i = 0; i < triples.size(); i++) {
+                limits.work(1);
+                var t = triples[i];
+                SpEngine::binds(t.s, true, s, ended);
+                if (t.path == null) {
+                    SpEngine::binds(t.p, false, s, ended);
+                }
+                SpEngine::binds(t.o, true, s, ended);
+                if (t.path == null && !t.p.variable && t.p.value == Words::PREDICATE && t.o.variable) {
+                    s.words = true;
+                }
+            }
+        } else if (kind == "values") {
+            s.joins = true;
+            var names = pattern.names!!;
+            var rows = pattern.rows!!;
+            for (var i = 0; i < names.size(); i++) {
+                limits.work(rows.size() + 1);
+                var full = true;
+                // counted: the rows, just above, in a single call
+                for (var r = 0; r < rows.size() && full; r++) {
+                    full = rows[r][i] != null;
+                }
+                if (full) {
+                    s.certain.set(names[i], true);
+                }
+            }
+        } else if (kind == "union") {
+            s.joins = true;
+            var branches = pattern.parts;
+            for (var i = 0; i < branches.size(); i++) {
+                limits.work(1);
+                var b = SpEngine::shape(branches[i], limits);
+                s.joins = s.joins && b.joins && b.scoped;
+                s.words = s.words || b.words;
+                SpEngine::ends_of(b, s, ended, limits);
+                if (i == 0) {
+                    SpEngine::certain_of(b, s, limits);
+                } else {
+                    var both = Map<String, bool> {};
+                    for (name, _ in s.certain) {
+                        limits.work(1);
+                        if (b.certain.get(name) != null) {
+                            both.set(name, true);
+                        }
+                    }
+                    s.certain = both;
+                }
+            }
+        } else if (kind == "graph") {
+            var body = SpEngine::shape(pattern.parts[0], limits);
+            s.joins = body.joins && body.scoped;
+            s.words = body.words;
+            SpEngine::certain_of(body, s, limits);
+            SpEngine::ends_of(body, s, ended, limits);
+            SpEngine::binds(pattern.graph!!, false, s, ended);
+        } else if (kind == "group") {
+            s.triples_only = true;
+            s.joins = true;
+            var parts = pattern.parts;
+            for (var i = 0; i < parts.size(); i++) {
+                limits.work(1);
+                var part = parts[i];
+                s.triples_only = s.triples_only && part.kind == "bgp";
+                if (part.kind == "bind") {
+                    // `s.certain` holds, here, what the parts before it bind for certain
+                    s.joins = s.joins && !SpEngine::draws(part.expr!!, limits) && SpEngine::within(part.expr!!, s.certain, limits);
+                } else {
+                    var p = SpEngine::shape(part, limits);
+                    s.joins = s.joins && p.joins && p.scoped;
+                    s.words = s.words || p.words;
+                    SpEngine::certain_of(p, s, limits);
+                    SpEngine::ends_of(p, s, ended, limits);
+                }
+            }
+            var filters = pattern.filters;
+            for (var i = 0; i < filters.size(); i++) {
+                limits.work(1);
+                if (SpEngine::has_exists(filters[i], limits)) {
+                    s.exists = true;
+                    s.scoped = false;
+                } else if (!SpEngine::within(filters[i], s.certain, limits)) {
+                    s.scoped = false;
+                }
+            }
+            s.order = SpEngine::ordered(parts, limits);
         }
-        var list_1559 = pattern.filters;
-        for (var at_1559 = 0; at_1559 < list_1559.size(); at_1559++) {
+        s.takes_words = s.words && SpEngine::joins_only(pattern, limits);
+        pattern.shape = s;
+        return s;
+    }
+
+    /// A term of a pattern in its shape: a variable is bound for certain, and narrows the reading when `end` (subject
+    /// or object). A blank node of the query is no end: no solution from outside binds it.
+    static fn binds(t: SpTerm, end: bool, s: SpShape, ended: Map<String, bool>) {
+        if (!t.variable) {
+            return;
+        }
+        s.certain.set(t.value, true);
+        if (end && !t.value.startsWith(" ") && ended.get(t.value) == null) {
+            ended.set(t.value, true);
+            s.ends.add(t.value);
+        }
+    }
+
+    /// Adds what `part` binds for certain to `s`.
+    static fn certain_of(part: SpShape, s: SpShape, limits: SpLimits) {
+        for (name, _ in part.certain) {
             limits.work(1);
-            var f = list_1559[at_1559];
-            if (SpEngine::has_exists(f, limits)) {
-                return false;
+            s.certain.set(name, true);
+        }
+    }
+
+    /// Adds the ends of `part` to those of `s`, each once.
+    static fn ends_of(part: SpShape, s: SpShape, ended: Map<String, bool>, limits: SpLimits) {
+        var ends = part.ends;
+        for (var i = 0; i < ends.size(); i++) {
+            limits.work(1);
+            if (ended.get(ends[i]) == null) {
+                ended.set(ends[i], true);
+                s.ends.add(ends[i]);
             }
         }
-        var list_1564 = pattern.parts;
-        for (var at_1564 = 0; at_1564 < list_1564.size(); at_1564++) {
+    }
+
+    /// True when an expression reads only variables of `certain`.
+    static fn within(e: SpExpr, certain: Map<String, bool>, limits: SpLimits): bool {
+        var read = Array<String> {};
+        SpParser::free(e, read, limits);
+        for (var i = 0; i < read.size(); i++) {
             limits.work(1);
-            var part = list_1564[at_1564];
-            if (part.kind != "bgp") {
+            if (certain.get(read[i]) == null) {
                 return false;
             }
         }
         return true;
+    }
+
+    /// True when an expression holds EXISTS or NOT EXISTS, or calls a function that draws a new value at each call:
+    /// RAND, UUID, STRUUID, BNODE.
+    static fn draws(e: SpExpr, limits: SpLimits): bool {
+        var op = e.op;
+        if (op == "EXISTS" || op == "NOTEXISTS" || op == "RAND" || op == "UUID" || op == "STRUUID" || op == "BNODE") {
+            return true;
+        }
+        var args = e.args;
+        for (var i = 0; i < args.size(); i++) {
+            limits.work(1);
+            if (SpEngine::draws(args[i], limits)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// True when a pattern gives the same solutions asked with what is already bound as evaluated alone then joined
+    /// (`shape`).
+    static fn pushable(pattern: SpPattern, limits: SpLimits): bool {
+        var s = SpEngine::shape(pattern, limits);
+        return s.joins && s.scoped;
+    }
+
+    /// True when what `input` binds narrows the reading of a pattern of this shape: it holds one solution at most, or
+    /// each of its solutions binds a variable that the pattern reads in subject or object position. Asked with a
+    /// solution that binds none of them, the pattern would be read whole, once for each such solution.
+    static fn narrows(s: SpShape, input: Array<Map<String, String>>, limits: SpLimits): bool {
+        if (input.size() <= 1) {
+            return true;
+        }
+        var ends = s.ends;
+        for (var i = 0; i < input.size(); i++) {
+            limits.work(ends.size() + 1);
+            var solution = input[i];
+            var bound = false;
+            // counted: the ends, just above, in a single call
+            for (var j = 0; j < ends.size() && !bound; j++) {
+                bound = solution.get(ends[j]) != null;
+            }
+            if (!bound) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// True when a group nested in another one, a branch of a UNION or the group of a GRAPH is asked with what
+    /// `input` binds rather than evaluated alone then joined. As in version 1.1.0, a group of triple patterns alone is
+    /// always asked so, and a group whose word search takes its words from outside must be (`takes_words`). Any other
+    /// pushable group is asked so when `input` narrows its reading (`narrows`) and it runs no word search: with a known
+    /// subject, a word search reads the literals of each subject. Otherwise it is evaluated once, alone, then joined.
+    static fn asked(pattern: SpPattern, input: Array<Map<String, String>>, limits: SpLimits): bool {
+        var s = SpEngine::shape(pattern, limits);
+        if (s.triples_only && pattern.filters.size() == 0) {
+            return true;
+        }
+        return s.takes_words || (!s.words && s.joins && s.scoped && SpEngine::narrows(s, input, limits));
     }
 
     static fn has_exists(e: SpExpr, limits: SpLimits): bool {
@@ -4155,9 +4405,12 @@ abstract type SpEngine {
         return false;
     }
 
-    /// The solutions of a group nested in another one, joined with those found so far.
+    /// The solutions of a group nested in another one, or of a branch of a UNION, joined with those found so far:
+    /// asked with what is already bound when that gives the same solutions and reads less (`asked`), otherwise
+    /// evaluated alone, then joined.
     static fn nested(pattern: SpPattern, input: Array<Map<String, String>>, ctx: SpContext): Array<Map<String, String>> {
-        if (SpEngine::plain(pattern, false, ctx.limits) || SpEngine::takes_words(pattern, ctx.limits)) {
+        ctx.limits.work(1);
+        if (SpEngine::asked(pattern, input, ctx.limits)) {
             return SpEngine::eval(pattern, input, ctx);
         }
         var base = ctx.limits.live;
@@ -4169,31 +4422,11 @@ abstract type SpEngine {
         return joined;
     }
 
-    /// True when a word search pattern of this group takes its words from a variable: the variable must be bound
-    /// before the pattern is read. Looked for in the patterns of the group, its groups, its GRAPHs and its UNIONs.
-    static fn needs_words(pattern: SpPattern, limits: SpLimits): bool {
-        if (pattern.kind == "bgp") {
-            var triples = pattern.triples;
-            for (var i = 0; i < triples.size(); i++) {
-                limits.work(1);
-                var t = triples[i];
-                if (t.path == null && !t.p.variable && t.p.value == Words::PREDICATE && t.o.variable) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if (pattern.kind != "group" && pattern.kind != "graph" && pattern.kind != "union") {
-            return false;
-        }
-        var parts = pattern.parts;
-        for (var i = 0; i < parts.size(); i++) {
-            limits.work(1);
-            if (SpEngine::needs_words(parts[i], limits)) {
-                return true;
-            }
-        }
-        return false;
+    /// True when a group must receive what is already bound to answer: it runs a word search, the words come from
+    /// a variable, and asking it that way does not change its solutions. The words can then be bound outside the
+    /// group: before or after it, outside the GRAPH, or by the VALUES written after the query.
+    static fn takes_words(pattern: SpPattern, limits: SpLimits): bool {
+        return SpEngine::shape(pattern, limits).takes_words;
     }
 
     /// True for a group made of joins only: patterns, VALUES, GRAPH, UNION and groups of the same kind. It gives
@@ -4239,13 +4472,6 @@ abstract type SpEngine {
             }
         }
         return true;
-    }
-
-    /// True when a group must receive what is already bound to answer: it runs a word search, the words come from
-    /// a variable, and asking it that way does not change its solutions. The words can then be bound outside the
-    /// group: before or after it, outside the GRAPH, or by the VALUES written after the query.
-    static fn takes_words(pattern: SpPattern, limits: SpLimits): bool {
-        return SpEngine::needs_words(pattern, limits) && SpEngine::joins_only(pattern, limits);
     }
 
     static fn passes(filters: Array<SpExpr>, solution: Map<String, String>, ctx: SpContext): bool {
@@ -4301,8 +4527,12 @@ abstract type SpEngine {
             var body = pattern.parts[0];
             var out = Array<Map<String, String>> {};
             var own = SpLimits::ARRAY;
-            if (SpEngine::plain(body, true, limits)) {
-                // asked with what each solution binds; its filters see the two sides together
+            var body_shape = SpEngine::shape(body, limits);
+            // Asked with what each solution binds: a body of triple patterns alone, as in version 1.1.0, or one that
+            // gives the same solutions so (`shape`, its own filters left aside), runs no word search, and whose reading
+            // each solution narrows (`narrows`). Its own filters then see the two sides together, as the condition of
+            // the left join.
+            if (!body_shape.exists && (body_shape.triples_only || (!body_shape.words && body_shape.joins && SpEngine::narrows(body_shape, input, limits)))) {
                 var list_1624 = input;
                 for (var at_1624 = 0; at_1624 < list_1624.size(); at_1624++) {
                     var solution = list_1624[at_1624];
@@ -4324,7 +4554,7 @@ abstract type SpEngine {
             // evaluated alone, without its own filters, then joined; the filters decide on the merged solution
             var alone = SpPattern {
                 kind: "group", triples: body.triples, parts: body.parts, filters: Array<SpExpr> {}, graph: null,
-                name: null, expr: null, names: null, rows: null, query: null, depth: body.depth,
+                name: null, expr: null, names: null, rows: null, query: null, depth: body.depth, shape: null,
             };
             var start = Array<Map<String, String>> {};
             start.add(Map<String, String> {});
@@ -4363,8 +4593,8 @@ abstract type SpEngine {
             // the cost of the graph contents evaluated alone, kept from one solution to the next
             var held_alone = 0;
             var body_of_graph = pattern.parts[0];
-            // triple patterns alone are asked with what is already bound, which reads far less
-            var direct = SpEngine::plain(body_of_graph, false, limits) || SpEngine::takes_words(body_of_graph, limits);
+            // asked with what is already bound when that gives the same solutions and reads less (`asked`)
+            var direct = SpEngine::asked(body_of_graph, input, limits);
             var evaluated_alone = Map<String, Array<Map<String, String>>> {};
             // the names first, in a list: the loop over the graphs is then by index (see the note on `eval`)
             // The graphs GRAPH can read are chosen once, before the solutions: the list of all the graphs in
@@ -4491,6 +4721,7 @@ abstract type SpEngine {
         }
         if (pattern.kind == "bind") {
             var out = Array<Map<String, String>> {};
+            var name = pattern.name!!;
             var list_1730 = input;
             for (var at_1730 = 0; at_1730 < list_1730.size(); at_1730++) {
                 var solution = list_1730[at_1730];
@@ -4498,11 +4729,17 @@ abstract type SpEngine {
                 // computed on the copy: what the expression stores in the solution (the node of `BNODE("x")`)
                 // must follow the solution to the next BIND
                 var v = ctx.limits.kept(SpEngine::value(pattern.expr!!, extended, ctx));
-                if (v != null) {
-                    extended.set(pattern.name!!, v);
+                // A variable already bound: only in a group asked with what is already bound (`shape`). The group
+                // evaluated alone, then joined, would keep the solution when both values agree, or when the expression
+                // fails and leaves its variable unbound, and drop it otherwise: the value bound is never overwritten.
+                var held = solution.get(name);
+                if (held == null || v == null || held == v) {
+                    if (held == null && v != null) {
+                        extended.set(name, v);
+                    }
+                    out.add(extended);
+                    limits.solution(extended);
                 }
-                out.add(extended);
-                limits.solution(extended);
                 ctx.limits.step(out.size());
             }
             return out;
@@ -4528,9 +4765,9 @@ abstract type SpEngine {
             start.add(Map<String, String> {});
             return SpEngine::join(input, SpEngine::solutions(pattern.query!!, start, ctx), ctx.limits);
         }
-        // a group: its parts in order, then its filters
+        // a group: its parts in the order of its shape, then its filters
         var solutions = input;
-        var list_1762 = SpEngine::words_last(pattern.parts, limits);
+        var list_1762 = SpEngine::shape(pattern, limits).order!!;
         for (var at_1762 = 0; at_1762 < list_1762.size(); at_1762++) {
             limits.work(1);
             var part = list_1762[at_1762];
@@ -4559,39 +4796,40 @@ abstract type SpEngine {
         return kept;
     }
 
-    /// The parts of a group, in the order in which they are evaluated. Word search needs the words it is asked
-    /// for. In each run of parts that join (patterns, VALUES, groups, GRAPH, UNION, subqueries), those that run a
-    /// word search come after the others, wherever they are written: a join gives the same solutions in both orders.
-    /// OPTIONAL, MINUS and BIND depend on what precedes them: they bound these runs, and nothing crosses them.
-    static fn words_last(parts: Array<SpPattern>, limits: SpLimits): Array<SpPattern> {
+    /// The parts of a group, in the order in which they are evaluated (`SpShape.order`, worked out once). Word search
+    /// needs the words it is asked for. In each run of parts that join (patterns, VALUES, groups, GRAPH, UNION,
+    /// subqueries), those that run a word search come after the others, wherever they are written: a join gives the
+    /// same solutions in both orders. OPTIONAL, MINUS and BIND depend on what precedes them: they bound these runs, and
+    /// nothing crosses them.
+    static fn ordered(parts: Array<SpPattern>, limits: SpLimits): Array<SpPattern> {
         var searches = false;
         for (var i = 0; i < parts.size(); i++) {
             limits.work(1);
-            if (SpEngine::needs_words(parts[i], limits)) {
+            if (SpEngine::shape(parts[i], limits).words) {
                 searches = true;
             }
         }
         if (!searches) {
             return parts;
         }
-        var ordered = Array<SpPattern> {};
+        var out = Array<SpPattern> {};
         var waiting = Array<SpPattern> {};
         for (var i = 0; i < parts.size(); i++) {
             limits.work(1);
             var part = parts[i];
             var joined = part.kind == "bgp" || part.kind == "values" || part.kind == "group" || part.kind == "graph" || part.kind == "union" || part.kind == "subquery";
             if (!joined) {
-                ordered.add_all(waiting);
+                out.add_all(waiting);
                 waiting = Array<SpPattern> {};
-                ordered.add(part);
-            } else if (SpEngine::needs_words(part, limits)) {
+                out.add(part);
+            } else if (SpEngine::shape(part, limits).words) {
                 waiting.add(part);
             } else {
-                ordered.add(part);
+                out.add(part);
             }
         }
-        ordered.add_all(waiting);
-        return ordered;
+        out.add_all(waiting);
+        return out;
     }
 
     /// The solutions of `a` and `b` that agree on the variables they share, merged.

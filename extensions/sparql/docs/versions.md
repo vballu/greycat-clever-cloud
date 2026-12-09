@@ -21,6 +21,7 @@ Newest first.
 ## Next version
 
 - Added: in `examples/sparql`, `bridge_settings` gives the bridge further settings, beside `BRIDGE_UNION_DEFAULT_GRAPH=1` that the example keeps.
+- Changed: on `/greycat/sparql`, a group of the query (in braces, a UNION branch, the group of an OPTIONAL or of a GRAPH) is asked with the values already bound when it holds only joins and each row found so far binds one of its subjects or objects, instead of being read whole first. Such a group may now hold a `BIND`, and filters on any variable it always binds. The label lookups of Sparklis and the element and image queries of Graph Explorer and Reactodia read only the resources asked for. Rows may come in another order when the query has no `ORDER BY`.
 
 ## Version 1, 8 December 2026, second release
 

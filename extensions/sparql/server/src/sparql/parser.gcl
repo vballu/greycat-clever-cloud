@@ -88,7 +88,8 @@ type SpNamed {
 }
 
 /// A graph pattern. `kind` is:
-/// - "group": `parts` evaluated in order, each one joined with what precedes; `filters` applied at the end;
+/// - "group": `parts` joined, each one with what precedes, in the order of `SpEngine::shape`; `filters` applied at
+///   the end;
 /// - "bgp": `triples`;
 /// - "optional": `parts[0]` left-joined;
 /// - "union": the solutions of each of `parts`;
@@ -112,6 +113,9 @@ type SpPattern {
     /// how many levels the pattern counts below it, itself included: patterns, expressions, subqueries and paths
     /// (see `SpParser::DEPTH_MAX`); 0 until it is measured
     depth: int;
+    /// what the engine works out about the pattern before evaluating it (`SpEngine::shape`): null until its first
+    /// evaluation, then kept for the others
+    shape: SpShape?;
 }
 
 @volatile
@@ -1533,7 +1537,7 @@ type SpParser {
     static fn empty(kind: String): SpPattern {
         return SpPattern {
             kind: kind, triples: Array<SpTriple> {}, parts: Array<SpPattern> {}, filters: Array<SpExpr> {}, graph: null,
-            name: null, expr: null, names: null, rows: null, query: null, depth: 0,
+            name: null, expr: null, names: null, rows: null, query: null, depth: 0, shape: null,
         };
     }
 

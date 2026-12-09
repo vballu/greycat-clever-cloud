@@ -19,9 +19,15 @@ fn trap_graph() {
 /// The values of one variable in the answer of a query over every graph, in order, each as written in JSON. Limits
 /// set here, not read from the environment: no ceiling of solutions, 256 MiB, reads not counted.
 fn trap_column(query: String, variable: String): Array<String> {
+    return trap_column_as(query, variable, null);
+}
+
+/// The same, for a token of these rights.
+fn trap_column_as(query: String, variable: String, rights: SpRights?): Array<String> {
     var limits = SpLimits::of(60, 0);
     limits.made_max = 268435456;
     limits.read_share = 0;
+    limits.rights = rights;
     var json = SpEngine::json_within(query, true, null, null, limits);
     var out = Array<String> {};
     var key = "\"${variable}\":{";
@@ -198,4 +204,103 @@ fn test_distinct_under_offset_and_limit() {
     Assert::equals(trap_column("SELECT DISTINCT ?t WHERE { ?s <e:kind> <e:K> . ?s <e:tag> ?t } LIMIT 100", "t"), joined);
     Assert::equals(trap_column("SELECT DISTINCT (STRLEN(?n) AS ?len) WHERE { ?s <e:name> ?n } LIMIT 5", "len"), lengths);
     drop_graph("<e:tags>");
+}
+
+/// `text` written `times` times.
+fn trap_repeated(text: String, times: int): String {
+    var b = Buffer {};
+    for (var i = 0; i < times; i++) {
+        b.add(text);
+    }
+    return b.toString();
+}
+
+@test
+fn test_a_bind_never_overwrites_a_value_bound_outside_its_group() {
+    trap_graph();
+    // the group alone binds ?k, then joins: a solution is kept when both values agree, dropped otherwise
+    var query = "SELECT ?x ?k WHERE { VALUES (?x ?k) { (<e:a> \"1\") (<e:b> \"9\") (<e:c> \"q\") } { ?x <e:v> ?v BIND(STR(?v) AS ?k) } } ORDER BY ?x";
+    Assert::equals(trap_column(query, "x"), ["e:a"]);
+    Assert::equals(trap_column(query, "k"), ["1"]);
+    // in an OPTIONAL, a solution whose value disagrees keeps only what it had
+    var optional = "SELECT ?x ?v WHERE { VALUES (?x ?k) { (<e:a> \"1\") (<e:b> \"9\") } OPTIONAL { ?x <e:v> ?v BIND(STR(?v) AS ?k) } } ORDER BY ?x";
+    Assert::equals(trap_column(optional, "x"), ["e:a", "e:b"]);
+    Assert::equals(trap_column(optional, "v"), ["1"]);
+    // an expression that fails leaves its variable unbound in the group: the value bound outside stays
+    var failed = "SELECT ?x ?k WHERE { VALUES (?x ?k) { (<e:a> \"q\") } { ?x <e:v> ?v BIND(<http://www.w3.org/2001/XMLSchema#integer>(\"z\") AS ?k) } }";
+    Assert::equals(trap_column(failed, "k"), ["q"]);
+    drop_graph("<e:trap>");
+}
+
+@test
+fn test_a_bind_does_not_see_a_variable_bound_outside_its_group() {
+    trap_graph();
+    // ?v is bound outside the group only: inside, BIND reads it unbound, and ?z stays unbound
+    for (_, query in [
+        "SELECT ?x ?z WHERE { ?x <e:v> ?v { ?x <e:w> ?y BIND(?v AS ?z) } } ORDER BY ?x",
+        "SELECT ?x ?z WHERE { ?x <e:v> ?v OPTIONAL { ?x <e:w> ?y BIND(?v AS ?z) } FILTER(BOUND(?y)) } ORDER BY ?x",
+    ]) {
+        Assert::equals(trap_column(query, "x"), ["e:a", "e:a", "e:b"]);
+        Assert::equals(trap_column(query, "z"), Array<String> {});
+    }
+    drop_graph("<e:trap>");
+}
+
+@test
+fn test_a_value_drawn_in_a_group_is_drawn_once_for_the_group() {
+    trap_graph();
+    // the group alone has one solution for <e:a>, with one drawn value; both rows of the VALUES join with it
+    for (_, drawn in ["STRUUID()", "UUID()", "BNODE()", "RAND()"]) {
+        var query = "SELECT (COUNT(DISTINCT ?u) AS ?n) WHERE { VALUES (?x ?t) { (<e:a> 1) (<e:a> 2) } { ?x <e:v> ?v BIND(${drawn} AS ?u) } }";
+        Assert::equals(trap_column(query, "n"), ["1"]);
+    }
+    drop_graph("<e:trap>");
+}
+
+@test
+fn test_a_filter_on_a_variable_of_one_union_branch_does_not_see_it_from_outside() {
+    trap_graph();
+    // the second branch does not bind ?y: its solutions fail the FILTER, whatever ?y is bound to outside
+    var query = "SELECT ?x ?y WHERE { VALUES ?y { 2 3 } { { ?x <e:w> ?y } UNION { ?x <e:name> ?n } FILTER(?y > 1) } } ORDER BY ?x";
+    Assert::equals(trap_column(query, "x"), ["e:a", "e:b"]);
+    Assert::equals(trap_column(query, "y"), ["2", "3"]);
+    // bound in every branch, it is the same variable inside and outside
+    var every = "SELECT ?x ?y WHERE { VALUES ?y { 2 3 } { { ?x <e:w> ?y } UNION { ?x <e:v> ?y } FILTER(?y > 1) } } ORDER BY ?x ?y";
+    Assert::equals(trap_column(every, "x"), ["e:a", "e:b", "e:c"]);
+    Assert::equals(trap_column(every, "y"), ["2", "3", "2"]);
+    drop_graph("<e:trap>");
+}
+
+@test
+fn test_a_group_asked_with_outer_values_keeps_the_rights_of_the_token() {
+    trap_graph();
+    var closed = SpRights::of(null, ["e:trap"], null, null, false);
+    var hidden = SpRights::of(null, null, null, ["<e:w>"], false);
+    var named = "SELECT ?x ?y WHERE { VALUES ?x { <e:a> } { GRAPH <e:trap> { ?x <e:w> ?y } FILTER(?y > 0) } }";
+    Assert::equals(trap_column(named, "y"), ["2"]);
+    Assert::equals(trap_column_as(named, "y", closed), Array<String> {});
+    var any = "SELECT ?x ?h WHERE { VALUES ?x { <e:a> <e:b> } { GRAPH ?g { ?x <e:w> ?y } BIND(?g AS ?h) } }";
+    Assert::equals(trap_column(any, "h"), ["e:trap", "e:trap", "e:trap"]);
+    Assert::equals(trap_column_as(any, "h", closed), Array<String> {});
+    // a predicate the token hides, bound from outside the group
+    var predicate = "SELECT ?x ?y WHERE { VALUES (?x ?p) { (<e:a> <e:w>) } { ?x ?p ?y BIND(?y AS ?z) } } ORDER BY ?y";
+    Assert::equals(trap_column(predicate, "y"), ["0", "2"]);
+    Assert::equals(trap_column_as(predicate, "y", hidden), Array<String> {});
+    drop_graph("<e:trap>");
+}
+
+@test
+fn test_groups_nested_deep_receive_the_outer_values() {
+    trap_graph();
+    // 120 nested groups, each asked with the values of the VALUES; 200 exceed the ceiling of the parser
+    var deep = "SELECT ?x ?z WHERE { VALUES ?x { <e:a> <e:b> } ${trap_repeated("{ ", 120)} ?x <e:v> ?v BIND(STR(?v) AS ?z) ${trap_repeated("} ", 120)} } ORDER BY ?x";
+    Assert::equals(trap_column(deep, "z"), ["1", "5"]);
+    var refused = "none";
+    try {
+        trap_column("SELECT ?x ?z WHERE { VALUES ?x { <e:a> } ${trap_repeated("{ ", 200)} ?x <e:v> ?v BIND(STR(?v) AS ?z) ${trap_repeated("} ", 200)} }", "z");
+    } catch (e) {
+        refused = e.message ?? "no message";
+    }
+    Assert::isTrue(refused.startsWith("query nested too deeply: "));
+    drop_graph("<e:trap>");
 }
