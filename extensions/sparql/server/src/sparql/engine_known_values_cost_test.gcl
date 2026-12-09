@@ -154,7 +154,7 @@ fn test_a_values_is_not_joined_before_a_pattern_with_a_constant() {
 fn test_values_joined_first_stay_under_their_cap() {
     cost_graph(1000);
     // the links between the elements shown, 1,000 by 1,000 (Graph Explorer and Reactodia): the sources first, the
-    // targets after the pattern, as their product would be a million rows before any reading
+    // targets after the pattern, as both first would be a million rows before any reading
     var sources = cost_list(0, 1000, true);
     var links = "SELECT ?source ?type ?target WHERE { ?source ?type ?target VALUES (?source) {${sources} } VALUES (?target) {${sources} } }";
     Assert::equals(cost_error(links, 20000), "none");
@@ -177,6 +177,29 @@ fn test_values_joined_first_stay_under_their_cap() {
     var nothing = "SELECT ?x ?y WHERE ${filtered} VALUES (?x ?k) {${unbound.toString()} (<e:r1> 99) }";
     Assert::equals(cost_error(nothing, 2000), "none");
     Assert::equals(cost_values(nothing, "y").size(), 21);
+    drop_graph("<e:cost>");
+}
+
+@test
+fn test_one_source_of_rows_comes_before_the_first_part_read() {
+    cost_graph(1001);
+    // Each time, the sources are joined before the pattern and the targets after it, as in 1.1.0: the rows of two
+    // VALUES, or of a VALUES and of the rows passed in, would multiply before any pattern is read.
+    var targets = cost_list(0, 300, true);
+    var sources = cost_list(0, 300, true);
+    var pattern = "?source ?type ?target";
+    for (_, query in [
+        // a VALUES above the cap stands before the pattern: the VALUES after it stays there
+        "SELECT ?source ?type ?target WHERE { VALUES (?source) {${cost_list(0, 1001, true)} } ${pattern} VALUES (?target) {${targets} } }",
+        // a group that starts with a VALUES: the VALUES after the query stays after it, and one before it does not
+        // ask it row by row
+        "SELECT ?source ?type ?target WHERE { VALUES (?source) {${sources} } ${pattern} } VALUES (?target) {${targets} }",
+        "SELECT ?source ?type ?target WHERE { VALUES (?target) {${targets} } { VALUES (?source) {${sources} } ${pattern} } }",
+        "SELECT ?source ?type ?target WHERE { ${pattern} VALUES (?source) {${sources} } } VALUES (?target) {${targets} }",
+    ]) {
+        Assert::equals(cost_error(query, 20000), "none");
+        Assert::equals(cost_values(query, "type").size(), 299);
+    }
     drop_graph("<e:cost>");
 }
 

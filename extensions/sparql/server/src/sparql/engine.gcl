@@ -4165,9 +4165,10 @@ abstract type SpEngine {
     /// those of every branch; by VALUES, its columns without UNDEF; by GRAPH, those of its group and its name.
     ///
     /// Narrowing the first part read (`narrowing`): for patterns of triples, their subjects and objects; for a group,
-    /// those of the first part of its order that is not a VALUES, none when that part is a BIND, an OPTIONAL, a MINUS
-    /// or a subquery; for a UNION, those common to every branch; for GRAPH, those of its group. A group is read part
-    /// after part: a value bound for a later part does not spare the reading of the first one.
+    /// those of the first part of its order, none when that part is a VALUES, a BIND, an OPTIONAL, a MINUS or a
+    /// subquery; for a UNION, those common to every branch; for GRAPH, those of its group. A group is read part after
+    /// part: a value bound for a later part does not spare the reading of the first one, and rows passed in would meet
+    /// the rows of a VALUES read first before any pattern.
     static fn shape(pattern: SpPattern, limits: SpLimits): SpShape {
         var known = pattern.shape;
         if (known != null) {
@@ -4274,9 +4275,10 @@ abstract type SpEngine {
             }
             var order = SpEngine::ordered(parts, limits);
             s.order = order;
-            var first = SpEngine::first_read(order, limits);
-            if (first != null) {
-                s.narrowing = SpEngine::shape(first, limits).narrowing;
+            // rows passed in would meet the rows of a VALUES read first before any pattern: such a group has nothing
+            // that narrows it, and is asked with what is already bound only for a single row
+            if (order.size() > 0 && order[0].kind != "values") {
+                s.narrowing = SpEngine::shape(order[0], limits).narrowing;
             }
         }
         s.takes_words = s.words && SpEngine::joins_only(pattern, limits);
@@ -4312,17 +4314,6 @@ abstract type SpEngine {
             }
         }
         return out;
-    }
-
-    /// The first part a group reads in this order, after its VALUES; null when the group holds only VALUES.
-    static fn first_read(order: Array<SpPattern>, limits: SpLimits): SpPattern? {
-        for (var i = 0; i < order.size(); i++) {
-            limits.work(1);
-            if (order[i].kind != "values") {
-                return order[i];
-            }
-        }
-        return null;
     }
 
     /// Adds what `part` binds for certain to `s`.
@@ -4840,38 +4831,45 @@ abstract type SpEngine {
         return out;
     }
 
-    /// The parts of a run that joins (`ordered`), added to `into` in the order they are evaluated. A VALUES goes first
-    /// when it narrows the first part the run reads after it (`leads`), no triple pattern of the run has a constant
-    /// subject or object, and the rows of the VALUES already first, multiplied, stay within `VALUES_FIRST_MAX`.
-    /// A constant reads little where it is: a VALUES joined first would bind a term that the order of the patterns
-    /// (`cost`) weighs the same, and could take a pattern of many matches first. The rows of several VALUES joined
-    /// first multiply before any pattern filters them.
+    /// The parts of a run that joins (`ordered`), added to `into` in the order they are evaluated. Before the first
+    /// part the run reads, one source of several rows at most: a VALUES goes first only when no other VALUES of the
+    /// run stands before that part, it narrows that part (`leads`), and no triple pattern of the run has a constant
+    /// subject or object; one VALUES at most goes first. The rows of two VALUES joined before any pattern would
+    /// multiply. A constant reads little where it is: a VALUES joined first would bind a term that the order of the
+    /// patterns (`cost`) weighs the same, and could take a pattern of many matches first.
     static fn run_ordered(run: Array<SpPattern>, into: Array<SpPattern>, limits: SpLimits) {
-        // the first part read after the VALUES: the first that runs no word search, else the first word search
-        var reader: SpPattern? = null;
+        // the first part read after the VALUES: the first that runs no word search, else the first word search, which
+        // every other part of the run comes before
+        var reader = -1;
         var anchored = false;
         for (var i = 0; i < run.size(); i++) {
             limits.work(1);
-            var part = run[i];
-            var s = SpEngine::shape(part, limits);
+            var s = SpEngine::shape(run[i], limits);
             anchored = anchored || s.anchored;
-            if (part.kind != "values" && (reader == null || (SpEngine::shape(reader!!, limits).words && !s.words))) {
-                reader = part;
+            if (run[i].kind != "values" && (reader < 0 || (SpEngine::shape(run[reader], limits).words && !s.words))) {
+                reader = i;
             }
         }
-        var narrowing = Map<String, bool> {};
-        if (reader != null && !anchored) {
-            SpEngine::names_into(SpEngine::shape(reader!!, limits).narrowing, narrowing, limits);
+        // a VALUES stands before the first part read: written before it, or anywhere before a word search, read last
+        var searched = reader >= 0 && SpEngine::shape(run[reader], limits).words;
+        var before = false;
+        for (var i = 0; i < run.size(); i++) {
+            limits.work(1);
+            before = before || (run[i].kind == "values" && (i < reader || searched));
         }
-        var product = 1;
+        var narrowing = Map<String, bool> {};
+        if (reader >= 0 && !anchored && !before) {
+            SpEngine::names_into(SpEngine::shape(run[reader], limits).narrowing, narrowing, limits);
+        }
+        var moved = false;
         var middle = Array<SpPattern> {};
         var last = Array<SpPattern> {};
         for (var i = 0; i < run.size(); i++) {
             limits.work(1);
             var part = run[i];
-            if (part.kind == "values" && product * part.rows!!.size() <= SpEngine::VALUES_FIRST_MAX && SpEngine::leads(part, narrowing, limits)) {
+            if (!moved && part.kind == "values" && SpEngine::leads(part, narrowing, limits)) {
                 into.add(part);
-                product = product * part.rows!!.size();
+                moved = true;
             } else if (SpEngine::shape(part, limits).words) {
                 last.add(part);
             } else {
