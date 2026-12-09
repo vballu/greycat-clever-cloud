@@ -1,6 +1,7 @@
 // The queries of the free SPARQL tools that the engine of version 1.1.0 refuses on a large graph, as these tools
 // send them (Sparklis at commit 8a2f573, Zazuko Graph Explorer 2.1.0, Reactodia 0.35.2), and the answers wanted
-// once the engine passes what is already bound to the parts of a query and cuts its reading at the LIMIT.
+// once the engine passes what is already bound to the parts of a query. The shapes cut at the LIMIT come with the
+// fix that cuts them.
 //
 // THESE TESTS FAIL ON 1.1.0, on purpose: each one asserts the answer of its query under a step of a few solutions,
 // which 1.1.0 refuses ("limit exceeded"). The fixes of the engine turn them green. The texts of the queries, for a
@@ -240,96 +241,5 @@ fn test_images_of_a_few_elements_are_read_for_them_alone() {
         Assert::equals(shapes_error(small), "none");
         Assert::equals(small, whole);
     }
-    drop_graph("<e:shapes>");
-}
-
-@test
-fn test_neighbours_of_a_hub_read_as_far_as_the_limit() {
-    // The neighbours of a resource, every link type, both directions (Graph Explorer 2.1.0 createFilterQuery,
-    // Reactodia 0.35.2 lookupQuery): a subquery with DISTINCT and LIMIT 100 over a UNION whose branches have a BIND and
-    // a FILTER. 1.1.0 reads the whole UNION, the 2,000 incoming links of the hub, before it cuts.
-    shapes_graph(2000);
-    var explorer = "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\nPREFIX owl: <http://www.w3.org/2002/07/owl#>\nPREFIX skos: <http://www.w3.org/2004/02/skos/core#>\n\n        SELECT ?inst ?class ?label ?blankType ?link ?direction\n        WHERE {\n            {\n                SELECT DISTINCT ?inst ?link ?direction WHERE {\n                    { <e:hub> ?link ?inst BIND(\"out\" as ?direction)  FILTER(isIri(?inst)) }\nUNION\n{ ?inst ?link <e:hub> BIND(\"in\" as ?direction)  FILTER(isIri(?inst)) }\n                }\n                \n                LIMIT 100 OFFSET 0\n            }\n            OPTIONAL {?inst rdf:type ?foundClass}\n                BIND (coalesce(?foundClass, owl:Thing) as ?class)\n                OPTIONAL {?inst rdfs:label|skos:prefLabel ?label}\n        } ";
-    var reactodia = "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\nPREFIX owl: <http://www.w3.org/2002/07/owl#>\nPREFIX skos: <http://www.w3.org/2004/02/skos/core#>\nSELECT ?inst ?class ?label ?link ?direction WHERE {\n    \n    {\n        SELECT DISTINCT ?inst ?link ?direction WHERE {\n            \n            { <e:hub> ?link ?inst BIND(\"out\" as ?direction)  FILTER(isIri(?inst)) }\nUNION\n{ ?inst ?link <e:hub> BIND(\"in\" as ?direction)  FILTER(isIri(?inst)) }\n            \n            \n        }  LIMIT 100\n    }\n    \n    \n        OPTIONAL {?inst rdf:type ?foundClass}\n        BIND (coalesce(?foundClass, owl:Thing) as ?class)\n        OPTIONAL {\n            ?inst rdfs:label|skos:prefLabel ?label\n            FILTER(!isLiteral(?label) || lang(?label) = \"\" || lang(?label) = \"fr\" || lang(?label) = \"en\")\n        }\n    \n} ";
-    // a subquery that only matches, as the demo sends it: answered under the ceiling
-    var cut = "SELECT ?inst ?link WHERE { { SELECT ?inst ?link WHERE { ?inst ?link <e:hub> } LIMIT 100 } OPTIONAL { ?inst a ?class } }";
-    Assert::equals(shapes_error(shapes_answer(cut, shapes_limits(400))), "none");
-    for (_, query in [explorer, reactodia]) {
-        var whole = shapes_answer(query, shapes_limits(0));
-        Assert::equals(shapes_error(whole), "none");
-        // 100 distinct (resource, link, direction): the three resources the hub links to may also link to it
-        Assert::equals(shapes_distinct(whole, "direction"), ["in", "out"]);
-        Assert::isTrue(shapes_distinct(whole, "inst").size() >= 97);
-        var small = shapes_answer(query, shapes_limits(400));
-        Assert::equals(shapes_error(small), "none");
-        Assert::equals(small, whole);
-    }
-    drop_graph("<e:shapes>");
-}
-
-@test
-fn test_instances_of_a_class_read_as_far_as_the_limit() {
-    // The instances of a class, without a search text (Graph Explorer 2.1.0 and Reactodia 0.35.2, filterTypePattern of
-    // their OWL and RDFS settings): DISTINCT and LIMIT 100 in a subquery. 1.1.0 reads every type triple first.
-    shapes_graph(2000);
-    var query = "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\nPREFIX owl: <http://www.w3.org/2002/07/owl#>\nPREFIX skos: <http://www.w3.org/2004/02/skos/core#>\nSELECT ?inst ?class ?label WHERE {\n    {\n        SELECT DISTINCT ?inst WHERE {\n            ?inst a ?instType. ?instType rdfs:subClassOf* <e:T0> .\n        }  LIMIT 100\n    }\n        OPTIONAL {?inst rdf:type ?foundClass}\n        BIND (coalesce(?foundClass, owl:Thing) as ?class)\n        OPTIONAL {\n            ?inst rdfs:label|skos:prefLabel ?label\n            FILTER(!isLiteral(?label) || lang(?label) = \"\" || lang(?label) = \"fr\" || lang(?label) = \"en\")\n        }\n}";
-    var whole = shapes_answer(query, shapes_limits(0));
-    Assert::equals(shapes_error(whole), "none");
-    Assert::equals(shapes_distinct(whole, "inst").size(), 100);
-    Assert::equals(shapes_distinct(whole, "class"), ["e:T0"]);
-    // a subquery that only matches the class, as the demo sends it: answered under the ceiling
-    var cut = "SELECT ?inst ?label WHERE { { SELECT ?inst WHERE { ?inst a <e:T0> } LIMIT 100 } OPTIONAL { ?inst <http://www.w3.org/2000/01/rdf-schema#label> ?label } }";
-    Assert::equals(shapes_error(shapes_answer(cut, shapes_limits(400))), "none");
-    var small = shapes_answer(query, shapes_limits(400));
-    Assert::equals(shapes_error(small), "none");
-    Assert::equals(small, whole);
-    drop_graph("<e:shapes>");
-}
-
-@test
-fn test_one_pattern_with_a_filter_reads_as_far_as_the_limit() {
-    // One triple pattern, a FILTER and a LIMIT: 1.1.0 cuts the reading of a pattern alone at the LIMIT, but not once a
-    // FILTER is added (the incoming links of a resource, kept when they are resources, in the tools above).
-    shapes_graph(2000);
-    var query = "SELECT ?inst WHERE { ?inst <e:near> <e:hub> FILTER(isIRI(?inst)) } LIMIT 5";
-    var whole = shapes_answer(query, shapes_limits(0));
-    Assert::equals(shapes_error(whole), "none");
-    Assert::equals(shapes_values(whole, "inst").size(), 5);
-    Assert::equals(shapes_error(shapes_answer("SELECT ?inst WHERE { ?inst <e:near> <e:hub> } LIMIT 5", shapes_limits(20))), "none");
-    var small = shapes_answer(query, shapes_limits(20));
-    Assert::equals(shapes_error(small), "none");
-    Assert::equals(small, whole);
-    drop_graph("<e:shapes>");
-}
-
-@test
-fn test_distinct_values_under_a_limit_read_as_far_as_the_limit() {
-    // DISTINCT and LIMIT over one pattern with many distinct values: 50 tags spread over 2,000 resources. 1.1.0 reads
-    // every tag link before it removes the duplicates.
-    shapes_graph(2000);
-    var query = "SELECT DISTINCT ?t WHERE { ?s <e:tag> ?t } LIMIT 5";
-    var whole = shapes_answer(query, shapes_limits(0));
-    Assert::equals(shapes_error(whole), "none");
-    Assert::equals(shapes_distinct(whole, "t").size(), 5);
-    Assert::equals(shapes_error(shapes_answer("SELECT ?t WHERE { ?s <e:tag> ?t } LIMIT 5", shapes_limits(20))), "none");
-    var small = shapes_answer(query, shapes_limits(20));
-    Assert::equals(shapes_error(small), "none");
-    Assert::equals(small, whole);
-    drop_graph("<e:shapes>");
-}
-
-@test
-fn test_the_few_types_of_a_graph_are_found_without_reading_every_type_triple() {
-    // `SELECT DISTINCT ?t WHERE { ?s a ?t } LIMIT 5`, the first query of many tools on an unknown endpoint: three types
-    // over 2,000 resources, fewer than the LIMIT, so a reading cut at the LIMIT still reads every type triple. Only
-    // the distinct objects of a property, kept apart, answer it under a small ceiling.
-    shapes_graph(2000);
-    var query = "SELECT DISTINCT ?t WHERE { ?s a ?t } LIMIT 5";
-    var whole = shapes_answer(query, shapes_limits(0));
-    Assert::equals(shapes_error(whole), "none");
-    Assert::equals(shapes_values(whole, "t"), ["e:T0", "e:T1", "e:T2"]);
-    var small = shapes_answer(query, shapes_limits(20));
-    Assert::equals(shapes_error(small), "none");
-    Assert::equals(small, whole);
     drop_graph("<e:shapes>");
 }
