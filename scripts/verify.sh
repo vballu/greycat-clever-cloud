@@ -56,9 +56,9 @@
 #                       by default);
 #   VERIFY_TOFU_TIMEOUT_SECONDS     the timeout of a tofu step, in seconds (600 by default).
 # And for everyone:
-#   VERIFY_PROCESSES  the number of processes of the suites run in parallel: tools, integration, launcher and
-#                       the tests of the verification scripts (pytest -n, with pytest-xdist), and the GCL modules of the
-#                       greycat steps (at most 8, see `greycat_processes`). 8 by default;
+#   VERIFY_PROCESSES  the number of processes of the suites run in parallel: tools, tools-store, integration,
+#                       launcher and the tests of the verification scripts (pytest -n, with pytest-xdist), and the GCL
+#                       modules of the greycat steps (at most 8, see `greycat_processes`). 8 by default;
 #                       1 to run everything in series.
 #   VERIFY_BASETEMP_DIR  an existing folder on a disk with room, for the temporary files of the tests of the
 #                       verification scripts (pytest --basetemp): the run makes its own folder inside it, and removes
@@ -316,12 +316,13 @@ spread() {
 }
 INTEGRATION="test_integration_writes.py test_integration_tokens.py test_integration_formats.py test_integration_native_timeout.py"
 # The tools files of the tools-store step, a group of its own: the longest tests that load, cut and reload the store,
-# about half the time of the tools tests, none of which starts the bridge. The tools step runs every other file of the
-# folder, each of these left out by `!FILE`: each file runs in exactly one of the two steps (checked by the coverage
-# step), and a name here that matches no file fails both the tools-store step (pytest: file not found) and the
-# coverage step. Each file stays whole in its step, so that its tests keep sharing the GreyCat of their module. On
-# GreyCat 8.4.666 and a 16-core Linux x86_64 runner, the module-level tests of test_integration_index_reload.py, one
-# unit of about 2 to 4 minutes, set the length of the tools-store step.
+# about half the time of the tools tests. The tools step runs the files of the folder other than INTEGRATION (the
+# integration step, group bridge-stack) and TOOLS_STORE, each of these left out by `!FILE`: each file runs in exactly
+# one step (checked by the coverage step). A name here that matches no file stops the tools-store step (under
+# pytest-xdist, pytest says only that no tests ran, without the name), and the coverage step, group other, names it.
+# Each file stays whole in its step, so that its tests keep sharing the GreyCat of their module. On GreyCat 8.4.666 and
+# a 16-core Linux x86_64 runner, the module-level tests of test_integration_index_reload.py, one unit of about 2 to 4
+# minutes, set the length of the tools-store step.
 TOOLS_STORE="test_integration_concurrent_actions.py test_integration_held_graph.py test_integration_index_reload.py test_integration_structures.py"
 plan() {
   if [ -n "${VERIFY_PLAN:-}" ]; then
@@ -425,11 +426,11 @@ plan() {
   # each test copies the launcher into its tmp_path.
   step default-settings pytest . "$in_parallel" deploy "tests/test_default_settings.py"
   if [ "$level" = full ]; then
-    # The tools tests, in two groups, each on its own machine, without the build step. Some tests of the tools step
-    # start the optimised bridge binary, and are skipped when it is missing (bridge_binary.py): the step builds it
-    # first. After the build step, cargo has nothing left to do. The tests of the tools-store step start no bridge.
+    # The tools tests, in two groups, each on its own machine, without the build step. Tools tests that start the
+    # optimised bridge binary are skipped when it is missing (bridge_binary.py): both steps build it first, so that a
+    # test that starts it, in either step, runs. After the build step, cargo has nothing left to do.
     step tools pytest extensions/sparql/tools "(cd ../bridge && cargo build --release) && $parallel" tools "$tools_rest"
-    step tools-store pytest extensions/sparql/tools "$parallel" tools-store "$TOOLS_STORE"
+    step tools-store pytest extensions/sparql/tools "(cd ../bridge && cargo build --release) && $parallel" tools-store "$TOOLS_STORE"
   fi
 }
 

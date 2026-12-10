@@ -485,7 +485,7 @@ def test_each_job_has_its_timeout():
         assert isinstance(job["timeout-minutes"], int), key
     for key in (("ci.yml", "secrets"), ("leak-scan-schedule.yml", "secrets")):
         assert ALL_JOBS[key]["timeout-minutes"] == 15
-    # a group, about 8 minutes plus the installation on GreyCat 8.4.666 and a 16-core Linux x86_64 runner, fits in its
+    # a group, 2 to 4 minutes with the installation on GreyCat 8.4.666 and a 16-core Linux x86_64 runner, fits in its
     # timeout of 60 minutes
     for job in VERIFICATIONS.values():
         assert job["timeout-minutes"] == 60

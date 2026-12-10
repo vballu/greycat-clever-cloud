@@ -122,8 +122,8 @@ jobs:
     needs: secrets
     if: needs.secrets.result == 'success' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && needs.secrets.outputs.open_pull_request != 'true'))
     runs-on: ${{ vars.CHECKS_RUNNER_TAG }}
-    # On GreyCat 8.4.666 and a 16-core Linux x86_64 runner, a group takes about 8 minutes, plus the installation of the
-    # tools.
+    # On GreyCat 8.4.666 and a 16-core Linux x86_64 runner, a group takes 2 to 4 minutes, the installation of the tools
+    # included.
     timeout-minutes: 60
     steps:
       - name: Check out the commit
@@ -164,7 +164,8 @@ jobs:
           [ -z "${CI_WORK:-}" ] || rm -rf "$CI_WORK"
 
   # The tests of extensions/sparql/tools, at the full tier only, in two groups on two machines: verify-tools-store runs
-  # the longest files that start a test GreyCat (TOOLS_STORE in verify.sh), verify-tools all the others.
+  # the longest files that start a test GreyCat (TOOLS_STORE in verify.sh), verify-tools the files of the folder other
+  # than those and the integration files of verify-bridge-stack (INTEGRATION in verify.sh).
   verify-tools:
     needs: secrets
     if: needs.secrets.result == 'success' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && needs.secrets.outputs.open_pull_request != 'true' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')))

@@ -946,7 +946,7 @@ def test_the_groups_cover_every_step_of_the_tier_once(level):
 
 def test_the_groups_of_the_two_tiers():
     """At the quick tier, only four groups have steps; each group that starts the optimised bridge builds it first:
-    the bridge group in its build step, the bridge-stack and tools groups in their first step."""
+    the bridge group in its build step, the bridge-stack, tools and tools-store groups in their first step."""
     quick = {line.split()[0]: line.split()[1:] for line in listed("quick", "--groups")}
     full = {line.split()[0]: line.split()[1:] for line in listed("full", "--groups")}
     assert list(quick) == ["greycat", "bridge", "deploy", "other"]
@@ -960,7 +960,7 @@ def test_the_groups_of_the_two_tiers():
     assert full["bridge-stack"][0] == "integration"
     assert full["bridge-stack"][1:] == [line.split()[0] for line in listed("full", "--list") if line.startswith("conformance-")
                                         and "run_local.sh" in line]
-    for group, step in (("tools", "tools"), ("bridge-stack", "integration")):
+    for group, step in (("tools", "tools"), ("tools-store", "tools-store"), ("bridge-stack", "integration")):
         line = [line for line in listed("full", "--group", group, "--list") if line.split()[0] == step][0]
         assert "(cd ../bridge && cargo build --release) && " in line, line
 
