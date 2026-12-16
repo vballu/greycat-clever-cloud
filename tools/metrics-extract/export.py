@@ -33,6 +33,7 @@ import fcntl
 import gzip
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -461,7 +462,8 @@ def ensure_bucket(s3, bucket):
         try:
             s3.create_bucket(Bucket=bucket)
         except Exception as e:
-            if getattr(e, "response", {}).get("Error", {}).get("Code") != "BucketAlreadyOwnedByYou":
+            # a network error of botocore holds response = None
+            if ((getattr(e, "response", None) or {}).get("Error") or {}).get("Code") != "BucketAlreadyOwnedByYou":
                 raise
 
 
@@ -574,17 +576,25 @@ def exec_with_timeout(script: str, limit: int = None) -> str:
 USAGE = "Usage: export.py [--complement [--prefix P]] CELLAR_ADDON BUCKET HOURS END_EPOCH_S [ORG...]"
 
 
-if __name__ == "__main__":
-    args = sys.argv[1:]
+def parse_args(args: list) -> tuple:
+    """(complement, root, CELLAR_ADDON, BUCKET, HOURS, END_EPOCH_S, ORG list); exits on the usage otherwise.
+    --prefix alone would save the main plan of the scope limited to its classes, which later runs would resume."""
     complement = args[:1] == ["--complement"]
     args = args[complement:]
     root = ""
     if args[:1] == ["--prefix"]:
+        if not complement or len(args) < 2:
+            sys.exit(USAGE)
         root, args = args[1], args[2:]
-    if len(args) < 4 or not (args[2].isdigit() and args[3].isdigit()):
+    if len(args) < 4 or not all(re.fullmatch(r"[0-9]+", a) for a in args[2:4]):
         # without its arguments, or with badly written numbers, the script would exit on a traceback
         sys.exit(USAGE)
     addon, bucket, hours, end_s, *orgs = args
+    return complement, root, addon, bucket, int(hours), int(end_s), orgs
+
+
+if __name__ == "__main__":
+    complement, root, addon, bucket, hours, end_s, orgs = parse_args(sys.argv[1:])
     names, _, apps, rates = inventory.load_config_or_exit()
-    sys.exit(main(addon, bucket, int(hours), int(end_s), list(inventory.chosen(names, orgs)), names, complement, root,
-                  apps, rates))
+    sys.exit(main(addon, bucket, hours, end_s, list(inventory.chosen(names, orgs)), names, complement, root, apps,
+                  rates))

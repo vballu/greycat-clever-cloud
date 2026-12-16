@@ -1,6 +1,7 @@
 import csv
 import gzip
 import json
+import os
 import re
 import urllib.error
 
@@ -201,6 +202,57 @@ def test_a_bucket_created_meanwhile_by_another_extraction_is_no_failure():
     export.ensure_bucket(Raced("BucketAlreadyOwnedByYou"), "metrics")
     with pytest.raises(Exception, match="BucketAlreadyExists"):  # the name belongs to someone else
         export.ensure_bucket(Raced("BucketAlreadyExists"), "metrics")
+
+    class TimedOut(Cellar):
+        def create_bucket(self, Bucket):
+            e = TimeoutError("read timed out")
+            e.response = None  # as the network errors of botocore
+            raise e
+
+    with pytest.raises(TimeoutError, match="read timed out"):
+        export.ensure_bucket(TimedOut(), "metrics")
+
+
+def test_the_journal_header_is_checked_under_the_lock(tmp_path, monkeypatch):
+    """The size alone does not order two extractions: the check runs while this one holds the lock."""
+    import fcntl
+    journal = tmp_path / "journal.csv"
+    real_fstat = os.fstat
+    held = []
+
+    def fstat(fd):
+        with open(journal, "a") as other:
+            try:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(other, fcntl.LOCK_UN)
+            except BlockingIOError:
+                held.append(True)
+        return real_fstat(fd)
+
+    monkeypatch.setattr(export.os, "fstat", fstat)
+    with open(journal, "a", newline="") as jf:
+        export.write_header_once(jf, csv.DictWriter(jf, export.JOURNAL_FIELDS))
+    assert held == [True]
+
+
+@pytest.mark.parametrize("argv", [
+    ["--prefix", "p", "cellar_0", "b", "24", "1700000000"],  # without --complement: it would cut the main plan
+    ["--complement", "--prefix"],
+    ["cellar_0", "b", "24"],
+    ["cellar_0", "b", "a day", "1700000000"],
+    ["cellar_0", "b", "\u00b2", "1700000000"],  # a digit for str.isdigit, not for int
+])
+def test_wrong_arguments_exit_on_the_usage(argv):
+    with pytest.raises(SystemExit) as e:
+        export.parse_args(argv)
+    assert e.value.code == export.USAGE
+
+
+def test_arguments_are_read():
+    assert export.parse_args(["--complement", "--prefix", "p", "cellar_0", "b", "24", "1700000000", "orga_a"]) == (
+        True, "p", "cellar_0", "b", 24, 1700000000, ["orga_a"])
+    assert export.parse_args(["cellar_0", "b", "24", "1700000000"]) == (
+        False, "", "cellar_0", "b", 24, 1700000000, [])
 
 
 def test_series_without_app_id_get_their_own_request():

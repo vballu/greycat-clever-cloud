@@ -44,7 +44,7 @@ Tests fail fast: each suite stops at its first failure, each test has a timeout,
 - The full tier passed on the last commit, with no skipped job.
 - The documents say exactly what the code does.
 - A new or changed setting is in [settings.md](extensions/sparql/docs/settings.md), with its default from the code.
-- A change users can see has its line in [versions.md](extensions/sparql/docs/versions.md).
+- A change users can see has its line in [versions.md](extensions/sparql/docs/versions.md). The changes of `tools/`, outside the product, have none.
 - A change to a security rule that touches the platform (network filters, proxy addresses, accounts) has run on a real deployment, checked as in [Verifying a deployment](docs/verification.md#verifying-a-deployment).
 
 ## Writing documentation

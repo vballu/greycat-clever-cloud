@@ -16,6 +16,7 @@ List them in `organisations.toml` beside the scripts (copy `organisations.exampl
 ## Extract
 
 ```bash
+cd tools/metrics-extract
 END=$(( $(date +%s) / 3600 * 3600 ))
 uv run --with boto3==1.44.9 python3 export.py cellar_00000000-0000-0000-0000-000000000000 metrics-export 24 "$END"
 ```
@@ -30,9 +31,9 @@ Then [prepare and load](../../examples/metrics/README.md#extract-prepare-load) w
 | `active.py CSV_FILE` | Counts series active in the last day. |
 | `export.py [--complement [--prefix P]] CELLAR_ADDON BUCKET HOURS END_EPOCH_S [ORG...]` | Exports `HOURS` hours of points to the bucket. `--complement` fetches what a first run missed; `--prefix P` limits it to the classes that start with `P`. |
 
-Write `OUT_DIR` and `CSV_FILE` under `work/` or outside the repository: a file left in the checkout stops every `tofu plan` of the examples, which want a clean checkout.
+Write `OUT_DIR` and `CSV_FILE` under `work/` at the root of the repository (`../../work/` from here) or outside the repository: a file left in the checkout stops every `tofu plan` of the examples, which want a clean checkout.
 
-The Warp 10 endpoint is `WARP10_URL`, the public endpoint of Clever Cloud by default. Several organisations can be extracted at the same time, one `export.py` each with the same `HOURS` and `END`: they share the folder and the journal. The Warp 10 cluster is shared with every customer: a few at a time at most.
+The Warp 10 endpoint is `WARP10_URL`, the public endpoint of Clever Cloud by default. Several organisations can be extracted at the same time, one `export.py` per organisation, each with its `ORG` argument and the same `HOURS` and `END`: they share the folder and the journal. Never run two on the same organisation: they would write the same plan. A run without `ORG` covers every organisation of `organisations.toml`. The Warp 10 cluster is shared with every customer: a few at a time at most.
 
 ## Tests
 
