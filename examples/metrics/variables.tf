@@ -108,7 +108,7 @@ variable "backup_hours" {
 }
 
 variable "loader" {
-  description = "The loader application, off when null (default): it runs a task of loader/ (README.md, \"Extract, prepare, load\"). cellar_id: the Cellar add-on, linked to it. cellar_bucket: the bucket, which also holds the journals of the load (results/<name>/). task: prepare, which turns the raw extraction of extract/export.py under prefix into one line per series under prepare_prefix (PREPARE_PREFIX), or load (default), which loads the prepared objects under prefix. prefix: the folder of the .ndjson.gz objects read (SOURCE_PREFIX). flavor: its instance size. files_per_lot: objects per import (FILES_PER_LOT): fewer, larger imports keep the store small. max_store_gb: the size of the store of GreyCat beyond which the load stops (MAX_STORE_GB), 0 for no limit. Set it back to null once the load is done."
+  description = "The loader application, off when null (default): it runs a task of loader/ (README.md, \"Extract, prepare, load\"). cellar_id: the Cellar add-on, linked to it. cellar_bucket: the bucket, which also holds the journals of the load (results/<name>/). task: prepare, which turns the raw extraction (such as that of tools/metrics-extract) under prefix into one line per series under prepare_prefix (PREPARE_PREFIX), or load (default), which loads the prepared objects under prefix. prefix: the folder of the .ndjson.gz objects read (SOURCE_PREFIX). flavor: its instance size. files_per_lot: objects per import (FILES_PER_LOT): fewer, larger imports keep the store small. max_store_gb: the size of the store of GreyCat beyond which the load stops (MAX_STORE_GB), 0 for no limit. Set it back to null once the load is done."
   type = object({
     cellar_id      = string
     cellar_bucket  = string

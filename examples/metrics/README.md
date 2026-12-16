@@ -48,16 +48,8 @@ Write no file in this folder: a stray file stops every later plan.
 
 A real dataset goes in three steps:
 
-1. **Extract** on your workstation. List your organisations in `extract/organisations.toml` (copy `extract/organisations.example.toml`), then:
-
-   ```bash
-   END=$(( $(date +%s) / 3600 * 3600 ))
-   uv run --with boto3==1.44.9 python3 extract/export.py cellar_00000000-0000-0000-0000-000000000000 metrics-export 24 "$END"
-   ```
-
-   It writes `raw-metrics/24h-<END>/<scope>/` in the bucket. Run it again after a failure: only failed requests rerun.
-   An organisation of short-lived applications (jobs, trials) holds far fewer points than one whose applications run all the time: give its average in the table `[points_per_series_hour]` of `organisations.toml`, or the plan holds thousands of nearly empty requests. The template says how to measure it. A plan is resumed only with the rate it was made with: another rate in the file stops the extraction before any request. Extract with another `END` to use it.
-2. **Prepare**: set `loader` with `task = "prepare"`, `prefix = "raw-metrics/24h-<END>/<scope>/"` and `prepare_prefix = "series-metrics/24h-<END>/<scope>/"`, apply, and wait for `preparation done` in `clever logs --app "$(tofu output -raw loader_application)"`.
+1. **Extract**: put the raw series in a folder of the bucket, as files ending in `.ndjson.gz`: one series per line, a JSON object with its class `c`, its labels `l`, its points `v`, each `[time in microseconds, ..., value]`, and optionally its attributes `a`, the Warp 10 JSON form. A series may come back on several lines and files. [tools/metrics-extract](../../tools/metrics-extract/README.md) makes them from the Warp 10 metrics of your Clever Cloud organisations, under `raw-metrics/<hours>h-<END>/<scope>/`, `END` being the end of the window in seconds and `<scope>` the organisation, followed by a digest of its applications when they are listed. It is not part of the example.
+2. **Prepare**: set `loader` with `task = "prepare"`, `prefix` = the folder of step 1 (such as `raw-metrics/24h-<END>/<scope>/`) and `prepare_prefix = "series-metrics/24h-<END>/<scope>/"`, apply, and wait for `preparation done` in `clever logs --app "$(tofu output -raw loader_application)"`.
 3. **Load**: set `loader` with `prefix = "series-metrics/24h-<END>/<scope>/"` (the task defaults to `load`), apply, and wait for `load done`.
 
 ```hcl
@@ -68,7 +60,7 @@ loader = {
 }
 ```
 
-[loader/README.md](loader/README.md) gives the loader's settings and the extraction scripts.
+[loader/README.md](loader/README.md) gives the loader's settings.
 
 **If loading looks stuck:** `call "$TOKEN" metrics::stats '[]'` gives `"loading": true` after a loader stopped mid-load. Call `call "$TOKEN" metrics::end_load '[]'` with the `loader` account, and indexing starts again.
 When done, set `loader = null` and apply: the store keeps the series.
@@ -86,6 +78,6 @@ tofu destroy -var target=linux
 
 ```bash
 greycat test
-python3 -m pytest data extract -n 4 -x --timeout=30
+python3 -m pytest data -n 4 -x --timeout=30
 tofu init -backend=false && tofu test
 ```

@@ -16,7 +16,8 @@
 5. A failed request, or a prefix set aside in the list of the series, is noted without stopping the rest: the
    extraction then ends in failure (code 1). The prefixes set aside are kept beside the plan: a resumed plan still
    says so.
-The raw extraction is then prepared by the loader application (loader/prepare.py, TASK=prepare): one line per series,
+The raw extraction is then prepared by the loader application of the metrics example
+(examples/metrics/loader/prepare.py, TASK=prepare): one line per series,
 its points sorted, without duplicates; the loader loads the prepared folder.
 
 Usage: export.py [--complement [--prefix P]] CELLAR_ADDON BUCKET HOURS END_EPOCH_S [ORG...]
@@ -28,6 +29,7 @@ The Cellar credentials come from `clever addon env CELLAR_ADDON`, never from the
 """
 
 import csv
+import fcntl
 import gzip
 import json
 import os
@@ -354,13 +356,11 @@ def done_requests(journal: Path) -> set:
 def run_requests(token, requests, run, store, journal: Path, tmp: Path, log=print):
     """Runs the requests; store(path, key) uploads the file. Returns (ok, failed)."""
     done = done_requests(journal)
-    new = not journal.exists()
     queue = pending(requests, done)
     ok = failed = waits = 0
     with open(journal, "a", newline="") as jf:
         w = csv.DictWriter(jf, JOURNAL_FIELDS)
-        if new:
-            w.writeheader()
+        write_header_once(jf, w)
         first = True
         while queue:
             r = queue.pop(0)
@@ -372,7 +372,8 @@ def run_requests(token, requests, run, store, journal: Path, tmp: Path, log=prin
             t = time.time()
             try:
                 body = run(fetch_script(token, r))
-                path = tmp / f"{r.ident}.ndjson.gz"
+                # identifiers restart at 000000 for each scope: the scope keeps the files of two extractions apart
+                path = tmp / f"{r.org}-{r.ident}.ndjson.gz"
                 series, points = write_ndjson_gz(body, path)
                 store(path, f"{r.org}/{r.ident}.ndjson.gz")
                 path.unlink()
@@ -399,12 +400,12 @@ def run_requests(token, requests, run, store, journal: Path, tmp: Path, log=prin
     return ok, failed
 
 
-REPOSITORY = Path(__file__).resolve().parents[3]
+REPOSITORY = Path(__file__).resolve().parents[2]
 
 
 def export_dir(env=os.environ):
     """The local folder of the plans and of the journal: EXPORT_DIR, else work/metrics-export of the repository,
-    ignored by git and outside the folder of the example (a file left there would stop every later plan)."""
+    ignored by git."""
     chosen = str(env.get("EXPORT_DIR", "") or "").strip()
     return Path(chosen).expanduser() if chosen else REPOSITORY / "work" / "metrics-export"
 
@@ -441,10 +442,27 @@ def cellar_client(env):
                                       retries={"max_attempts": 10, "mode": "adaptive"}))
 
 
+def write_header_once(jf, w):
+    """Extractions of other organisations may share the journal: the first one alone writes the header. The size
+    comes from the file, under the lock: the offset of a file opened in append mode stays where it was at opening."""
+    fcntl.flock(jf, fcntl.LOCK_EX)
+    try:
+        if os.fstat(jf.fileno()).st_size == 0:
+            w.writeheader()
+            jf.flush()
+    finally:
+        fcntl.flock(jf, fcntl.LOCK_UN)
+
+
 def ensure_bucket(s3, bucket):
-    """Creates the bucket when it does not exist yet, as extensions/sparql/sources/cellar_upload.py does."""
+    """Creates the bucket when it does not exist yet, as extensions/sparql/sources/cellar_upload.py does. Another
+    extraction started at the same time may create it first: that is no failure."""
     if bucket not in {b["Name"] for b in s3.list_buckets().get("Buckets", [])}:
-        s3.create_bucket(Bucket=bucket)
+        try:
+            s3.create_bucket(Bucket=bucket)
+        except Exception as e:
+            if getattr(e, "response", {}).get("Error", {}).get("Code") != "BucketAlreadyOwnedByYou":
+                raise
 
 
 def main(addon, bucket, hours, end_s, orgs, names, complement=False, root="", apps=None, rates=None):

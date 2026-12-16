@@ -1,6 +1,6 @@
 # Agents
 
-This page is for coding agents working on this repository: it gives what the repository is and the rules that hold here. The repository deploys GreyCat on Clever Cloud: two OpenTofu modules (`deploy/linux`, `deploy/cke`), the launcher they share (`deploy/launcher`), the SPARQL extension (`extensions/sparql`) and three examples. [README.md](README.md) gives the layout, [CONTRIBUTING.md](CONTRIBUTING.md) the branches, commits, tests and documentation rules, and [docs/verification.md](docs/verification.md) the test tiers and the continuous integration.
+This page is for coding agents working on this repository: it gives what the repository is and the rules that hold here. The repository deploys GreyCat on Clever Cloud: two OpenTofu modules (`deploy/linux`, `deploy/cke`), the launcher they share (`deploy/launcher`), the SPARQL extension (`extensions/sparql`) and three examples. `tools/metrics-extract` is an operator tool outside the product: it extracts Warp 10 metrics for the metrics example, its changes have no line in versions.md, and the step `metrics-extract` tests it. [README.md](README.md) gives the layout, [CONTRIBUTING.md](CONTRIBUTING.md) the branches, commits, tests and documentation rules, and [docs/verification.md](docs/verification.md) the test tiers and the continuous integration.
 
 ## Commands
 
@@ -14,7 +14,7 @@ The full tier runs on the continuous integration. On a workstation, run the step
 
 ## Rules of this repository
 
-- The repository holds the product only: code, examples, tests, documentation, continuous integration, the tools given to operators. Throwaway work goes in `.scratch/`, which git ignores.
+- The repository holds the product (code, examples, tests, documentation, continuous integration, the tools of the extension) and, in `tools/`, operator tools outside the product. Throwaway work goes in `.scratch/`, which git ignores.
 - A new test file joins exactly one step of `scripts/verify.sh`. A `pytest.mark.timeout` states its reason on its line or the line above.
 - GreyCat programs follow the GreyCat rules of [CONTRIBUTING.md](CONTRIBUTING.md#greycat-programs).
 - A change users can see has its line in [versions.md](extensions/sparql/docs/versions.md).

@@ -14,14 +14,6 @@ For anyone who runs or changes the loader of the metrics example. `loader.tf` cr
 | `MAX_STORE_GB` | 0 | Store size that stops the load. 0: no limit. |
 | `TASK_CLASS`, `READY_WAIT_SECONDS`, `WORK_DIR` | `large`, 1800, `work` | Worker class, wait for GreyCat, local folder. |
 
-## Extraction scripts
-
-| Script | What it does |
-|---|---|
-| `extract/inventory.py OUT_DIR [ORG...]` | Counts series by class. |
-| `extract/active.py CSV_FILE` | Counts series active in the last day. |
-| `extract/export.py [--complement] CELLAR_ADDON BUCKET HOURS END_EPOCH_S [ORG...]` | Exports `HOURS` hours of points to the bucket. `--complement` fetches what a first run missed. |
-
 ## Tests
 
 ```bash

@@ -387,8 +387,8 @@ jobs:
         run: |
           [ -z "${CI_WORK:-}" ] || rm -rf "$CI_WORK"
 
-  # The OpenTofu modules and the examples: the tests of their scripts and `tofu test`, with simulated providers. Nothing
-  # reaches Clever Cloud.
+  # The OpenTofu modules and the examples: the tests of their scripts and `tofu test`, with simulated providers; and the
+  # tests of tools/metrics-extract. Nothing reaches Clever Cloud.
   verify-deploy:
     needs: secrets
     if: needs.secrets.result == 'success' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && needs.secrets.outputs.open_pull_request != 'true'))

@@ -1,7 +1,7 @@
 """Prepares the raw extraction of the metrics for a load series by series.
 
 Input: SOURCE_PREFIX of the Cellar, required (one Warp 10 series per line, the same series coming back on several lines
-and several files, with duplicate points): the raw extraction of extract/export.py, raw-metrics/<hours>h-<end>/.
+and several files, with duplicate points), such as the raw extraction of tools/metrics-extract, raw-metrics/<hours>h-<end>/.
 Output: PREPARE_PREFIX, required (such as series-metrics/<hours>h-<end>/), where each series holds on a single line,
 with all its points sorted by time, without duplicates and without empty value or NaN.
 The series are spread over PARTS files by their key, and sorted by key in each file.

@@ -221,10 +221,11 @@ ALLOWED_PUBLIC_IPS = {
 EXCLUDED_FILES = {
     "tests/test_guard.py": "the guard test writes the patterns it looks for",
 }
-# The folders of the OpenTofu modules and of the examples, which deploy to Clever Cloud: they name the domains of the
-# platform (cleverapps.io, the Network Group names in cc-ng.cloud, the hosts of its add-ons), a convention of the
-# platform rather than a value of an installation. The extension, its engine, its bridge and its tools never do.
-PLATFORM_FOLDERS = ("deploy/", "extensions/sparql/deploy/", "examples/")
+# The folders of the OpenTofu modules and of the examples, which deploy to Clever Cloud, and the metrics extraction,
+# which reads the public Warp 10 endpoint of the platform: they name the domains of the platform (cleverapps.io, the
+# Network Group names in cc-ng.cloud, the hosts of its services), a convention of the platform rather than a value of
+# an installation. The extension, its engine, its bridge and its tools never do.
+PLATFORM_FOLDERS = ("deploy/", "extensions/sparql/deploy/", "examples/", "tools/metrics-extract/")
 
 # Precise exceptions: (file, pattern, text found) and their reason.
 EXCEPTIONS = {

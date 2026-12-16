@@ -9,7 +9,7 @@
 #           project of the conformance suite), tests of the verification scripts, the launcher, the bridge, the GCL
 #           tests of each program (the triple store, examples/hello, examples/metrics), the server tests of the triple
 #           store, and the OpenTofu modules and examples (deploy/linux, deploy/cke, extensions/sparql/deploy,
-#           examples/*): their Python tests and `tofu test`.
+#           examples/*): their Python tests and `tofu test`, and the tests of tools/metrics-extract.
 #   full  : everything. The quick suites, plus the whole tools suite, the integration tests,
 #           extensions/sparql/sources, the bridge in Python, the tests of the conformance suite, the smoke test against
 #           a local stack, the local walkthrough of extensions/sparql/docs/deployment.md run as written, and the W3C
@@ -399,7 +399,7 @@ plan() {
   step launcher pytest deploy/launcher "$in_parallel" other "tests/"
   step server pytest extensions/sparql/server "uv run --with $PYTEST --with $TIMEOUT pytest $PYTEST_OPTIONS" other "tests/"
   # The OpenTofu modules and the examples: the tests of their scripts, then `tofu test` with simulated providers, in
-  # each root module that has tests. Nothing reaches Clever Cloud.
+  # each root module that has tests; then the tests of tools/metrics-extract. Nothing reaches Clever Cloud.
   step linux pytest deploy/linux "$in_parallel" deploy "tests/"
   step linux-tofu tofu deploy/linux "$TOFU_TESTS" deploy "tests/*.tftest.hcl"
   step linux-standalone-tofu tofu deploy/linux/standalone "$TOFU_TESTS" deploy "tests/*.tftest.hcl"
@@ -410,7 +410,7 @@ plan() {
   step sparql-deploy-tofu tofu extensions/sparql/deploy "$TOFU_TESTS" deploy "tests/*.tftest.hcl"
   step hello-tofu tofu examples/hello "$TOFU_TESTS" deploy "tests/*.tftest.hcl"
   step metrics-data pytest examples/metrics/data "$in_parallel" deploy "./"
-  step metrics-extract pytest examples/metrics/extract "$in_parallel" deploy "./"
+  step metrics-extract pytest tools/metrics-extract "$in_parallel" deploy "./"
   # The loader application of the metrics example takes boto3 from its uv.lock, as it does on the platform.
   step metrics-loader pytest examples/metrics/loader "uv run --locked --with $PYTEST --with $XDIST --with $TIMEOUT pytest $PYTEST_OPTIONS $(spread load)" deploy "tests/"
   step metrics-tofu tofu examples/metrics "$TOFU_TESTS" deploy "tests/*.tftest.hcl"

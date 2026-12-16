@@ -160,6 +160,49 @@ def test_a_plan_made_with_another_rate_stops_the_extraction_before_any_call(tmp_
     assert not (out / "journal.csv").exists()
 
 
+def test_two_organisations_share_the_folder_and_the_journal(tmp_path):
+    """Two extractions run at the same time with the same END: their requests have the same identifiers, their
+    temporary files do not, and the journal holds one header."""
+    seen = []
+
+    def store(path, key):
+        seen.append((path.name, key))
+
+    journal = tmp_path / "journal.csv"
+    for org in ("orga_a", "orga_b"):
+        reqs = [Request(org, ("a",), (), END - HOUR_US, END, 1, "000000")]
+        run_requests("T", reqs, lambda script: json.dumps([[gts("a", "x", 1)]]), store, journal, tmp_path)
+    assert seen == [("orga_a-000000.ndjson.gz", "orga_a/000000.ndjson.gz"),
+                    ("orga_b-000000.ndjson.gz", "orga_b/000000.ndjson.gz")]
+    lines = journal.read_text().splitlines()
+    assert lines[0].startswith("request,") and sum(line.startswith("request,") for line in lines) == 1
+    assert len(lines) == 3
+
+
+def test_a_journal_opened_by_two_extractions_at_once_gets_one_header(tmp_path):
+    journal = tmp_path / "journal.csv"
+    with open(journal, "a", newline="") as first, open(journal, "a", newline="") as second:
+        for jf in (first, second):  # both opened on an empty file, before any header
+            export.write_header_once(jf, csv.DictWriter(jf, export.JOURNAL_FIELDS))
+    assert journal.read_text().count("request,scope") == 1
+
+
+def test_a_bucket_created_meanwhile_by_another_extraction_is_no_failure():
+    class Raced(Cellar):
+        def __init__(self, code):
+            super().__init__()
+            self.code = code
+
+        def create_bucket(self, Bucket):
+            e = Exception(self.code)
+            e.response = {"Error": {"Code": self.code}}
+            raise e
+
+    export.ensure_bucket(Raced("BucketAlreadyOwnedByYou"), "metrics")
+    with pytest.raises(Exception, match="BucketAlreadyExists"):  # the name belongs to someone else
+        export.ensure_bucket(Raced("BucketAlreadyExists"), "metrics")
+
+
 def test_series_without_app_id_get_their_own_request():
     pairs = [["lb", f"a{i}"] for i in range(20)] + [["lb", None]] * 3
     reqs = plan("o", pairs, END - HOUR_US, END, budget=600)
@@ -446,10 +489,10 @@ def test_the_cellar_credentials_are_read_from_the_command_line_tool_only():
     assert asked[0][1]["capture_output"] is True and asked[0][1]["timeout"]
 
 
-def test_export_folder_is_a_setting_with_a_default_outside_the_example(tmp_path):
-    from pathlib import Path
+def test_export_folder_is_a_setting_with_a_default_in_the_repository(tmp_path):
     default = export.export_dir({})
-    assert default == Path(export.__file__).resolve().parents[3] / "work" / "metrics-export"
+    assert default.name == "metrics-export" and default.parent.name == "work"
+    assert (default.parents[1] / "scripts" / "verify.sh").is_file()  # the root of the repository
     assert export.export_dir({"EXPORT_DIR": str(tmp_path)}) == tmp_path
     assert export.export_dir({"EXPORT_DIR": "  "}) == default
 

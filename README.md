@@ -13,6 +13,7 @@ GreyCat is a graph and time-series database. You write a program in GCL, its lan
 | [`examples/hello`](examples/hello/README.md) | A small sensors program. Try it first. |
 | [`examples/metrics`](examples/metrics/README.md) | Time series with synthetic data. |
 | [`examples/sparql`](examples/sparql/README.md) | The SPARQL extension with real datasets. |
+| [`tools/metrics-extract`](tools/metrics-extract/README.md) | Not part of the product: extracts the Warp 10 metrics of Clever Cloud organisations into Cellar, for the loader of `examples/metrics`. |
 
 ## Deploy an example
 
@@ -48,6 +49,7 @@ With `sparql`, the Cellar add-on that holds the datasets stays: you created it, 
 deploy/       launcher/, linux/, cke/ (linux/ and cke/ each have standalone/ to deploy them alone)
 extensions/   sparql/: engine, HTTP bridge, loader, module, docs
 examples/     hello/, metrics/, sparql/
+tools/        metrics-extract/: operator tool, outside the product
 docs/         GreyCat and verification
 scripts/      test driver, git hooks, continuous integration
 ```

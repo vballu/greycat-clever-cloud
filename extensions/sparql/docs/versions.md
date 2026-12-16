@@ -20,8 +20,7 @@ Newest first.
 
 ## Next version
 
-- Added: the metrics extraction (`examples/metrics/extract/export.py`) plans its requests with the points a series holds per hour that the table `[points_per_series_hour]` of `organisations.toml` gives for each organisation, 60 without an entry. An organisation of short-lived applications is extracted in a few requests instead of thousands. A plan is resumed only with the rate it was made with: another rate stops the extraction before any request.
-- Changed: an answer of Warp 10 beyond 256 MiB is cut, and its request split like one that reaches a Warp 10 limit.
+- Changed: the Warp 10 extraction of the metrics example (`examples/metrics/extract/`) moves to `tools/metrics-extract/`, outside the product. Move your `organisations.toml` there.
 
 ## Version 1, 9 December 2026, second release
 

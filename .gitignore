@@ -72,5 +72,5 @@ kubeconfig
 # Sources that a global ignore pattern of a workstation (*token*) would leave out of a commit: always tracked
 !/extensions/sparql/bridge/src/tokens.rs
 !/extensions/sparql/tools/test_integration_tokens.py
-# The organisations read by examples/metrics/extract, specific to the workstation (template: organisations.example.toml)
-/examples/metrics/extract/organisations.toml
+# The organisations read by tools/metrics-extract, specific to the workstation (template: organisations.example.toml)
+/tools/metrics-extract/organisations.toml

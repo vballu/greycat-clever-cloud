@@ -52,7 +52,7 @@ Each step belongs to one group, defined in `verify.sh` (`CI_GROUPS`). `scripts/v
 | `bridge` | Format, clippy, builds, bridge tests; conformance tests and smoke test at the full tier. | Yes |
 | `bridge-stack` | Bridge integration tests and the six W3C conformance runs. | No |
 | `bridge-debug` | The bridge tests again, in the debug build. | No |
-| `deploy` | The tests of the deployments and examples, Python and OpenTofu. | Yes |
+| `deploy` | The tests of the deployments and examples, Python and OpenTofu, and of `tools/metrics-extract`. | Yes |
 | `other` | `coverage`, `guard`, `links`, `verify-scripts`, the launcher and server scripts; `sources` at the full tier. | Yes |
 
 A group runs whole. The tier passes only when every group passes. A W3C conformance result that differs from the number expected in `verify.sh`, in either direction, is a failure.
