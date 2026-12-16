@@ -19,7 +19,8 @@ def no_pause(monkeypatch):
 # --- Local file of the organisations ----------------------------------------
 
 def test_example_config_is_read():
-    orgs, skip, apps = load_config(EXAMPLE_PATH)
+    orgs, skip, apps, rates = load_config(EXAMPLE_PATH)
+    assert rates and set(rates) <= set(orgs) and all(v > 0 for v in rates.values())
     assert orgs
     assert all(o.startswith(("orga_00000000-", "user_00000000-")) for o in orgs)
     assert all(set(o.split("_", 1)[1]) <= set("0123456789-") for o in orgs)  # fake identifiers
@@ -46,6 +47,15 @@ def test_missing_config_says_where_and_how(tmp_path):
     "[organisations]\n'orga_0000' = 'Name'\n[applications]\n'orga_0000' = []\n",  # empty list
     "[organisations]\n'orga_0000' = 'Name'\n[applications]\n'orga_0000' = ['nothing']\n",  # not an application
     "[organisations]\n'orga_0000' = 'Name'\n[applications]\n'orga_1111' = ['app_1']\n",  # unknown organisation
+    "[organisations]\n'orga_0000' = 'Name'\n[points_per_series_hour]\n'orga_0000' = 0\n",  # not above 0
+    "[organisations]\n'orga_0000' = 'Name'\n[points_per_series_hour]\n'orga_0000' = '5'\n",  # not a number
+    "[organisations]\n'orga_0000' = 'Name'\n[points_per_series_hour]\n'orga_0000' = true\n",  # not a number
+    "[organisations]\n'orga_0000' = 'Name'\n[points_per_series_hour]\n'orga_0000' = inf\n",  # not finite
+    "[organisations]\n'orga_0000' = 'Name'\n[points_per_series_hour]\n'orga_0000' = nan\n",  # not a number
+    "points_per_series_hour = 5\n[organisations]\n'orga_0000' = 'Name'\n",  # not a table
+    "[organisations]\n'orga_0000' = 'Name'\n[points_per_series_hour]\n'orga_0000' = 3601\n",  # beyond one a second
+    "[organisations]\n'orga_0000' = 'Name'\n[points_per_series_hour]\n'orga_0000' = 1" + "0" * 400 + "\n",  # huge
+    "[organisations]\n'orga_0000' = 'Name'\n[points_per_series_hour]\n'orga_1111' = 5\n",  # unknown organisation
 ])
 def test_malformed_config_is_refused(tmp_path, text):
     path = tmp_path / "organisations.toml"
@@ -65,8 +75,9 @@ def test_an_organisation_without_a_list_is_read_whole(tmp_path):
     path = tmp_path / "organisations.toml"
     path.write_text("[organisations]\n'orga_0000' = 'A'\n'orga_1111' = 'B'\n"
                     "[applications]\n'orga_1111' = ['app_2', 'app_1', 'app_2']\n")
-    _, _, apps = load_config(path)
+    _, _, apps, rates = load_config(path)
     assert apps == {"orga_1111": ["app_1", "app_2"]}
+    assert rates == {}
 
 
 def test_the_scope_key_names_the_organisation_and_its_list():

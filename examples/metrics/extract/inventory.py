@@ -10,7 +10,8 @@ Usage: inventory.py OUT_DIR [ORG...]
 
 The organisations come from the local file organisations.toml, beside this script, never versioned. Template:
 organisations.example.toml. An organisation is read whole, or only the applications that its entry of the table
-[applications] lists.
+[applications] lists. The table [points_per_series_hour] gives, by organisation, the points a series holds per hour
+on average over the window, which export.py plans its requests with.
 The Warp 10 endpoint is WARP10_URL, the https address of its API (/api/v0), the public endpoint of Clever Cloud by
 default; the scripts add /exec to it.
 """
@@ -53,10 +54,12 @@ def warp10_exec(env=os.environ) -> str:
 
 
 def load_config(path: Path = CONFIG_PATH) -> tuple:
-    """Organisations to read, prefixes to ignore and applications to keep, read in the local file.
+    """Organisations to read, prefixes to ignore, applications to keep and points per series and hour, read in the
+    local file.
 
-    Returns ({id: name}, {id: {prefix: reason}}, {id: [application, ...]}): an organisation without an entry in the
-    third is read whole.
+    Returns ({id: name}, {id: {prefix: reason}}, {id: [application, ...]}, {id: points per series and hour}): an
+    organisation without an entry in the third is read whole, one without an entry in the fourth is planned with the
+    default of export.py.
     """
     path = Path(path)
     if not path.exists():
@@ -88,7 +91,17 @@ def load_config(path: Path = CONFIG_PATH) -> tuple:
             for org, v in apps.items()):
         raise ConfigError(f"{path}: invalid table [applications] (expected: \"orga_...\" = [\"app_...\", ...], "
                           "for an organisation of [organisations], with at least one application)")
-    return orgs, skip, {org: sorted(set(v)) for org, v in apps.items()}
+    rates = data.get("points_per_series_hour", {})
+    if not isinstance(rates, dict):
+        raise ConfigError(f"{path}: invalid table [points_per_series_hour] (expected: [points_per_series_hour] then "
+                          "\"orga_...\" or \"user_...\" = a number)")
+    for org, v in rates.items():
+        # at most one point a second: beyond, the rate is a mistake
+        if not (org in orgs and isinstance(v, (int, float)) and not isinstance(v, bool) and 0 < v <= 3600):
+            raise ConfigError(f"{path}: invalid entry in [points_per_series_hour]: '{org}' (expected: \"orga_...\" or "
+                              "\"user_...\" = a number above 0 and at most 3600, for an organisation of "
+                              "[organisations])")
+    return orgs, skip, {org: sorted(set(v)) for org, v in apps.items()}, {org: float(v) for org, v in rates.items()}
 
 
 def scope_key(org: str, apps: list = None) -> str:
@@ -446,7 +459,7 @@ def load_config_or_exit() -> tuple:
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         sys.exit("Usage: inventory.py OUT_DIR [ORG...]")
-    orgs, skip, apps = load_config_or_exit()
+    orgs, skip, apps, _ = load_config_or_exit()
     selected = chosen(orgs, sys.argv[2:])
     big = bool(sys.argv[2:])
     sys.exit(main(Path(sys.argv[1]), selected, skip, "_large" if big else "", split_root=big, apps=apps))

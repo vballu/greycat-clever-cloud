@@ -56,6 +56,7 @@ A real dataset goes in three steps:
    ```
 
    It writes `raw-metrics/24h-<END>/<scope>/` in the bucket. Run it again after a failure: only failed requests rerun.
+   An organisation of short-lived applications (jobs, trials) holds far fewer points than one whose applications run all the time: give its average in the table `[points_per_series_hour]` of `organisations.toml`, or the plan holds thousands of nearly empty requests. The template says how to measure it. A plan is resumed only with the rate it was made with: another rate in the file stops the extraction before any request. Extract with another `END` to use it.
 2. **Prepare**: set `loader` with `task = "prepare"`, `prefix = "raw-metrics/24h-<END>/<scope>/"` and `prepare_prefix = "series-metrics/24h-<END>/<scope>/"`, apply, and wait for `preparation done` in `clever logs --app "$(tofu output -raw loader_application)"`.
 3. **Load**: set `loader` with `prefix = "series-metrics/24h-<END>/<scope>/"` (the task defaults to `load`), apply, and wait for `load done`.
 

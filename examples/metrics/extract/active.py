@@ -82,5 +82,5 @@ def main(out: Path, orgs: dict, since: str = "1 d", apps: dict = None) -> int:
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         sys.exit("Usage: active.py CSV_FILE")
-    orgs, _, apps = inventory.load_config_or_exit()
+    orgs, _, apps, _ = inventory.load_config_or_exit()
     sys.exit(main(Path(sys.argv[1]), orgs, apps=apps))

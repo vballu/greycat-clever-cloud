@@ -45,6 +45,121 @@ def test_single_huge_app_is_split_in_time():
     assert all(a[1] == b[0] for a, b in zip(spans, spans[1:]))  # contiguous, without a gap
 
 
+def test_a_low_rate_plans_few_requests_and_keeps_it_on_resumption(tmp_path):
+    pairs = [[f"c{i}", f"app{j}"] for i in range(10) for j in range(1000)]  # short-lived applications
+    start = END - 30 * 24 * HOUR_US
+    assert len(plan("o", pairs, start, END)) > 500  # planned as if each series held 60 points per hour
+    reqs = plan("o", pairs, start, END, per_series_hour=0.01)
+    assert len(reqs) == 1 and reqs[0].apps == () and len(reqs[0].classes) == 10
+    path = tmp_path / "plan.json"
+    export.save_plan(reqs, path)
+    loaded = export.load_plan(path)
+    assert loaded == reqs and loaded[0].points() == 10_000 * 720 * 0.01
+    assert all(p.per_series_hour == 0.01 for p in halve(loaded[0]))
+
+
+def test_a_plan_saved_without_a_rate_loads_with_the_default(tmp_path):
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps([{"org": "o", "classes": ["a"], "apps": [], "start_us": END - HOUR_US,
+                                 "end_us": END, "series": 2, "ident": "000000"}]))
+    assert export.load_plan(path)[0].per_series_hour == export.POINTS_PER_SERIES_HOUR
+
+
+def test_a_low_rate_reaches_the_split_and_complement_requests():
+    pairs = [["big", f"app{i}"] for i in range(40)]
+    start = END - 24 * HOUR_US
+    at_default = plan("o", pairs, start, END, budget=1800)
+    low = plan("o", pairs, start, END, budget=1800, per_series_hour=1)  # 40 series x 24 h = 960 points
+    assert len(low) == 1 < len(at_default)
+    one_app = plan("o", [["lb", "app"]] * 30, start, END, budget=1800, per_series_hour=30)  # 1.5 h for 30 series
+    assert len(one_app) == 16 and all(r.per_series_hour == 30 for r in one_app)
+    assert len(plan("o", [["lb", "app"]] * 30, start, END, budget=1800)) == 32  # 45 min at the default
+    extra = export.complement_plan("o", pairs, [], start, END, per_series_hour=1)
+    assert all(r.per_series_hour == 1 for r in extra) and extra[0].points() == 960
+    # a class split into groups of applications, one of them too large, and series without app_id
+    groups = [["big", f"app{i}"] for i in range(40)] + [["big", "huge"]] * 30 + [["big", None]] * 2
+    split = plan("o", groups, start, END, budget=1800, per_series_hour=30)  # 720 points a series
+    assert {r.apps for r in split} >= {("huge",), ("",), ("app0", "app1")}
+    assert all(r.per_series_hour == 30 for r in split)
+
+
+def test_an_answer_beyond_the_size_limit_is_halved(tmp_path, monkeypatch):
+    import io
+    import urllib.request
+    monkeypatch.delenv("WARP10_URL", raising=False)
+    asked = []
+
+    class Answer(io.BytesIO):
+        def read(self, size=-1):
+            asked.append(size)
+            return super().read(size)
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout: Answer(b"x" * 11))
+    with pytest.raises(inventory.LimitReached):
+        export.exec_with_timeout("script", limit=10)
+    assert export.exec_with_timeout("script", limit=11) == "x" * 11
+    assert asked == [11, 12]  # never the whole answer
+    reqs = [Request("o", ("a", "b"), (), END - HOUR_US, END, 2, "000000")]
+
+    def run(script):
+        if "\\Qa\\E|\\Qb\\E" in script:
+            raise inventory.LimitReached("answer beyond 10 bytes")
+        return json.dumps([[gts("a", "x", 1)]])
+
+    assert run_requests("T", reqs, run, lambda p, k: None, tmp_path / "j.csv", tmp_path) == (2, 0)
+
+
+def test_the_rate_of_the_file_makes_the_plan_and_the_complement(tmp_path, monkeypatch):
+    monkeypatch.setenv("EXPORT_DIR", str(tmp_path))
+    monkeypatch.setattr(export, "cellar_env", lambda addon: {})
+    monkeypatch.setattr(export, "cellar_client", lambda env: Cellar(["b"]))
+    monkeypatch.setattr(inventory, "read_token", lambda org: "FAKETOKEN")
+    found = [[["cpu", "a"]], [["cpu", "a"], ["mem", "a"]]]
+    monkeypatch.setattr(export, "active_pairs", lambda token, run, start_us, root="", apps=None: (found.pop(0), []))
+
+    def requests(token, requests, run, store, journal, tmp):
+        journal.write_text("request\n")
+        return len(requests), 0
+
+    monkeypatch.setattr(export, "run_requests", requests)
+    rates = {"orga_a": 0.5}
+    out = tmp_path / "export_1h_1700000000"
+    for complement in (False, True):
+        assert export.main("addon", "b", 1, 1_700_000_000, ["orga_a"], {"orga_a": "A"},
+                           complement=complement, rates=rates) == 0
+        assert export.main("addon", "b", 1, 1_700_000_000, ["orga_a"], {"orga_a": "A"},
+                           complement=complement, rates=rates) == 0  # resumed with the same rate
+    for name in ("plan_orga_a.json", "plan_complement_orga_a.json"):
+        assert [r.per_series_hour for r in export.load_plan(out / name)] == [0.5]
+
+
+def test_a_plan_made_with_another_rate_stops_the_extraction_before_any_call(tmp_path, monkeypatch, capsys):
+    """Every organisation is checked first: none is extracted, and the message names each one that changed."""
+    monkeypatch.setenv("EXPORT_DIR", str(tmp_path))
+    for name in ("cellar_env", "cellar_client", "run_requests", "active_pairs", "exec_with_timeout"):
+        monkeypatch.setattr(export, name, lambda *a, **k: pytest.fail("called before the check of the rates"))
+    monkeypatch.setattr(inventory, "read_token", lambda org: pytest.fail("token read before the check of the rates"))
+    out = tmp_path / "export_1h_360000"
+    out.mkdir()
+    scope_a = inventory.scope_key("orga_a", ["app_1"])  # an organisation of [applications]: its plan is keyed apart
+    export.save_plan(plan(scope_a, [["a", "app_1"]], END - HOUR_US, END), out / f"plan_{scope_a}.json")
+    export.save_plan(plan("orga_c", [["a", "x"]], END - HOUR_US, END), out / "plan_orga_c.json")
+    export.save_plan(plan("orga_b", [["a", "x"]], END - HOUR_US, END, per_series_hour=2), out / "plan_orga_b.json")
+    export.save_plan(plan("orga_c", [["a", "x"]], END - HOUR_US, END), out / "plan_complement_p_orga_c.json")
+    names = {"orga_a": "A", "orga_b": "B", "orga_c": "C"}
+    assert export.main("cellar_0", "b", 1, 360000, list(names), names, apps={"orga_a": ["app_1"]},
+                       rates={"orga_a": 0.5}) == 1
+    said = capsys.readouterr().out
+    assert "A: the plan" in said and "made with 60 points per series and hour, organisations.toml gives 0.5" in said
+    assert "B: the plan" in said and "made with 2 points per series and hour, the default is 60" in said
+    assert "C: the plan" not in said
+    # a complement plan is checked the same way
+    assert export.main("cellar_0", "b", 1, 360000, ["orga_c"], names, complement=True, root="p",
+                       rates={"orga_c": 3}) == 1
+    assert "plan_complement_p_orga_c.json was made with 60" in capsys.readouterr().out
+    assert not (out / "journal.csv").exists()
+
+
 def test_series_without_app_id_get_their_own_request():
     pairs = [["lb", f"a{i}"] for i in range(20)] + [["lb", None]] * 3
     reqs = plan("o", pairs, END - HOUR_US, END, budget=600)

@@ -2,7 +2,12 @@
 
 1. List of the active series (class, app_id) of each organisation, or of the applications that its entry of
    [applications] lists: FIND, without values.
-2. Grouping in requests of at most BUDGET_POINTS estimated points.
+2. Grouping in requests of at most BUDGET_POINTS estimated points. The estimate counts, for each series, the points
+   per hour that the organisation's entry of [points_per_series_hour] gives, POINTS_PER_SERIES_HOUR without one: a
+   series of a short-lived application holds a few points over the whole window, and a default made for applications
+   that run all the time would plan thousands of nearly empty requests. A plan is resumed only with the rate it was
+   made with: another rate in the file stops the extraction before any request. A request that holds more than
+   planned fails on a Warp 10 limit, a timeout or an answer beyond MAX_RESPONSE_BYTES, and is halved (step 4).
 3. One FETCH request at a time, a pause between two; the result (Warp 10 JSON, one series per line) goes compressed to
    the Cellar, under raw-metrics/<hours>h-<end>/<scope>/, then is removed from the local disk. <scope> is the
    organisation, followed by a digest of its applications when a list is given (inventory.scope_key).
@@ -37,8 +42,12 @@ from inventory import (any_of, child_selectors, class_selector, error_message, e
                        is_limit_error, mask_token)
 
 BUDGET_POINTS = 500_000
-POINTS_PER_SERIES_HOUR = 60  # a series holds 40 to 65 points per hour
+POINTS_PER_SERIES_HOUR = 60  # a series of an application that runs all the time holds 40 to 65 points per hour
 FETCH_TIMEOUT = 120
+# An answer of BUDGET_POINTS points takes about 15 MB. Beyond this size, the request held far more than planned (a rate
+# of [points_per_series_hour] set too low): reading it whole could exhaust the workstation's memory, so it is cut and
+# halved like a Warp 10 limit.
+MAX_RESPONSE_BYTES = 256 * 1024 * 1024
 MAX_CLASSES = 100  # beyond, the regular expression of the classes slows the search down a lot
 HOUR_US = 3_600_000_000
 RAW_ROOT = "raw-metrics"
@@ -53,10 +62,11 @@ class Request:
     end_us: int = 0
     series: int = 0           # estimated active series
     ident: str = field(default="", compare=False)
+    per_series_hour: float = POINTS_PER_SERIES_HOUR  # points a series holds per hour on average over the window
 
     def points(self) -> int:
         hours = (self.end_us - self.start_us) / HOUR_US
-        return int(self.series * hours * POINTS_PER_SERIES_HOUR)
+        return int(self.series * hours * self.per_series_hour)
 
 
 # --- 1. Active series --------------------------------------------------------
@@ -166,10 +176,12 @@ def active_pairs(token: str, run, start_us: int, log=print, root: str = "", apps
 
 # --- 2. Plan of the requests -------------------------------------------------
 
-def plan(org: str, pairs: list, start_us: int, end_us: int, budget: int = BUDGET_POINTS, apps: tuple = ()) -> list:
-    """`apps`: the list of applications read, empty for all: a request for whole classes keeps to it."""
+def plan(org: str, pairs: list, start_us: int, end_us: int, budget: int = BUDGET_POINTS, apps: tuple = (),
+         per_series_hour: float = POINTS_PER_SERIES_HOUR) -> list:
+    """`apps`: the list of applications read, empty for all: a request for whole classes keeps to it.
+    `per_series_hour`: the points a series holds per hour on average over the window."""
     hours = (end_us - start_us) / HOUR_US
-    per_series = hours * POINTS_PER_SERIES_HOUR
+    per_series = hours * per_series_hour
     by_class = {}
     for c, a in pairs:
         by_class.setdefault(c, []).append(a)
@@ -178,13 +190,14 @@ def plan(org: str, pairs: list, start_us: int, end_us: int, budget: int = BUDGET
     def flush():
         nonlocal batch, batch_series
         if batch:
-            requests.append(Request(org, tuple(batch), tuple(apps), start_us, end_us, batch_series))
+            requests.append(Request(org, tuple(batch), tuple(apps), start_us, end_us, batch_series,
+                                    per_series_hour=per_series_hour))
         batch, batch_series = [], 0
 
     for c in sorted(by_class):
         n = len(by_class[c])
         if n * per_series > budget:
-            requests.extend(split_class(org, c, by_class[c], start_us, end_us, budget))
+            requests.extend(split_class(org, c, by_class[c], start_us, end_us, budget, per_series_hour))
             continue
         if (batch_series + n) * per_series > budget or len(batch) >= MAX_CLASSES:
             flush()
@@ -194,29 +207,33 @@ def plan(org: str, pairs: list, start_us: int, end_us: int, budget: int = BUDGET
     return [replace(r, ident=f"{i:06d}") for i, r in enumerate(requests)]
 
 
-def split_class(org, c, apps, start_us, end_us, budget):
+def split_class(org, c, apps, start_us, end_us, budget, per_series_hour=POINTS_PER_SERIES_HOUR):
     """A class that is too large: groups of applications, then shorter windows."""
-    hours = (end_us - start_us) / HOUR_US
+    per_series = (end_us - start_us) / HOUR_US * per_series_hour
     counts = {}
     for a in apps:
         counts[a] = counts.get(a, 0) + 1
+
+    def request(chosen, n):
+        return Request(org, (c,), chosen, start_us, end_us, n, per_series_hour=per_series_hour)
+
     out, group, group_series = [], [], 0
     for a in sorted(counts, key=lambda x: (x is None, x or "")):
         n = counts[a]
         if a is None:  # series without app_id: no selection by label, the whole class
             continue
-        if n * hours * POINTS_PER_SERIES_HOUR > budget:
-            out.extend(split_time(Request(org, (c,), (a,), start_us, end_us, n), budget))
+        if n * per_series > budget:
+            out.extend(split_time(request((a,), n), budget))
             continue
-        if (group_series + n) * hours * POINTS_PER_SERIES_HOUR > budget:
-            out.append(Request(org, (c,), tuple(group), start_us, end_us, group_series))
+        if (group_series + n) * per_series > budget:
+            out.append(request(tuple(group), group_series))
             group, group_series = [], 0
         group.append(a)
         group_series += n
     if group:
-        out.append(Request(org, (c,), tuple(group), start_us, end_us, group_series))
+        out.append(request(tuple(group), group_series))
     if None in counts:
-        out.append(Request(org, (c,), ("",), start_us, end_us, counts[None]))
+        out.append(request(("",), counts[None]))
     return out
 
 
@@ -288,14 +305,16 @@ def covers(r: Request, c: str, app) -> bool:
     return not r.apps or (app or "") in r.apps
 
 
-def complement_plan(org: str, pairs: list, existing: list, start_us: int, end_us: int, apps: tuple = ()) -> list:
+def complement_plan(org: str, pairs: list, existing: list, start_us: int, end_us: int, apps: tuple = (),
+                    per_series_hour: float = POINTS_PER_SERIES_HOUR) -> list:
     """Requests for the pairs (class, app) that no request of the existing plan extracts."""
     index = {}
     for r in existing:
         for c in r.classes:
             index.setdefault(c, []).append(r)
     missing = [[c, a] for c, a in pairs if not any(covers(r, c, a) for r in index.get(c, []))]
-    return [replace(r, ident=f"c{r.ident}") for r in plan(org, missing, start_us, end_us, apps=apps)]
+    return [replace(r, ident=f"c{r.ident}")
+            for r in plan(org, missing, start_us, end_us, apps=apps, per_series_hour=per_series_hour)]
 
 
 def pending(requests: list, done: set) -> list:
@@ -428,16 +447,24 @@ def ensure_bucket(s3, bucket):
         s3.create_bucket(Bucket=bucket)
 
 
-def main(addon, bucket, hours, end_s, orgs, names, complement=False, root="", apps=None):
+def main(addon, bucket, hours, end_s, orgs, names, complement=False, root="", apps=None, rates=None):
     """`orgs`: identifiers to extract; `names`: {identifier: name} of the local file; `apps`: {identifier: list of
-    applications} of its table [applications]. Returns 1 if a request failed or a prefix was set aside, 0 otherwise."""
+    applications} of its table [applications]; `rates`: {identifier: points per series and hour} of its table
+    [points_per_series_hour]. Returns 1 if a request failed or a prefix was set aside, 0 otherwise."""
     apps = apps or {}
+    rates = rates or {}
+    out = export_dir() / f"export_{hours}h_{end_s}"
+    changed = rate_changes(out, orgs, names, apps, rates, complement, root)
+    if changed:
+        # a new plan would reuse identifiers that the journal marks done: points would be missing without a word
+        print(f"FAILED: {'; '.join(changed)}. Extract with another END, or set the rate back; do not delete the "
+              "plan, the journal marks its requests done. Nothing extracted", flush=True)
+        return 1
     s3 = cellar_client(cellar_env(addon))
     ensure_bucket(s3, bucket)
     end_us = end_s * 1_000_000
     start_us = end_us - hours * HOUR_US
     cellar_prefix = raw_prefix(hours, end_s)
-    out = export_dir() / f"export_{hours}h_{end_s}"
     out.mkdir(parents=True, exist_ok=True)
     journal = out / "journal.csv"
 
@@ -448,12 +475,11 @@ def main(addon, bucket, hours, end_s, orgs, names, complement=False, root="", ap
     for org in orgs:
         name = names[org]
         listed = tuple(apps.get(org) or ())
+        rate = rates.get(org, POINTS_PER_SERIES_HOUR)
         scope = inventory.scope_key(org, list(listed))
         token = inventory.read_token(org)
         run = inventory.with_network_retry(exec_with_timeout)
-        plan_path = out / f"plan_{scope}.json"
-        if complement:
-            plan_path = out / f"plan_complement{'_' + root if root else ''}_{scope}.json"
+        plan_path = plan_file(out, scope, complement, root)
         missed_path = plan_path.with_name(plan_path.stem + "_missed.json")
         if plan_path.exists():
             requests = load_plan(plan_path)
@@ -467,11 +493,11 @@ def main(addon, bucket, hours, end_s, orgs, names, complement=False, root="", ap
                 for earlier in sorted(out.glob(f"plan_complement*_{scope}.json")):
                     if earlier != plan_path:
                         existing += load_plan(earlier)
-                requests = complement_plan(scope, pairs, existing, start_us, end_us, apps=listed)
+                requests = complement_plan(scope, pairs, existing, start_us, end_us, apps=listed, per_series_hour=rate)
                 if root:  # identifiers apart from those of the first complement
                     requests = [replace(r, ident=f"{root}{r.ident}") for r in requests]
             else:
-                requests = plan(scope, pairs, start_us, end_us, apps=listed)
+                requests = plan(scope, pairs, start_us, end_us, apps=listed, per_series_hour=rate)
             save_plan(requests, plan_path)
             # the plan only keeps what is extracted: what was set aside is kept apart, for the resumption
             missed_path.write_text(json.dumps(missed))
@@ -492,11 +518,39 @@ def main(addon, bucket, hours, end_s, orgs, names, complement=False, root="", ap
     return 0
 
 
-def exec_with_timeout(script: str) -> str:
+def plan_file(out: Path, scope: str, complement: bool, root: str) -> Path:
+    if complement:
+        return out / f"plan_complement{'_' + root if root else ''}_{scope}.json"
+    return out / f"plan_{scope}.json"
+
+
+def rate_changes(out, orgs, names, apps, rates, complement, root) -> list:
+    """The organisations whose existing plan was made with another rate than the file gives, one sentence each."""
+    changed = []
+    for org in orgs:
+        path = plan_file(out, inventory.scope_key(org, list(apps.get(org) or ())), complement, root)
+        if not path.exists():
+            continue
+        rate = rates.get(org, POINTS_PER_SERIES_HOUR)
+        other = {r.per_series_hour for r in load_plan(path)} - {rate}
+        if other:
+            given = f"organisations.toml gives {rate}" if org in rates else f"the default is {rate}"
+            changed.append(f"{names[org]}: the plan {path} was made with {sorted(other)[0]} points per series and "
+                           f"hour, {given}")
+    return changed
+
+
+def exec_with_timeout(script: str, limit: int = None) -> str:
+    """The answer of Warp 10, read up to `limit` bytes (MAX_RESPONSE_BYTES by default): a longer one raises
+    LimitReached. A FETCH request is then halved, a FIND of the series split by prefix."""
     import urllib.request
+    limit = MAX_RESPONSE_BYTES if limit is None else limit
     req = urllib.request.Request(inventory.warp10_exec(), data=script.encode(), method="POST")
     with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as resp:  # nosec B310  # the https Warp 10 endpoint
-        return resp.read().decode()
+        body = resp.read(limit + 1)
+    if len(body) > limit:
+        raise inventory.LimitReached(f"answer beyond {limit} bytes")
+    return body.decode()
 
 
 USAGE = "Usage: export.py [--complement [--prefix P]] CELLAR_ADDON BUCKET HOURS END_EPOCH_S [ORG...]"
@@ -513,6 +567,6 @@ if __name__ == "__main__":
         # without its arguments, or with badly written numbers, the script would exit on a traceback
         sys.exit(USAGE)
     addon, bucket, hours, end_s, *orgs = args
-    names, _, apps = inventory.load_config_or_exit()
+    names, _, apps, rates = inventory.load_config_or_exit()
     sys.exit(main(addon, bucket, int(hours), int(end_s), list(inventory.chosen(names, orgs)), names, complement, root,
-                  apps))
+                  apps, rates))

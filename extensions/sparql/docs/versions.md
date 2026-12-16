@@ -18,6 +18,11 @@ A version title is `Version <major>`, then the release date for later releases o
 
 Newest first.
 
+## Next version
+
+- Added: the metrics extraction (`examples/metrics/extract/export.py`) plans its requests with the points a series holds per hour that the table `[points_per_series_hour]` of `organisations.toml` gives for each organisation, 60 without an entry. An organisation of short-lived applications is extracted in a few requests instead of thousands. A plan is resumed only with the rate it was made with: another rate stops the extraction before any request.
+- Changed: an answer of Warp 10 beyond 256 MiB is cut, and its request split like one that reaches a Warp 10 limit.
+
 ## Version 1, 9 December 2026, second release
 
 Tag `v1.3.0`.
