@@ -1,4 +1,4 @@
-"""What the tests of deploy/cke share: a fake kubectl that records its calls, and a fake Network Group API served on
+"""What the tests of deploy/cke share: a fake kubectl that records its calls, and a fake Clever Cloud API served on
 this machine. Nothing reaches a cluster or Clever Cloud.
 
 Every token, key and kubeconfig here is a fake test value, not a secret.
@@ -16,9 +16,13 @@ SECRET = "test-oauth-secret-4567"  # fake test value
 KUBECONFIG = "apiVersion: v1\nkind: Config\n# test-kubeconfig-4567\n"  # fake test value
 ORG = "orga_00000000-0000-0000-0000-000000000001"
 NG = "ng_00000000-0000-0000-0000-000000000002"
+CLUSTER = "kubernetes_01TESTCLUSTER0000000000000000"
+# The member of the nodes in the group of the cluster: the cluster ID without its prefix kubernetes_.
+MEMBER = "kubernetes-apiserver_01TESTCLUSTER0000000000000000"
+DOMAIN = f"{MEMBER}.m.{NG}.cc-ng.cloud"
 
 FAKE_KUBECTL = r'''#!/usr/bin/env python3
-import base64, json, os, stat, subprocess, sys
+import json, os, stat, sys
 here = os.environ["FAKE_KUBECTL_DIR"]
 args = sys.argv[1:]
 config = args[args.index("--kubeconfig") + 1]
@@ -26,17 +30,18 @@ mode = stat.S_IMODE(os.stat(config).st_mode)
 stdin = "" if sys.stdin.isatty() else sys.stdin.read()
 with open(os.path.join(here, "calls.jsonl"), "a") as log:
     log.write(json.dumps({"argv": args, "stdin": stdin, "config": open(config).read(), "mode": mode}) + "\n")
-# what every process of the machine shows on its command line during the call
-with open(os.path.join(here, "ps.txt"), "a") as log:
-    log.write(subprocess.run(["ps", "-axww", "-o", "command="], capture_output=True, text=True).stdout)
 rest = args[2:]
 def exists(name):
     return os.path.exists(os.path.join(here, name))
 if rest[:2] == ["get", "--raw"]:
     sys.exit(1 if exists("not-ready") else 0)
-if rest[2:4] == ["get", "secret"]:
-    if exists("secret-key"):
-        sys.stdout.write(open(os.path.join(here, "secret-key")).read())
+if rest[:2] == ["get", "nodes"]:
+    # one node, or the names written in the file nodes; an API that does not answer yet with nodes-fail
+    if exists("nodes-fail"):
+        print("E1218 memcache.go: couldn't get current server API group list", file=sys.stderr)
+        print("error: the server is currently unable to handle the request", file=sys.stderr)
+        sys.exit(1)
+    sys.stdout.write(open(os.path.join(here, "nodes")).read() if exists("nodes") else "node/test-node\n")
     sys.exit(0)
 if rest[2:4] == ["get", "persistentvolumeclaim"]:
     if exists("volume-size"):
@@ -59,26 +64,9 @@ if rest[2:3] == ["logs"]:
     when = "before it stopped" if "--previous" in rest else "now"
     print(f"[pod/greycat-0/greycat] ERROR: test-last-line-of-the-pod {when}")
     sys.exit(0)
-if rest[2:5] == ["create", "secret", "generic"] and "--dry-run=client" in rest:
-    data = {}
-    for item in rest:
-        if item.startswith("--from-file="):
-            key, path = item[len("--from-file="):].split("=", 1)
-            data[key] = base64.b64encode(open(path, "rb").read()).decode()
-    print(json.dumps({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": rest[5], "namespace": rest[1]},
-                      "data": data}))
-    sys.exit(0)
 if rest[:3] == ["apply", "-f", "-"]:
-    # the Secret of the gateway comes as JSON (kubectl create --dry-run above); a manifest of k8s/ as YAML
-    document = json.loads(stdin) if stdin.startswith("{") else {}
-    if document.get("kind") == "Secret":
-        open(os.path.join(here, "secret-key"), "w").write(document["data"]["private-key"])
-        open(os.path.join(here, "wg0.conf"), "w").write(base64.b64decode(document["data"]["wg0.conf"]).decode())
     print("applied")
     sys.exit(0)
-if "patch" in rest and exists("patch-fails"):
-    print("patch refused", file=sys.stderr)
-    sys.exit(1)
 sys.exit(0)
 '''
 
@@ -106,14 +94,15 @@ def kube(tmp_path, monkeypatch):
     return Kube()
 
 
-class FakeGroup(BaseHTTPRequestHandler):
-    """The Network Group API of one group: members, external peers and their WireGuard configuration."""
+class FakeApi(BaseHTTPRequestHandler):
+    """The Clever Cloud API of one CKE cluster and of its Network Group: the cluster names its group, and the group has
+    its range of addresses, its members and its peers."""
 
     def log_message(self, *args):
         pass
 
-    def answer(self, status, body=None, text=None):
-        data = (text if text is not None else json.dumps(body) if body is not None else "").encode()
+    def answer(self, status, body=None):
+        data = (json.dumps(body) if body is not None else "").encode()
         self.send_response(status)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -121,64 +110,52 @@ class FakeGroup(BaseHTTPRequestHandler):
 
     def handle_any(self, method):
         api = self.server.api
-        length = int(self.headers.get("Content-Length") or 0)
-        body = json.loads(self.rfile.read(length)) if length else None
-        api.requests.append({"method": method, "path": self.path, "auth": self.headers.get("Authorization"), "body": body})
-        prefix = f"/v4/networkgroups/organisations/{ORG}/networkgroups/{NG}"
-        if api.redirect and self.path.startswith(prefix):
+        api.requests.append({"method": method, "path": self.path, "auth": self.headers.get("Authorization")})
+        if api.redirect:
             self.send_response(302)
             self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/elsewhere")
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        if not self.path.startswith(prefix) or api.missing:
+        cluster = f"/v4/kubernetes/organisations/{ORG}/clusters/{CLUSTER}"
+        group = f"/v4/networkgroups/organisations/{ORG}/networkgroups/{NG}"
+        if method == "GET" and self.path == cluster and not api.missing:
+            return self.answer(200, {"id": CLUSTER, "networkGroupId": api.group, "topologyConfig": api.topology})
+        if not self.path.startswith(group) or api.missing or api.group != NG or api.group_missing:
             return self.answer(404)
-        path = self.path[len(prefix):]
+        path = self.path[len(group):]
         if method == "GET" and path == "":
-            return self.answer(200, {"id": NG, "members": api.members, "peers": api.peers})
-        if method == "POST" and path == "/members":
-            api.members.append({"id": body["id"], "label": body["label"], "kind": body["kind"]})
-            return self.answer(204)
-        if method == "POST" and path == "/external-peers":
-            if api.peer_fails:
-                return self.answer(500)
-            api.count += 1
-            peer = {"id": f"peer-{api.count}", "label": body["label"], "publicKey": body["publicKey"],
-                    "parentMember": body["parentMember"], "type": "ExternalPeer"}
-            api.peers.append(peer)
-            return self.answer(201, {"id": peer["id"]})
+            # a peer deleted stays in the group for `linger` more readings
+            api.peers = [p for p in api.peers if api.dropped.get(p["id"], 1) > 0]
+            api.dropped = {k: v - 1 for k, v in api.dropped.items()}
+            return self.answer(200, {"id": NG, "networkIp": api.network, "members": api.members, "peers": api.peers})
         if method == "DELETE" and path.startswith("/external-peers/"):
-            api.peers = [p for p in api.peers if p["id"] != path.rsplit("/", 1)[1]]
+            api.dropped[path.rsplit("/", 1)[1]] = api.linger
             return self.answer(204)
         if method == "DELETE" and path.startswith("/members/"):
             api.members = [m for m in api.members if m["id"] != path.rsplit("/", 1)[1]]
             return self.answer(204)
-        if method == "GET" and path.endswith("/wireguard/configuration"):
-            number = path.split("/")[2].split("-")[1]
-            return self.answer(200, text=api.config.replace("ADDRESS", f"10.105.0.{number}"))
         return self.answer(404)
 
     def do_GET(self):
         self.handle_any("GET")
 
-    def do_POST(self):
-        self.handle_any("POST")
-
     def do_DELETE(self):
         self.handle_any("DELETE")
 
 
-CONFIG = ("[Interface]\nPrivateKey = <%PrivateKey%>\nAddress = ADDRESS/16\nListenPort = 12345\n\n"
-          "[Peer]\nPublicKey = test-public-key-of-a-member\nAllowedIPs = 10.105.0.9/32\nEndpoint = 192.0.2.1:50001\n")
-
-
 @pytest.fixture
 def api(monkeypatch):
-    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeGroup)
+    """A cluster whose Network Group shows its member kubernetes-apiserver_<cluster> and the peer of its node."""
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeApi)
     server.api = type("State", (), {})()
-    server.api.members, server.api.peers, server.api.requests = [], [], []
-    server.api.count, server.api.missing, server.api.config = 0, False, CONFIG
-    server.api.redirect, server.api.peer_fails = False, False
+    server.api.group, server.api.network, server.api.requests = NG, "10.105.0.0/16", []
+    server.api.members = [{"id": MEMBER, "kind": "application", "domainName": DOMAIN}]
+    server.api.peers = [{"id": "peer-of-the-node", "type": "CleverPeer", "label": "node",
+                         "parentMember": MEMBER}]
+    server.api.missing, server.api.redirect, server.api.dropped, server.api.linger = False, False, {}, 0
+    server.api.group_missing = False  # the group answers 404, as a group just made may
+    server.api.topology = {"topology": "ALL_IN_ONE", "replicationFactor": 1, "flavor": "XL"}
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     monkeypatch.setenv("CLEVER_API", f"http://127.0.0.1:{server.server_address[1]}")

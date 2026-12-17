@@ -7,6 +7,9 @@
 #                           deploy/launcher/assemble.sh, as deploy/linux does (k8s/fetch.sh);
 #   greycat                 runs the build of the launcher (GreyCat installed from archives checked by their SHA-256,
 #                           the GCL tests), then the launcher, its store on the volume.
+# The Service greycat publishes port 8080 of the pod on node_port of the node, and the NetworkPolicy greycat lets in
+# the range of addresses of the Network Group of the cluster only; without node_port, a ClusterIP Service and no
+# ingress.
 
 locals {
   account_passwords = { for a, _ in var.accounts : "GC_${upper(a)}_PASSWORD" => random_password.account[a].result }
@@ -68,33 +71,26 @@ locals {
   # The templates end it with `|| exit`: set -e does not stop on a failed apt-get update, which && hides.
   apt_install = "timeout 600 apt-get update -q && timeout 600 apt-get install -y -q --no-install-recommends"
 
-  # The documents of the manifest, separated by ---: the gateway only with a Network Group.
-  manifest = join("\n---\n", concat(
-    [trimspace(templatefile("${path.module}/k8s/greycat.yaml", {
-      namespace           = var.namespace
-      labels              = local.labels
-      image               = var.base_image
-      apt_install         = local.apt_install
-      affinity            = local.affinity
-      accounts            = { for k, v in local.account_secret : k => base64encode(v) }
-      read_tokens         = { for k, v in local.read_tokens : k => base64encode(v) }
-      fetch_script        = local.fetch_script
-      configuration       = sha256(jsonencode([local.fetch_script, local.account_secret, local.read_tokens]))
-      storage_class       = var.storage_class
-      volume_size         = local.volume_size
-      fetch_environment   = local.fetch_environment
-      greycat_environment = local.greycat_environment
-      resources           = local.greycat_resources
-      readiness           = !local.maintenance
-    }))],
-    var.network_group == null ? [] : [trimspace(templatefile("${path.module}/k8s/gateway.yaml", {
-      namespace   = var.namespace
-      labels      = local.labels
-      image       = var.base_image
-      apt_install = local.apt_install
-      affinity    = local.affinity
-    }))],
-  ))
+  # The documents of the manifest, separated by ---.
+  manifest = trimspace(templatefile("${path.module}/k8s/greycat.yaml", {
+    namespace           = var.namespace
+    labels              = local.labels
+    image               = var.base_image
+    apt_install         = local.apt_install
+    affinity            = local.affinity
+    accounts            = { for k, v in local.account_secret : k => base64encode(v) }
+    read_tokens         = { for k, v in local.read_tokens : k => base64encode(v) }
+    fetch_script        = local.fetch_script
+    configuration       = sha256(jsonencode([local.fetch_script, local.account_secret, local.read_tokens]))
+    storage_class       = var.storage_class
+    volume_size         = local.volume_size
+    fetch_environment   = local.fetch_environment
+    greycat_environment = local.greycat_environment
+    resources           = local.greycat_resources
+    readiness           = !local.maintenance
+    node_port           = var.node_port
+    network             = try(local.network_group.network, null)
+  }))
 
   # Cache and memory limit in bytes: the cache stays under the limit, with room for the workers of GreyCat.
   units         = { KB = 1024, MB = 1048576, GB = 1073741824, TB = 1099511627776, Mi = 1048576, Gi = 1073741824 }
@@ -142,6 +138,10 @@ resource "terraform_data" "objects" {
     precondition {
       condition     = local.request_bytes <= local.limit_bytes
       error_message = "greycat_memory_request is above greycat_memory_limit."
+    }
+    precondition {
+      condition     = var.node_port == null || (var.node_group == null && var.cluster_topology.replication_factor == 1)
+      error_message = "node_port serves a cluster of one node only: no node_group and a cluster_topology.replication_factor of 1, or node_port = null (GreyCat then reached through kubectl port-forward). A cluster of several nodes with a NodePort is not supported."
     }
     precondition {
       condition     = local.warm_up == null || contains(keys(var.accounts), try(local.warm_up.account, ""))

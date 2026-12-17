@@ -23,6 +23,7 @@ tofu apply -var target=linux                   # or -var target=cke
 | Variable | Default | Effect |
 |---|---|---|
 | `cluster_topology` | an `XL` cluster | `cke`: `{type="ALL_IN_ONE",flavor="M"}` is enough for a trial. |
+| `node_port` | 30880 | `cke`: the port of GreyCat on the node, reached from the cluster's Network Group at `greycat_private_url`. `null` on a cluster of several nodes: no loader then, GreyCat through `kubectl port-forward` only. |
 | `greycat_settings` | `{}` | Further `GC_*` and `GREYCAT_*` settings. |
 | `loader` | null | The loader application ([below](#extract-prepare-load)). |
 | `backup` | off | `linux` only: restic backups ([Backups](../../deploy/linux/docs/backups.md)). |

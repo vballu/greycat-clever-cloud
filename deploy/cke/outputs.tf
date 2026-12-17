@@ -4,8 +4,8 @@ output "greycat_url" {
 }
 
 output "greycat_private_url" {
-  description = "Address of GreyCat inside the Network Group, through the WireGuard gateway, or null without one. It answers members of the group only; an external peer has no DNS name, so this is an IP address, which changes if the peer is created again."
-  value       = try(data.external.gateway[0].result.ip, "") == "" ? null : "http://${data.external.gateway[0].result.ip}:8080"
+  description = "Address of GreyCat inside the Network Group of the cluster: node_port at the domain name of the member of its node, kubernetes-apiserver_<ID> for the cluster kubernetes_<ID>. It answers members of that group only (network_group). Null without node_port."
+  value       = var.node_port == null ? null : "http://${local.network_group.domain}:${var.node_port}"
 }
 
 output "admin_password" {
@@ -21,8 +21,8 @@ output "account_passwords" {
 }
 
 output "network_group" {
-  description = "ID of the Network Group that the gateway joins, or null without one."
-  value       = local.network_group_id
+  description = "ID of the Network Group of the cluster, made by CKE: link to it the applications that reach GreyCat, such as with the networkgroups attribute of clevercloud_linux. Null without node_port: the module then does not read it."
+  value       = try(local.network_group.id, null)
 }
 
 output "code" {
@@ -79,9 +79,4 @@ output "kubeconfig" {
 output "port_forward_command" {
   description = "Reaches GreyCat from this machine, at http://127.0.0.1:18080, with the kubeconfig above."
   value       = "kubectl --kubeconfig kubeconfig -n ${var.namespace} port-forward svc/greycat 18080:8080"
-}
-
-output "gateway_peer_id" {
-  description = "ID of the gateway peer in the Network Group, or null without one."
-  value       = try(data.external.gateway[0].result.id, "") == "" ? null : data.external.gateway[0].result.id
 }

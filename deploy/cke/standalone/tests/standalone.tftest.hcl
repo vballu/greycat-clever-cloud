@@ -5,14 +5,17 @@ mock_provider "clevercloud" {
   mock_resource "clevercloud_kubernetes" {
     defaults = { id = "kubernetes_01TESTCLUSTER0000000000000000", kubeconfig = "apiVersion: v1\nkind: Config\n" }
   }
-  mock_resource "clevercloud_networkgroup" {
-    defaults = { id = "ng_00000000-0000-0000-0000-000000000008" }
-  }
 }
 
+# One result for every external data source: the commit of the code, and the Network Group of the cluster.
 mock_provider "external" {
   mock_data "external" {
-    defaults = { result = { commit = "0123456789abcdef0123456789abcdef01234567", id = "peer-test", ip = "10.105.0.7" } }
+    defaults = { result = {
+      commit  = "0123456789abcdef0123456789abcdef01234567"
+      id      = "ng_00000000-0000-0000-0000-000000000008"
+      network = "10.105.0.0/16"
+      domain  = "kubernetes-apiserver_01TESTCLUSTER0000000000000000.m.ng_00000000-0000-0000-0000-000000000008.cc-ng.cloud"
+    } }
   }
 }
 
@@ -42,7 +45,11 @@ run "one_command_deploys_examples_hello" {
   }
   assert {
     condition     = output.cluster_id == "kubernetes_01TESTCLUSTER0000000000000000" && output.network_group == "ng_00000000-0000-0000-0000-000000000008"
-    error_message = "A cluster and a Network Group of the installation are created."
+    error_message = "A cluster is created, and the installation uses the Network Group that CKE made for it."
+  }
+  assert {
+    condition     = output.greycat_private_url == "http://kubernetes-apiserver_01TESTCLUSTER0000000000000000.m.ng_00000000-0000-0000-0000-000000000008.cc-ng.cloud:30880"
+    error_message = "Members of the Network Group of the cluster reach GreyCat on the default NodePort, 30880."
   }
   assert {
     condition     = output.port_forward_command == "kubectl --kubeconfig kubeconfig -n greycat port-forward svc/greycat 18080:8080"
@@ -86,19 +93,6 @@ run "a_module_setting_reaches_the_module" {
   assert {
     condition     = output.port_forward_command == "kubectl --kubeconfig kubeconfig -n metrics port-forward svc/greycat 18080:8080"
     error_message = "Every setting of the module is a variable of this configuration, passed as it is."
-  }
-}
-
-run "no_private_network" {
-  command = plan
-
-  variables {
-    network_group = null
-  }
-
-  assert {
-    condition     = output.network_group == null && output.greycat_private_url == null
-    error_message = "Without network_group, GreyCat is reached through kubectl port-forward only."
   }
 }
 

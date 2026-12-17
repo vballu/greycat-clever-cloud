@@ -298,6 +298,20 @@ def test_a_missing_tool_stops_before_any_step(repo, tmp_path, missing):
     assert not (tmp_path / "one").exists()
 
 
+@pytest.mark.parametrize("name", ["cke", "default-settings"])
+def test_a_pytest_step_that_runs_tofu_needs_tofu(repo, tmp_path, name):
+    """The tests of these steps run tofu themselves: without it, the run stops before any step. Another pytest step runs
+    without tofu."""
+    path = tools(tmp_path, missing=("tofu",))
+    p = plan(tmp_path, f"step {name} pytest . \"{marker(tmp_path, 'one')}; echo 'collected 1 item'; echo '1 passed in 0.1s'\"")
+    done = verify(repo, tmp_path, p, path=path)
+    assert done.returncode == 1 and "tofu not found" in done.stderr
+    assert not (tmp_path / "one").exists()
+    p = plan(tmp_path, f"step other pytest . \"{marker(tmp_path, 'one')}; echo 'collected 1 item'; echo '1 passed in 0.1s'\"")
+    assert verify(repo, tmp_path, p, path=path).returncode == 0
+    assert (tmp_path / "one").exists()
+
+
 def test_an_old_rust_toolchain_stops_before_any_step(repo, tmp_path):
     p = plan(tmp_path, f"step one pytest . \"{marker(tmp_path, 'one')}; echo 'collected 1 item'; echo '1 passed in 0.1s'\"")
     done = verify(repo, tmp_path, p, path=tools(tmp_path, rustc="1.87.9"))

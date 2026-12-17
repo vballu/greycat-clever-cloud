@@ -22,9 +22,15 @@ mock_provider "random" {
     defaults = { result = "testgeneratedvalue0123456789abcdefghijklmnopqrstu" }
   }
 }
+# One result for every external data source: the commit of the code, and on cke the Network Group of the cluster.
 mock_provider "external" {
   mock_data "external" {
-    defaults = { result = { commit = "0123456789abcdef0123456789abcdef01234567" } }
+    defaults = { result = {
+      commit  = "0123456789abcdef0123456789abcdef01234567"
+      id      = "ng_00000000-0000-0000-0000-000000000008"
+      network = "10.105.0.0/16"
+      domain  = "kubernetes-apiserver_01TESTCLUSTER0000000000000000.m.ng_00000000-0000-0000-0000-000000000008.cc-ng.cloud"
+    } }
   }
 }
 
@@ -99,7 +105,7 @@ run "no_loader_by_default" {
     target = "linux"
   }
   assert {
-    condition     = length(clevercloud_linux.loader) == 0 && length(terraform_data.loader_single_instance) == 0 && output.loader_application == null && length(local.gateway_late_members) == 0
+    condition     = length(clevercloud_linux.loader) == 0 && length(terraform_data.loader_single_instance) == 0 && output.loader_application == null
     error_message = "Without loader, no loader application."
   }
   assert {
@@ -143,10 +149,6 @@ run "loader_on_linux" {
     error_message = "With loader, GreyCat gets the automate account, and the loader its password."
   }
   assert {
-    condition     = length(local.gateway_late_members) == 1
-    error_message = "The loader is a late member of the Network Group (deploy/cke syncs its gateway again; deploy/linux has none)."
-  }
-  assert {
     condition     = jsonencode(sort(keys(clevercloud_linux.loader[0].environment))) == jsonencode(["CELLAR_BUCKET", "FILES_PER_LOT", "GC_AUTOMATE_PASSWORD", "MAX_STORE_GB", "SOURCE_PREFIX", "TARGET_NAME", "TARGET_URL", "TASK"])
     error_message = "The loader gets the password of its account and nothing else secret: no admin password, no Cellar key."
   }
@@ -179,15 +181,12 @@ run "loader_on_cke" {
   }
   assert {
     condition     = one([for g in clevercloud_linux.loader[0].networkgroups : g.networkgroup_id]) == module.cke[0].network_group && module.cke[0].network_group == "ng_00000000-0000-0000-0000-000000000008"
-    error_message = "On cke, the loader joins the Network Group of the WireGuard gateway."
+    error_message = "On cke, the loader joins the Network Group of the cluster."
   }
-  # deploy/cke syncs the gateway again once the loader exists (its own tests check the second sync).
   assert {
-    condition     = local.gateway_late_members == tolist([clevercloud_linux.loader[0].id])
-    error_message = "On cke, the loader is passed to deploy/cke as a late member."
+    condition     = clevercloud_linux.loader[0].environment["TARGET_URL"] == "http://kubernetes-apiserver_01TESTCLUSTER0000000000000000.m.ng_00000000-0000-0000-0000-000000000008.cc-ng.cloud:30880"
+    error_message = "On cke, the loader reaches GreyCat on the NodePort of the cluster, at the domain name of its nodes in the group."
   }
-  # TARGET_URL comes from the module output on both targets (loader_on_linux): on cke, the address of the gateway is
-  # read at apply, once its peer exists, and the plan does not know it yet.
   assert {
     condition     = clevercloud_linux.loader[0].environment["GC_AUTOMATE_PASSWORD"] == "testgeneratedvalue0123456789abcdefghijklmnopqrstu"
     error_message = "On cke, the loader receives the password that the module generated for the automate account."
@@ -479,4 +478,43 @@ run "loader_prepare_folder_equal_to_the_raw_folder_refused" {
     loader = { cellar_id = "cellar_00000000-0000-0000-0000-000000000011", cellar_bucket = "metrics-export", prefix = "raw-metrics/24h-1700000000/", task = "prepare", prepare_prefix = "raw-metrics/24h-1700000000/" }
   }
   expect_failures = [var.loader]
+}
+
+run "node_port_reaches_deploy_cke" {
+  command = plan
+  variables {
+    target    = "cke"
+    node_port = 30999
+  }
+  assert {
+    condition     = endswith(output.greycat_private_url, ".cc-ng.cloud:30999")
+    error_message = "node_port reaches deploy/cke, and the private address of GreyCat."
+  }
+}
+
+run "cke_without_node_port" {
+  command = plan
+  variables {
+    target           = "cke"
+    node_port        = null
+    cluster_topology = { type = "ALL_IN_ONE", flavor = "XL", replication_factor = 3 }
+  }
+  assert {
+    condition     = output.greycat_private_url == null && output.network_group == null
+    error_message = "With node_port = null, a cluster of several nodes is deployed, reached through kubectl port-forward only."
+  }
+}
+
+run "loader_on_cke_without_node_port_refused" {
+  command = plan
+  variables {
+    target    = "cke"
+    node_port = null
+    loader = {
+      cellar_id     = "cellar_00000000-0000-0000-0000-000000000011"
+      cellar_bucket = "metrics-export"
+      prefix        = "series-metrics/24h-1700000000/"
+    }
+  }
+  expect_failures = [clevercloud_linux.loader]
 }

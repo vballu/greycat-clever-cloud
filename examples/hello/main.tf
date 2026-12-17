@@ -61,5 +61,6 @@ module "cke" {
   volume_size            = var.volume_size
   cluster                = var.cluster
   cluster_topology       = var.cluster_topology
+  node_port              = var.node_port
   force_destroy_data     = var.force_destroy_data
 }

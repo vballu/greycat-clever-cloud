@@ -810,6 +810,8 @@ done
 
 # --- prerequisites --------------------------------------------------------------------------------------------------
 needs_conformance=0 needs_tofu=0
+# The pytest steps whose tests run tofu themselves: deploy/cke/tests/test_upgrade.py, tests/test_default_settings.py.
+tofu_pytest_steps=" cke default-settings "
 # The folders of the programs whose GreyCat the steps use: the triple store (the builds, the integration tests, the
 # smoke test, the conformance suite), and that of each greycat step.
 programs=("extensions/sparql/server")
@@ -817,6 +819,7 @@ for i in "${selected[@]}"; do
   case "${kinds[$i]}" in
     conformance:*) needs_conformance=1 ;;
     tofu) needs_tofu=1 ;;
+    pytest) [[ "$tofu_pytest_steps" != *" ${names[$i]} "* ]] || needs_tofu=1 ;;
     # a greycat step on a folder without project.gcl has no GreyCat of its own to check (the test plans of
     # test_verify.py)
     greycat) [ ! -f "$ROOT/${dirs[$i]}/project.gcl" ] || [[ " ${programs[*]} " == *" ${dirs[$i]} "* ]] || programs+=("${dirs[$i]}") ;;

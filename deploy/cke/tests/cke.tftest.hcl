@@ -9,14 +9,18 @@ mock_provider "clevercloud" {
   mock_resource "clevercloud_kubernetes_nodegroup" {
     defaults = { id = "nodegroup_00000000-0000-0000-0000-000000000003" }
   }
-  mock_resource "clevercloud_networkgroup" {
-    defaults = { id = "ng_00000000-0000-0000-0000-000000000008" }
-  }
 }
 
+# One result for every external data source: the commit and the tag of the code, and the Network Group of the cluster.
 mock_provider "external" {
   mock_data "external" {
-    defaults = { result = { commit = "0123456789abcdef0123456789abcdef01234567", tag = "fedcba9876543210fedcba9876543210fedcba98", id = "peer-test", ip = "10.105.0.7" } }
+    defaults = { result = {
+      commit  = "0123456789abcdef0123456789abcdef01234567"
+      tag     = "fedcba9876543210fedcba9876543210fedcba98"
+      id      = "ng_00000000-0000-0000-0000-000000000008"
+      network = "10.105.0.0/16"
+      domain  = "kubernetes-apiserver_01TESTCLUSTER0000000000000000.m.ng_00000000-0000-0000-0000-000000000008.cc-ng.cloud"
+    } }
   }
 }
 
@@ -51,12 +55,12 @@ run "defaults" {
     error_message = "The default cluster is one ALL_IN_ONE XL machine."
   }
   assert {
-    condition     = length(clevercloud_kubernetes_nodegroup.this) == 0 && length(module.network_group) == 1
-    error_message = "No node group by default; a Network Group of the installation for the gateway."
+    condition     = length(clevercloud_kubernetes_nodegroup.this) == 0
+    error_message = "No node group by default."
   }
   assert {
-    condition     = [for i in [for d in split("\n---\n", terraform_data.objects.input) : yamldecode(d)] : i.kind] == ["Namespace", "Secret", "Secret", "ConfigMap", "PersistentVolumeClaim", "StatefulSet", "Service", "Deployment"]
-    error_message = "The manifest holds the namespace, the secrets, the fetch script, the volume, GreyCat, its Service and the gateway."
+    condition     = [for i in [for d in split("\n---\n", terraform_data.objects.input) : yamldecode(d)] : i.kind] == ["Namespace", "Secret", "Secret", "ConfigMap", "PersistentVolumeClaim", "StatefulSet", "NetworkPolicy", "Service"]
+    error_message = "The manifest holds the namespace, the secrets, the fetch script, the volume, GreyCat, its NetworkPolicy, then its Service: the NodePort opens once the policy holds."
   }
   assert {
     condition     = alltrue([for i in [for d in split("\n---\n", terraform_data.objects.input) : yamldecode(d)] : i.kind == "Namespace" || i.metadata.namespace == "greycat"])
@@ -119,12 +123,8 @@ run "defaults" {
     error_message = "Secrets are written with data: kubectl apply never removes a key dropped from stringData, such as the password of a removed account."
   }
   assert {
-    condition     = [for i in [for d in split("\n---\n", terraform_data.objects.input) : yamldecode(d)] : i.spec.template.spec.automountServiceAccountToken if contains(["StatefulSet", "Deployment"], i.kind)] == [false, false]
-    error_message = "Neither GreyCat nor the gateway gets a token of the cluster."
-  }
-  assert {
-    condition     = [for i in [for d in split("\n---\n", terraform_data.objects.input) : yamldecode(d)] : [i.metadata.name, i.spec.template.spec.volumes[0].secret.secretName] if i.kind == "Deployment"] == [["gateway-wireguard", "gateway-wireguard"]]
-    error_message = "The gateway gateway-wireguard reads its WireGuard configuration from the Secret gateway-wireguard, which scripts/gateway_wireguard.sh sets."
+    condition     = [for i in [for d in split("\n---\n", terraform_data.objects.input) : yamldecode(d)] : i.spec.template.spec.automountServiceAccountToken if i.kind == "StatefulSet"] == [false]
+    error_message = "GreyCat gets no token of the cluster."
   }
   assert {
     condition     = [for i in [for d in split("\n---\n", terraform_data.objects.input) : yamldecode(d)] : i.data["fetch.sh"] if i.kind == "ConfigMap"] == [file("${path.module}/k8s/fetch.sh")]
@@ -139,11 +139,7 @@ run "defaults" {
     error_message = "The init container runs the fetch script of the ConfigMap greycat-fetch, mounted on /fetch."
   }
   assert {
-    condition     = [for i in [for d in split("\n---\n", terraform_data.objects.input) : yamldecode(d)] : alltrue([for part in ["install -m 600 /config/wg0.conf /etc/wireguard/wg0.conf", "wg-quick up wg0", "exec socat TCP-LISTEN:8080,bind=\"$addr\",fork,reuseaddr TCP:greycat:8080"] : strcontains(i.spec.template.spec.containers[0].args[0], part)]) if i.kind == "Deployment"] == [true]
-    error_message = "The gateway brings wg0 up with the configuration of its Secret, its MTU included, then relays port 8080 of its address to the Service greycat."
-  }
-  assert {
-    condition     = alltrue(flatten([for i in [for d in split("\n---\n", terraform_data.objects.input) : yamldecode(d)] : [for c in concat(try(i.spec.template.spec.initContainers, []), i.spec.template.spec.containers) : strcontains(c.args[0], "--no-install-recommends") && length(regexall("apt-get install [^\n]* \\|\\| exit\n", c.args[0])) == 1] if contains(["StatefulSet", "Deployment"], i.kind)]))
+    condition     = alltrue(flatten([for i in [for d in split("\n---\n", terraform_data.objects.input) : yamldecode(d)] : [for c in concat(try(i.spec.template.spec.initContainers, []), i.spec.template.spec.containers) : strcontains(c.args[0], "--no-install-recommends") && length(regexall("apt-get install [^\n]* \\|\\| exit\n", c.args[0])) == 1] if i.kind == "StatefulSet"]))
     error_message = "Every container stops when its packages cannot be installed: set -e alone lets a failed apt-get update through the &&."
   }
   assert {
@@ -151,12 +147,24 @@ run "defaults" {
     error_message = "GreyCat is ready once GET /ready answers, once every account is set up."
   }
   assert {
-    condition     = [for i in [for d in split("\n---\n", terraform_data.objects.input) : yamldecode(d)] : contains(keys(i.spec.template.spec), "affinity") if contains(["StatefulSet", "Deployment"], i.kind)] == [false, false]
-    error_message = "On an ALL_IN_ONE cluster, GreyCat and the gateway run on the machines of the control plane."
+    condition     = [for i in [for d in split("\n---\n", terraform_data.objects.input) : yamldecode(d)] : contains(keys(i.spec.template.spec), "affinity") if i.kind == "StatefulSet"] == [false]
+    error_message = "On an ALL_IN_ONE cluster, GreyCat runs on the machines of the control plane."
   }
   assert {
-    condition     = length(terraform_data.gateway_peer) == 1 && length(terraform_data.gateway_sync) == 1 && length(data.external.gateway) == 1
-    error_message = "The gateway peer is created, synced at each apply, and read."
+    condition     = [for i in [for d in split("\n---\n", terraform_data.objects.input) : yamldecode(d)] : i.spec if i.kind == "Service"] == [{ type = "NodePort", externalTrafficPolicy = "Local", selector = { app = "greycat" }, ports = [{ name = "http", port = 8080, targetPort = 8080, nodePort = 30880 }] }]
+    error_message = "The Service greycat publishes port 8080 of GreyCat on port 30880 of the nodes, and keeps the address of each caller (Local) for the NetworkPolicy."
+  }
+  assert {
+    condition     = [for i in [for d in split("\n---\n", terraform_data.objects.input) : yamldecode(d)] : i.spec if i.kind == "NetworkPolicy"] == [{ podSelector = { matchLabels = { app = "greycat" } }, policyTypes = ["Ingress"], ingress = [{ from = [{ ipBlock = { cidr = "10.105.0.0/16" } }], ports = [{ protocol = "TCP", port = 8080 }] }] }]
+    error_message = "Port 8080 of GreyCat takes connections from the range of addresses of the Network Group of the cluster only."
+  }
+  assert {
+    condition     = data.external.network_group[0].query.cluster == "kubernetes_01TESTCLUSTER0000000000000000" && data.external.network_group[0].query.organisation == "orga_00000000-0000-0000-0000-000000000001" && data.external.network_group[0].query.kubeconfig == "apiVersion: v1\nkind: Config\n" && data.external.network_group[0].program[2] == "network-group"
+    error_message = "The Network Group is the one of the cluster of the module, read from the API."
+  }
+  assert {
+    condition     = output.network_group == "ng_00000000-0000-0000-0000-000000000008" && output.greycat_private_url == "http://kubernetes-apiserver_01TESTCLUSTER0000000000000000.m.ng_00000000-0000-0000-0000-000000000008.cc-ng.cloud:30880"
+    error_message = "Members of the Network Group of the cluster reach GreyCat on node_port, at the domain name of the member of the nodes."
   }
   assert {
     condition     = length(data.external.signed_tag) == 0 && data.external.code_commit.query.module == path.module
@@ -176,82 +184,6 @@ run "defaults" {
   }
 }
 
-run "no_private_network" {
-  command = plan
-
-  variables {
-    network_group = null
-  }
-
-  assert {
-    condition     = length(module.network_group) == 0 && length(terraform_data.gateway_peer) == 0 && length(terraform_data.gateway_sync) == 0 && length(data.external.gateway) == 0
-    error_message = "Without network_group, no Network Group and no gateway."
-  }
-  assert {
-    condition     = !contains([for i in [for d in split("\n---\n", terraform_data.objects.input) : yamldecode(d)] : i.kind], "Deployment")
-    error_message = "Without network_group, the manifest holds no gateway."
-  }
-  assert {
-    condition     = output.greycat_private_url == null && output.gateway_peer_id == null && output.network_group == null
-    error_message = "Without network_group, no private address."
-  }
-}
-
-run "one_sync_without_late_members" {
-  command = plan
-
-  assert {
-    condition     = length(terraform_data.gateway_sync) == 1 && length(terraform_data.gateway_resync) == 0
-    error_message = "Without late members, each apply syncs the gateway once."
-  }
-}
-
-run "late_members_sync_the_gateway_again" {
-  command = plan
-
-  variables {
-    late_members = ["app_00000000-0000-0000-0000-000000000012"]
-  }
-
-  # The second sync takes the late members as its input: it waits for them, and runs after the first sync
-  # (depends_on), at every apply.
-  assert {
-    condition     = length(terraform_data.gateway_resync) == 1 && terraform_data.gateway_resync[0].input == tolist(["app_00000000-0000-0000-0000-000000000012"])
-    error_message = "The gateway is synced again once the late members exist."
-  }
-}
-
-run "late_members_without_network_group_sync_nothing" {
-  command = plan
-
-  variables {
-    network_group = null
-    late_members  = ["app_00000000-0000-0000-0000-000000000012"]
-  }
-
-  assert {
-    condition     = length(terraform_data.gateway_resync) == 0
-    error_message = "Without network_group, there is no gateway to sync."
-  }
-}
-
-run "existing_network_group" {
-  command = plan
-
-  variables {
-    network_group = { id = "ng_00000000-0000-0000-0000-000000000010" }
-  }
-
-  assert {
-    condition     = length(module.network_group) == 0 && output.network_group == "ng_00000000-0000-0000-0000-000000000010"
-    error_message = "The gateway joins the given Network Group."
-  }
-  assert {
-    condition     = data.external.gateway[0].query.network_group == "ng_00000000-0000-0000-0000-000000000010" && data.external.gateway[0].query.peer_name == "greycat-gateway"
-    error_message = "The gateway peer is <name>-gateway in the given group."
-  }
-}
-
 run "existing_cluster" {
   command = plan
 
@@ -266,6 +198,10 @@ run "existing_cluster" {
   assert {
     condition     = terraform_data.namespace.input.kubeconfig == "apiVersion: v1\nkind: Config\n# existing\n" && terraform_data.data_guard.triggers_replace[0] == "kubernetes_01EXISTING00000000000000000000"
     error_message = "kubectl uses the given kubeconfig; the volume is guarded against a change of cluster."
+  }
+  assert {
+    condition     = data.external.network_group[0].query.cluster == "kubernetes_01EXISTING00000000000000000000" && data.external.network_group[0].query.kubeconfig == "apiVersion: v1\nkind: Config\n# existing\n"
+    error_message = "With cluster.id, the module reads the Network Group of that cluster."
   }
 }
 
@@ -285,6 +221,7 @@ run "node_group" {
   variables {
     cluster_topology = { type = "DEDICATED_COMPUTE", flavor = "S" }
     node_group       = { flavor = "XL", size = 2 }
+    node_port        = null
   }
 
   assert {
@@ -296,8 +233,8 @@ run "node_group" {
     error_message = "The node group belongs to the cluster of the module."
   }
   assert {
-    condition     = [for i in [for d in split("\n---\n", terraform_data.objects.input) : yamldecode(d)] : i.spec.template.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].key if contains(["StatefulSet", "Deployment"], i.kind)] == ["node-role.kubernetes.io/control-plane", "node-role.kubernetes.io/control-plane"]
-    error_message = "With a node group, GreyCat and the gateway avoid the control plane."
+    condition     = [for i in [for d in split("\n---\n", terraform_data.objects.input) : yamldecode(d)] : i.spec.template.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].key if i.kind == "StatefulSet"] == ["node-role.kubernetes.io/control-plane"]
+    error_message = "With a node group, GreyCat avoids the control plane."
   }
 }
 
@@ -311,37 +248,107 @@ run "dedicated_compute_without_node_group_refused" {
   expect_failures = [clevercloud_kubernetes.this]
 }
 
-run "gateway_port_outside_the_free_range_refused" {
+run "node_port" {
   command = plan
 
   variables {
-    gateway = { port = 51820 }
-  }
-
-  expect_failures = [var.gateway]
-}
-
-run "gateway_mtu_refused" {
-  command = plan
-
-  variables {
-    gateway = { mtu = 100 }
-  }
-
-  expect_failures = [var.gateway]
-}
-
-run "gateway_settings" {
-  command = plan
-
-  variables {
-    gateway = { port = 50001, mtu = 1400, peer_name = "metrics-gateway" }
+    node_port = 32767
   }
 
   assert {
-    condition     = data.external.gateway[0].query.peer_name == "metrics-gateway" && terraform_data.gateway_peer[0].triggers_replace[2] == "metrics-gateway"
-    error_message = "The peer takes gateway.peer_name; a new name replaces the peer."
+    condition     = [for i in [for d in split("\n---\n", terraform_data.objects.input) : yamldecode(d)] : i.spec.ports[0].nodePort if i.kind == "Service"] == [32767] && endswith(output.greycat_private_url, ".cc-ng.cloud:32767")
+    error_message = "node_port is the port of the Service on the nodes, and of greycat_private_url."
   }
+}
+
+run "no_node_port" {
+  command = plan
+
+  variables {
+    node_port = null
+  }
+
+  assert {
+    condition     = [for i in [for d in split("\n---\n", terraform_data.objects.input) : yamldecode(d)] : i.spec if i.kind == "Service"] == [{ selector = { app = "greycat" }, ports = [{ name = "http", port = 8080, targetPort = 8080 }] }]
+    error_message = "Without node_port, the Service greycat is a ClusterIP Service, for kubectl port-forward."
+  }
+  assert {
+    condition     = [for i in [for d in split("\n---\n", terraform_data.objects.input) : yamldecode(d)] : i.spec.ingress if i.kind == "NetworkPolicy"] == [[]]
+    error_message = "Without node_port, the NetworkPolicy lets nothing in through the network."
+  }
+  assert {
+    condition     = length(data.external.network_group) == 0 && output.network_group == null && output.greycat_private_url == null
+    error_message = "Without node_port, the module reads no Network Group and gives no private address."
+  }
+  assert {
+    condition     = output.port_forward_command == "kubectl --kubeconfig kubeconfig -n greycat port-forward svc/greycat 18080:8080"
+    error_message = "Without node_port, GreyCat is reached through kubectl port-forward."
+  }
+}
+
+run "node_port_with_a_node_group_refused" {
+  command = plan
+
+  variables {
+    cluster_topology = { type = "DEDICATED_COMPUTE", flavor = "S" }
+    node_group       = { flavor = "XL", size = 1 }
+  }
+
+  expect_failures = [terraform_data.objects]
+}
+
+run "node_port_with_a_replicated_control_plane_refused" {
+  command = plan
+
+  variables {
+    cluster_topology = { type = "ALL_IN_ONE", flavor = "XL", replication_factor = 3 }
+  }
+
+  expect_failures = [terraform_data.objects]
+}
+
+run "replicated_control_plane_without_node_port" {
+  command = plan
+
+  variables {
+    cluster_topology = { type = "ALL_IN_ONE", flavor = "XL", replication_factor = 3 }
+    node_port        = null
+  }
+
+  assert {
+    condition     = clevercloud_kubernetes.this[0].topology.replication_factor == 3 && output.greycat_private_url == null
+    error_message = "Without node_port, a cluster of several nodes stays allowed."
+  }
+}
+
+run "node_port_below_the_range_refused" {
+  command = plan
+
+  variables {
+    node_port = 29999
+  }
+
+  expect_failures = [var.node_port]
+}
+
+run "node_port_above_the_range_refused" {
+  command = plan
+
+  variables {
+    node_port = 32768
+  }
+
+  expect_failures = [var.node_port]
+}
+
+run "node_port_not_whole_refused" {
+  command = plan
+
+  variables {
+    node_port = 30880.5
+  }
+
+  expect_failures = [var.node_port]
 }
 
 run "cache_above_the_memory_limit_refused" {

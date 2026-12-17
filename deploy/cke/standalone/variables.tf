@@ -12,7 +12,6 @@ locals {
   kubernetes_name_pattern   = "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
   memory_pattern            = "^([1-9][0-9]{0,5})(Mi|Gi)$"
   cache_pattern             = "^([1-9][0-9]{0,5})(KB|MB|GB|TB)$"
-  peer_name_pattern         = "^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$"
   image_pattern             = "^[a-z0-9][a-z0-9._/:@-]{0,254}$"
 }
 
@@ -29,7 +28,7 @@ variable "organisation" {
 }
 
 variable "clever_token" {
-  description = "OAuth token of the Clever Cloud account (clever login). The gateway steps sign their Clever Cloud API requests with it to create, read and remove the external peer of the Network Group."
+  description = "OAuth token of the Clever Cloud account (clever login). The module signs its Clever Cloud API requests with it: to read the Network Group of the cluster, and to remove the WireGuard gateway of an installation that has one (upgrade.tf)."
   type        = string
   sensitive   = true
 }
@@ -41,7 +40,7 @@ variable "clever_secret" {
 }
 
 variable "name" {
-  description = "Prefix for the names of the cluster, the node group, the Network Group and the gateway peer of this installation."
+  description = "Prefix for the names of the cluster and the node group of this installation."
   type        = string
   default     = "greycat"
 
@@ -51,16 +50,14 @@ variable "name" {
   }
 }
 
-variable "network_group" {
-  description = "Private network that reaches GreyCat through the WireGuard gateway, an external peer of the group (a CKE cluster cannot join a Network Group). {} (default): the module creates <name>-network. { id = \"ng_...\" }: the gateway joins that existing group. null: no gateway; GreyCat is then reachable through kubectl port-forward only."
-  type = object({
-    id = optional(string)
-  })
-  default = {}
+variable "node_port" {
+  description = "Port of GreyCat on the node of the cluster (a NodePort), from 30000 to 32767. Members of the Network Group of the cluster reach GreyCat there, at greycat_private_url; a NetworkPolicy refuses every other source. Unique in the cluster: give each installation that shares a cluster its own. Refused on a cluster that may have more than one node: it needs no node_group and a replication_factor of 1, and a cluster given in cluster must be ALL_IN_ONE with a replication factor of 1 and list one node. Null: no NodePort, a ClusterIP Service only; GreyCat is then reached through kubectl port-forward, and network_group and greycat_private_url are null."
+  type        = number
+  default     = 30880
 
   validation {
-    condition     = try(var.network_group.id, null) == null || can(regex("^ng_[0-9a-f-]+$", coalesce(try(var.network_group.id, null), "-")))
-    error_message = "network_group.id is the ID of a Network Group: ng_..."
+    condition     = var.node_port == null || try(var.node_port >= 30000 && var.node_port <= 32767 && floor(var.node_port) == var.node_port, false)
+    error_message = "node_port is a whole number from 30000 to 32767, the NodePort range of the cluster, or null."
   }
 }
 
@@ -250,7 +247,7 @@ variable "greycat_settings" {
   }
   validation {
     condition     = alltrue([for k in keys(var.greycat_settings) : !contains(["GC_STORE_DIR", "GC_CACHE", "GC_PORT", "GC_ADMIN_ROLE"], k) && !endswith(k, "_PASSWORD")])
-    error_message = "greycat_settings cannot set GC_STORE_DIR, GC_CACHE or a password, which the module sets, GC_ADMIN_ROLE, set through admin_role, nor GC_PORT, which the Service and the gateway expect at 8080."
+    error_message = "greycat_settings cannot set GC_STORE_DIR, GC_CACHE or a password, which the module sets, GC_ADMIN_ROLE, set through admin_role, nor GC_PORT, which the Service and the NetworkPolicy expect at 8080."
   }
   validation {
     condition     = alltrue([for k in keys(var.greycat_settings) : !can(regex(local.test_setting_pattern, k))])
@@ -338,7 +335,7 @@ variable "cluster_topology" {
 }
 
 variable "node_group" {
-  description = "Node group of the cluster, <name>-nodes: flavor and number of nodes. Null (default): none, GreyCat runs on the machines of an ALL_IN_ONE control plane. The organisation quota counts the control plane and the nodes together. With a node group, GreyCat and the gateway avoid the control plane nodes."
+  description = "Node group of the cluster, <name>-nodes: flavor and number of nodes. Null (default): none, GreyCat runs on the machines of an ALL_IN_ONE control plane. The organisation quota counts the control plane and the nodes together. With a node group, GreyCat avoids the control plane nodes."
   type = object({
     flavor = string
     size   = number
@@ -356,7 +353,7 @@ variable "node_group" {
 }
 
 variable "namespace" {
-  description = "Kubernetes namespace of GreyCat and of the gateway."
+  description = "Kubernetes namespace of GreyCat."
   type        = string
   default     = "greycat"
 
@@ -436,37 +433,8 @@ variable "greycat_start_seconds" {
   }
 }
 
-variable "late_members" {
-  description = "IDs of the members of network_group that the same apply creates after the gateway, such as an application that reaches GreyCat through greycat_private_url (a root module cannot create it earlier: it needs that address). The gateway configuration is synced again once they exist, so that it knows them. Without them, the one sync of each apply comes first."
-  type        = list(string)
-  default     = []
-}
-
-variable "gateway" {
-  description = "WireGuard gateway, the external peer of network_group that forwards port 8080 to GreyCat. port: its UDP listen port, from 50000 to 50999, the only range that the platform does not throttle. mtu: the MTU inside the tunnel. peer_name: its label in the group, <name>-gateway by default, unique in the group."
-  type = object({
-    port      = optional(number, 50500)
-    mtu       = optional(number, 1280)
-    peer_name = optional(string)
-  })
-  default = {}
-
-  validation {
-    condition     = var.gateway.port >= 50000 && var.gateway.port <= 50999 && floor(var.gateway.port) == var.gateway.port
-    error_message = "gateway.port is a whole number from 50000 to 50999: outside it, the platform caps the tunnel's UDP at 1,000 packets per second."
-  }
-  validation {
-    condition     = var.gateway.mtu >= 576 && var.gateway.mtu <= 9000 && floor(var.gateway.mtu) == var.gateway.mtu
-    error_message = "gateway.mtu is a whole number from 576 to 9000."
-  }
-  validation {
-    condition     = var.gateway.peer_name == null || can(regex(local.peer_name_pattern, coalesce(var.gateway.peer_name, "-")))
-    error_message = "gateway.peer_name is 1 to 63 letters, digits, dots, underscores and hyphens, starting with a letter or a digit."
-  }
-}
-
 variable "base_image" {
-  description = "Container image of the GreyCat pod and of the gateway: a Debian release, on which the pods install what they need at each start."
+  description = "Container image of the GreyCat pod: a Debian release, on which the pod installs what it needs at each start."
   type        = string
   default     = "debian:trixie-slim"
 

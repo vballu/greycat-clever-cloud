@@ -4,7 +4,7 @@
 # program.commit: the init container fetch (fetch.sh) fetches it and assembles the server folder, which the
 # container greycat builds, then starts with the launcher.
 #
-# Names: StatefulSet and Service `greycat`, volume `greycat-store`, ConfigMap `greycat-fetch`, Secrets
+# Names: StatefulSet, Service and NetworkPolicy `greycat`, volume `greycat-store`, ConfigMap `greycat-fetch`, Secrets
 # `greycat-accounts` (GC_ADMIN_PASSWORD and the password of each account), `greycat-read-tokens` (the read tokens of
 # the code and of the program, read by the init container only) and `greycat-restore` (optional, see README.md).
 # Every value of the module goes in through jsonencode: quoted, so that YAML reads a string whatever it holds (a digest
@@ -157,6 +157,34 @@ spec:
             secretName: greycat-read-tokens
             defaultMode: 0400
 ---
+# Port 8080 of GreyCat takes connections from the range of addresses of the Network Group of the cluster, with a
+# NodePort, and from nowhere else: the other pods of the cluster are refused. Cilium lets in, whatever the policy, what
+# comes from the node itself: the probes of the kubelet, the pods on the host network and the processes of the node.
+# kubectl port-forward enters the pod without the network. Without a NodePort, no ingress at all.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: greycat
+  namespace: ${jsonencode(namespace)}
+  labels: ${jsonencode(labels)}
+spec:
+  podSelector:
+    matchLabels: {app: greycat}
+  policyTypes: ["Ingress"]
+%{ if node_port != null ~}
+  ingress:
+    - from:
+        - ipBlock: {cidr: ${jsonencode(network)}}
+      ports:
+        - {protocol: TCP, port: 8080}
+%{ else ~}
+  ingress: []
+%{ endif ~}
+---
+# With node_port, members of the Network Group of the cluster reach GreyCat on that port of the node, whose address in
+# the group is the domain name of the member kubernetes-apiserver_<ID> (main.tf). Local: the node hands each connection
+# to the pod with the address of its caller, which the NetworkPolicy above checks; with Cluster, a connection that a
+# node forwards to the pod on another node would come from that node. The ClusterIP serves kubectl port-forward.
 apiVersion: v1
 kind: Service
 metadata:
@@ -164,6 +192,14 @@ metadata:
   namespace: ${jsonencode(namespace)}
   labels: ${jsonencode(labels)}
 spec:
+%{ if node_port != null ~}
+  type: NodePort
+  externalTrafficPolicy: Local
+%{ endif ~}
   selector: {app: greycat}
   ports:
+%{ if node_port != null ~}
+    - {name: http, port: 8080, targetPort: 8080, nodePort: ${jsonencode(node_port)}}
+%{ else ~}
     - {name: http, port: 8080, targetPort: 8080}
+%{ endif ~}

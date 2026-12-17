@@ -11,7 +11,7 @@ module "greycat" {
   clever_token           = var.clever_token
   clever_secret          = var.clever_secret
   name                   = var.name
-  network_group          = var.network_group
+  node_port              = var.node_port
   code                   = var.code
   signers                = var.signers
   program                = var.program
@@ -34,8 +34,6 @@ module "greycat" {
   volume_size            = var.volume_size
   storage_class          = var.storage_class
   greycat_start_seconds  = var.greycat_start_seconds
-  late_members           = var.late_members
-  gateway                = var.gateway
   base_image             = var.base_image
   force_destroy_data     = var.force_destroy_data
 }

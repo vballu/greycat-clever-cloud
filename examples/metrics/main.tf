@@ -12,10 +12,6 @@ locals {
   # Off (0): no setting at all, which the program reads as off. The launcher's range is 1 to 8760 (its whole numbers
   # start at 1): it refuses "0", and the start stops.
   program_settings = var.backup_hours == 0 ? {} : { METRICS_BACKUP_HOURS = tostring(var.backup_hours) }
-
-  # On cke, the members of the Network Group that this apply creates after the gateway: the gateway is synced again
-  # once they exist (deploy/cke, late_members).
-  gateway_late_members = var.loader == null ? [] : [clevercloud_linux.loader[0].id]
 }
 
 module "linux" {
@@ -64,7 +60,6 @@ module "cke" {
   start_check            = local.start_check
   program_settings       = local.program_settings
   greycat_settings       = var.greycat_settings
-  late_members           = local.gateway_late_members
   greycat_cache          = var.greycat_cache
   greycat_cpu            = var.greycat_cpu
   greycat_memory_request = var.greycat_memory_request
@@ -72,5 +67,6 @@ module "cke" {
   volume_size            = var.volume_size
   cluster                = var.cluster
   cluster_topology       = var.cluster_topology
+  node_port              = var.node_port
   force_destroy_data     = var.force_destroy_data
 }

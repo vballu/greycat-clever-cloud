@@ -7,21 +7,14 @@
                              be ready, and fails with its last log lines otherwise, or as soon as one of its containers
                              stopped with an error and restarts.
     cke.py delete-namespace  deletes the namespace NAMESPACE, and with it every object and the volume of the store.
-    cke.py gateway-remove    removes the peer PEER_NAME and its parent member from NETWORK_GROUP, then the gateway
-                             objects of NAMESPACE.
-    cke.py gateway-address   prints {"id": ..., "ip": ...}, the ID and the address of the peer in the group, or empty
-                             strings without one (OpenTofu external data source; query: clever_token,
-                             clever_secret, organisation, network_group, peer_name).
-
-The steps of scripts/gateway_wireguard.sh, which sets the configuration of the gateway:
-    cke.py gateway-wait      waits, LATE_MEMBERS_WAIT_SECONDS at most (600 by default), until each member of
-                             LATE_MEMBERS (IDs separated by commas) has a peer with a public key in NETWORK_GROUP: a
-                             configuration read before would leave them out.
-    cke.py gateway-config    makes sure that the external peer PEER_NAME of NETWORK_GROUP exists with the public key
-                             PUBLIC_KEY (created, or created again when its key differs), then prints its WireGuard
-                             configuration, with the slot of its private key.
-    cke.py new-key           prints a new WireGuard private key.
-    cke.py public-key        prints the public key of the private key read on standard input.
+    cke.py network-group     prints {"id": ..., "network": ..., "domain": ...}: the Network Group of the cluster, its
+                             range of addresses and the domain name of the member of its node, for a cluster that is
+                             ALL_IN_ONE with a replication factor of 1 and where kubectl finds one node only (OpenTofu
+                             external data source; query: clever_token, clever_secret, organisation, cluster,
+                             kubeconfig).
+    cke.py gateway-remove    removes the WireGuard gateway of an installation that has one (upgrade.tf): the external
+                             peer PEER_NAME and its parent member from NETWORK_GROUP, then the objects
+                             gateway-wireguard of NAMESPACE.
 
 kubectl reads the kubeconfig KUBECONFIG_CONTENT from a temporary file of mode 0600, removed afterwards. The Clever Cloud
 API (CLEVER_API, https://api.clever-cloud.com by default) gets ORGANISATION, and requests signed with CLEVER_TOKEN and
@@ -29,8 +22,8 @@ CLEVER_SECRET by oauth_header of deploy/linux/scripts/stack.py. Secrets go throu
 0600 and standard input, never a command line. Every wait is bounded. Errors name what failed, never a secret.
 """
 
-import base64
 import contextlib
+import ipaddress
 import json
 import os
 import re
@@ -40,7 +33,6 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-import uuid
 from decimal import Decimal
 from importlib.util import module_from_spec, spec_from_file_location
 
@@ -57,22 +49,20 @@ class CkeError(Exception):
 
 ORGANISATION = re.compile(r"(orga|user)_[0-9a-f-]+")
 NETWORK_GROUP = re.compile(r"ng_[0-9a-f-]+")
+CLUSTER = re.compile(r"kubernetes_[0-9A-Za-z]+")
 PEER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
 NAMESPACE = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
+# A domain name of a member of a Network Group, such as kubernetes-apiserver_<cluster>.m.<group>.cc-ng.cloud.
+DOMAIN = re.compile(r"[A-Za-z0-9_-]{1,63}(\.[A-Za-z0-9_-]{1,63}){1,8}")
+# The member that CKE puts in the Network Group of a cluster: kubernetes-apiserver_ then the cluster ID without its
+# prefix kubernetes_. Its peers are the nodes.
+APISERVER_MEMBER = "kubernetes-apiserver_"
 KUBECTL_SECONDS = 300  # longest time of one kubectl command
-API_WAIT_SECONDS = 600  # longest wait for the API of a new cluster
-PLATFORM_WAIT_SECONDS = 60  # longest wait for the Network Group to show a member or a peer created or removed
-# Longest wait for each late member to have a peer in the group: an application joins it with its instance, which
-# starts after the deployment of the application (a build included), not when OpenTofu creates the application.
-LATE_MEMBERS_WAIT_SECONDS = 600
-MEMBER_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
-# A WireGuard key: 32 bytes in base64.
-WIREGUARD_KEY = re.compile(r"[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]=")
-SECRET = "gateway-wireguard"
-DEPLOYMENT = "gateway-wireguard"
+API_WAIT_SECONDS = 600  # longest wait for the API, or the Network Group, of a new cluster
+PLATFORM_WAIT_SECONDS = 60  # longest wait for the Network Group to drop a peer or a member removed
+GATEWAY = "gateway-wireguard"  # the Deployment and the Secret of a WireGuard gateway
 CLAIM = "greycat-store"
 STATEFULSET = "greycat"
-NG_DOMAIN = "cc-ng.cloud"
 
 
 def setting(env, name, pattern=None):
@@ -82,13 +72,6 @@ def setting(env, name, pattern=None):
     if pattern is not None and not pattern.fullmatch(value):
         raise CkeError(f"{name} has unexpected characters")
     return value
-
-
-def whole(env, name, lowest, highest, why=""):
-    value = env.get(name) or ""
-    if not re.fullmatch(r"[1-9][0-9]{0,5}", value) or not lowest <= int(value) <= highest:
-        raise CkeError(f"{name} is a whole number from {lowest} to {highest}{why}, got {value!r}")
-    return int(value)
 
 
 # --- Waits ------------------------------------------------------------------------------------------------------------
@@ -260,51 +243,7 @@ def delete_namespace(env, sleep=time.sleep):
                          f"the namespace {namespace} cannot be deleted", seconds=660), end="")
 
 
-# --- WireGuard keys (X25519, RFC 7748) --------------------------------------------------------------------------------
-
-P = 2 ** 255 - 19
-
-
-def x25519(scalar, point):
-    """The X25519 function of RFC 7748, on 32-byte strings."""
-    k = bytearray(scalar)
-    k[0] &= 248
-    k[31] &= 127
-    k[31] |= 64
-    n = int.from_bytes(k, "little")
-    x1 = int.from_bytes(point, "little") & ((1 << 255) - 1)
-    x2, z2, x3, z3, swap = 1, 0, x1, 1, 0
-    for t in reversed(range(255)):
-        bit = (n >> t) & 1
-        swap ^= bit
-        if swap:
-            x2, x3, z2, z3 = x3, x2, z3, z2
-        swap = bit
-        a, b = (x2 + z2) % P, (x2 - z2) % P
-        aa, bb = a * a % P, b * b % P
-        e = (aa - bb) % P
-        c, d = (x3 + z3) % P, (x3 - z3) % P
-        da, cb = d * a % P, c * b % P
-        x3, z3 = (da + cb) ** 2 % P, x1 * (da - cb) ** 2 % P
-        x2, z2 = aa * bb % P, e * (aa + 121665 * e) % P
-    if swap:
-        x2, z2 = x3, z3
-    return (x2 * pow(z2, P - 2, P) % P).to_bytes(32, "little")
-
-
-def new_private_key():
-    key = bytearray(os.urandom(32))
-    key[0] &= 248
-    key[31] &= 127
-    key[31] |= 64
-    return base64.b64encode(bytes(key)).decode()
-
-
-def public_key(private):
-    return base64.b64encode(x25519(base64.b64decode(private), (9).to_bytes(32, "little"))).decode()
-
-
-# --- Network Group API ------------------------------------------------------------------------------------------------
+# --- Clever Cloud API ------------------------------------------------------------------------------------------------
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     """A redirect is an error: the signed Authorization header never goes to another address."""
@@ -317,33 +256,31 @@ OPENER = urllib.request.build_opener(NoRedirect)
 
 
 class Api:
-    def __init__(self, env):
+    """Signed requests about one object of the Clever Cloud API: its address is path, under CLEVER_API."""
+
+    def __init__(self, env, path, name):
         self.token = setting(env, "CLEVER_TOKEN")
         self.secret = setting(env, "CLEVER_SECRET")
-        organisation = setting(env, "ORGANISATION", ORGANISATION)
-        self.group = setting(env, "NETWORK_GROUP", NETWORK_GROUP)
+        self.name = name
         # https only: stack.api_base refuses any other address, but the local one of the tests.
         try:
             base = stack.api_base(env)
         except stack.StackError as error:
             raise CkeError(str(error)) from None
-        self.base = f"{base}/v4/networkgroups/organisations/{organisation}/networkgroups/{self.group}"
+        self.base = f"{base}{path}"
 
-    def request(self, method, path="", body=None, missing_ok=False):
+    def request(self, method, path="", missing_ok=False):
         """The body of the answer, or None for a 404 when missing_ok."""
-        data = None if body is None else json.dumps(body).encode()
-        request = urllib.request.Request(self.base + path, data=data, method=method)
+        request = urllib.request.Request(self.base + path, method=method)
         request.add_header("Authorization", stack.oauth_header(self.token, self.secret))
         request.add_header("Accept", "application/json")
-        if data is not None:
-            request.add_header("Content-Type", "application/json")
         try:
             with OPENER.open(request, timeout=60) as answer:  # nosec B310
                 return answer.read().decode()
         except urllib.error.HTTPError as error:
             if missing_ok and error.code == 404:
                 return None
-            raise CkeError(f"Clever Cloud refused {method} {path or '/'} on {self.group} (HTTP {error.code})") from None
+            raise CkeError(f"Clever Cloud refused {method} {path or '/'} on {self.name} (HTTP {error.code})") from None
         except (urllib.error.URLError, TimeoutError) as error:
             raise CkeError(f"Clever Cloud did not answer {method} {path or '/'}: {getattr(error, 'reason', error)}") from None
 
@@ -351,151 +288,140 @@ class Api:
         text = self.request("GET", missing_ok=missing_ok)
         return None if text is None else json.loads(text)
 
-    def peers(self, name):
-        group = self.read()
-        return [p for p in group.get("peers") or [] if p.get("label") == name]
 
-    def one_peer(self, name):
-        found = self.peers(name)
-        if len(found) > 1:
-            raise CkeError(f"{len(found)} peers of {self.group} are named {name}: a peer name is unique in its group, "
-                           "remove the others or choose gateway.peer_name")
-        return found[0] if found else None
+def group_api(env, group):
+    organisation = setting(env, "ORGANISATION", ORGANISATION)
+    return Api(env, f"/v4/networkgroups/organisations/{organisation}/networkgroups/{group}", group)
 
-    def create_peer(self, name, key, sleep=time.sleep):
-        """The external peer, with a parent member of its own, as clever ng create external makes it."""
-        member = f"external_{uuid.uuid4()}"
-        self.request("POST", "/members", {"id": member, "label": f"Parent of {name}", "kind": "EXTERNAL",
-                                          "domainName": f"{member}.m.{self.group}.{NG_DOMAIN}"})
-        wait_until(lambda: any(m.get("id") == member for m in self.read().get("members") or []),
-                   PLATFORM_WAIT_SECONDS, f"the parent member of {name} does not show in {self.group}", sleep=sleep)
-        try:
-            self.request("POST", "/external-peers", {"peerRole": "CLIENT", "publicKey": key, "label": name,
-                                                     "parentMember": member})
-        except CkeError:
-            # A parent member without its peer would stay in the group for ever: it goes with the failure.
-            self.request("DELETE", f"/members/{member}", missing_ok=True)
+
+# --- The Network Group of the cluster ---------------------------------------------------------------------------------
+
+# The private ranges of IPv4 (RFC 1918): a Network Group takes its range of addresses in one of them, a /16.
+PRIVATE = [ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+
+
+def check_network(value):
+    """The range of addresses of the group, such as 10.105.0.0/16: a private IPv4 network, /16 or narrower."""
+    try:
+        network = ipaddress.IPv4Network(value or "")
+    except ValueError:
+        network = None
+    if network is None or network.prefixlen < 16 or not any(network.subnet_of(p) for p in PRIVATE):
+        raise CkeError(f"the Network Group gives {value!r} as its range of addresses, not a private IPv4 network of "
+                       "/16 or narrower")
+    return str(network)
+
+
+def count_nodes(config):
+    """(nodes, cause): the number of nodes that the API of the cluster lists, 0 while it lists none or does not answer
+    yet, and the last line kubectl wrote on standard error, such as the cause of a kubeconfig it cannot use."""
+    try:
+        run = kubectl(config, ["get", "nodes", "-o", "name"], seconds=30)
+    except CkeError as error:
+        if "not installed" in str(error):
             raise
-        return wait_until(lambda: self.one_peer(name), PLATFORM_WAIT_SECONDS,
-                          f"the peer {name} does not show in {self.group}", sleep=sleep)
-
-    def remove_peer(self, peer, sleep=time.sleep):
-        self.request("DELETE", f"/external-peers/{peer['id']}", missing_ok=True)
-        wait_until(lambda: all(p.get("id") != peer["id"] for p in self.read().get("peers") or []),
-                   PLATFORM_WAIT_SECONDS, f"the peer {peer['id']} is still in {self.group}", sleep=sleep)
-        parent = peer.get("parentMember")
-        if parent:
-            self.request("DELETE", f"/members/{parent}", missing_ok=True)
-            wait_until(lambda: all(m.get("id") != parent for m in self.read().get("members") or []),
-                       PLATFORM_WAIT_SECONDS, f"the member {parent} is still in {self.group}", sleep=sleep)
-
-    def configuration(self, peer):
-        text = self.request("GET", f"/peers/{peer['id']}/wireguard/configuration")
-        if text.startswith('"'):
-            text = json.loads(text)
-        return text
+        return 0, str(error)
+    # kubectl writes its errors on standard error: a failed listing counts no node
+    errors = [line.strip() for line in run.stderr.splitlines() if line.strip()]
+    return len([line for line in run.stdout.splitlines() if line.strip()]), errors[-1] if errors else ""
 
 
-def interface_address(config):
-    """The address of the peer in its group: Address of [Interface]."""
-    section = ""
-    for line in config.splitlines():
-        line = line.strip()
-        if line.startswith("["):
-            section = line
-        elif section == "[Interface]" and re.match(r"Address\s*=", line):
-            address = line.split("=", 1)[1].strip().split(",")[0].split("/")[0].strip()
-            if re.fullmatch(r"[0-9]{1,3}(\.[0-9]{1,3}){3}", address):
-                return address
-    raise CkeError("the configuration of the peer has no IPv4 Address under [Interface]")
+def network_group(query, sleep=time.sleep, seconds=API_WAIT_SECONDS, say=None):
+    """{"id": ..., "network": ..., "domain": ...}: the Network Group that CKE made for the cluster, its range of
+    addresses, and the domain name of its member kubernetes-apiserver_<ID> (the cluster kubernetes_<ID>), whose peer is
+    the node. Refuses a cluster that may have more than one node, since the Service answers on the node that runs
+    GreyCat only: another topology than ALL_IN_ONE with a replication factor of 1 (the other topologies list their
+    workers only), or more than one node listed. A cluster just created may show none of the group, its member and its
+    node yet, and its group may answer 404 for a while: waits for all three, seconds at most.
+
+    say writes on standard error, which OpenTofu shows only when the data source fails: there, the error of a wait that
+    ran out comes after the line that says what it waited for."""
+    say = say or (lambda text: print(text, file=sys.stderr))
+    env = {"CLEVER_TOKEN": query.get("clever_token"), "CLEVER_SECRET": query.get("clever_secret"),
+           "ORGANISATION": query.get("organisation"), "CLUSTER": query.get("cluster"),
+           "KUBECONFIG_CONTENT": query.get("kubeconfig"), "CLEVER_API": os.environ.get("CLEVER_API")}
+    organisation = setting(env, "ORGANISATION", ORGANISATION)
+    cluster = setting(env, "CLUSTER", CLUSTER)
+    setting(env, "KUBECONFIG_CONTENT")
+    member = APISERVER_MEMBER + cluster.removeprefix("kubernetes_")
+    cluster_api = Api(env, f"/v4/kubernetes/organisations/{organisation}/clusters/{cluster}", cluster)
+    one_node = ("node_port serves a cluster of one node only, since GreyCat answers on the node it runs on. Set "
+                "node_port = null, and reach GreyCat through kubectl port-forward")
+
+    def found():
+        read = cluster_api.read()
+        topology = read.get("topologyConfig") or {}
+        if topology.get("topology") != "ALL_IN_ONE" or topology.get("replicationFactor") != 1:
+            raise CkeError(f"the cluster {cluster} is {topology.get('topology')} with a replication factor of "
+                           f"{topology.get('replicationFactor')}, not ALL_IN_ONE with 1: {one_node}")
+        group = read.get("networkGroupId")
+        if not group:
+            return None
+        if not NETWORK_GROUP.fullmatch(group):
+            raise CkeError(f"the cluster {cluster} names a Network Group with unexpected characters")
+        read = group_api(env, group).read(missing_ok=True)
+        domain = next((m.get("domainName") for m in (read or {}).get("members") or [] if m.get("id") == member), None)
+        if not domain:
+            return None
+        if not DOMAIN.fullmatch(domain):
+            raise CkeError(f"the member {member} has a domain name with unexpected characters")
+        return {"id": group, "network": check_network(read.get("networkIp")), "domain": domain}
+
+    began, cause = [], [""]
+
+    def check(config):
+        result = found()
+        nodes, cause[0] = (0, "") if result is None else count_nodes(config)
+        if nodes > 1:
+            raise CkeError(f"the cluster {cluster} has {nodes} nodes: {one_node}")
+        if not nodes:
+            if not began:
+                began.append(time.monotonic())
+                say(f"waiting for the cluster {cluster} to show its Network Group with the member {member}, and its "
+                    f"node, {seconds} s at most")
+            return None
+        return result
+
+    what = f"the cluster {cluster} shows no Network Group with its member {member} and its node"
+    with kubeconfig(env) as config:
+        try:
+            result = wait_until(lambda: check(config), seconds, what, sleep=sleep, every=10)
+        except CkeError as error:
+            # the wait ran out: the last word of kubectl names why it listed no node (a kubeconfig it cannot use)
+            if str(error).startswith(what) and cause[0]:
+                raise CkeError(f"{error}; kubectl said: {cause[0]}") from None
+            raise
+    if began:
+        say(f"the Network Group {result['id']} shows {member}, and the cluster its node, after "
+            f"{time.monotonic() - began[0]:.0f} s")
+    return result
 
 
-def late_members(env):
-    """The members to wait for (LATE_MEMBERS), and how long (LATE_MEMBERS_WAIT_SECONDS)."""
-    members = [m.strip() for m in (env.get("LATE_MEMBERS") or "").split(",") if m.strip()]
-    for member in members:
-        if not MEMBER_ID.fullmatch(member):
-            raise CkeError(f"LATE_MEMBERS holds {member!r}, which is not the ID of a member, such as app_...")
-    seconds = whole(env, "LATE_MEMBERS_WAIT_SECONDS", 1, 86400) if env.get("LATE_MEMBERS_WAIT_SECONDS") else \
-        LATE_MEMBERS_WAIT_SECONDS
-    return members, seconds
+# --- Removal of a WireGuard gateway -----------------------------------------------------------------------------------
 
-
-def wait_members(api, members, seconds, sleep=time.sleep, clock=time.monotonic, say=print, every=10):
-    """Returns once each member has a peer with a public key in the group (an application: one per running instance),
-    which the WireGuard configuration of the gateway then lists. Says what it waits for once, then each member that
-    joins. Past `seconds`, stops the apply."""
-    began, waiting = clock(), list(members)
-    say(f"waiting for {', '.join(waiting)} to have a peer in {api.group}, {seconds} s at most, before the sync")
-    while True:
-        peers = api.read().get("peers") or []
-        joined = [m for m in waiting if any(p.get("parentMember") == m and p.get("publicKey") for p in peers)]
-        for member in joined:
-            say(f"{member} has a peer in {api.group} after {clock() - began:.0f} s")
-        waiting = [m for m in waiting if m not in joined]
-        if not waiting:
-            return
-        left = seconds - (clock() - began)
-        if left <= 0:
-            raise CkeError(f"{', '.join(waiting)} still has no peer in {api.group} after {seconds} s: its instance has "
-                           "not joined the group (still deploying, or stopped). The gateway would not know it: once it "
-                           "runs, run tofu apply again")
-        sleep(min(every, left))
-
-
-def gateway_wait(env, sleep=time.sleep, clock=time.monotonic):
-    members, seconds = late_members(env)
-    api = Api(env)
-    if members:
-        wait_members(api, members, seconds, sleep, clock)
-
-
-def gateway_config(env, sleep=time.sleep):
-    """The WireGuard configuration of the peer PEER_NAME with the key PUBLIC_KEY, created (again) when needed."""
-    name = setting(env, "PEER_NAME", PEER_NAME)
-    key = setting(env, "PUBLIC_KEY", WIREGUARD_KEY)
-    api = Api(env)
-    peer = api.one_peer(name)
-    if peer is not None and peer.get("publicKey") != key:
-        print(f"the peer {name} has another key than the one of the Secret {SECRET}: created again, with a new address",
-              file=sys.stderr)
-        api.remove_peer(peer, sleep=sleep)
-        peer = None
-    if peer is None:
-        peer = api.create_peer(name, key, sleep=sleep)
-    return api.configuration(peer)
-
-
-def read_public_key(text):
-    """The public key of the private key text, or an error when it is not a WireGuard key."""
-    private = text.strip()
-    if not WIREGUARD_KEY.fullmatch(private):
-        raise CkeError("the private key is not a WireGuard key")
-    return public_key(private)
+def remove_peer(api, peer, sleep=time.sleep):
+    """Deletes the external peer, then its parent member, and waits until the group no longer shows them."""
+    api.request("DELETE", f"/external-peers/{peer['id']}", missing_ok=True)
+    wait_until(lambda: all(p.get("id") != peer["id"] for p in api.read().get("peers") or []),
+               PLATFORM_WAIT_SECONDS, f"the peer {peer['id']} is still in {api.name}", sleep=sleep)
+    parent = peer.get("parentMember")
+    if parent:
+        api.request("DELETE", f"/members/{parent}", missing_ok=True)
+        wait_until(lambda: all(m.get("id") != parent for m in api.read().get("members") or []),
+                   PLATFORM_WAIT_SECONDS, f"the member {parent} is still in {api.name}", sleep=sleep)
 
 
 def gateway_remove(env, sleep=time.sleep):
     namespace = setting(env, "NAMESPACE", NAMESPACE)
     name = setting(env, "PEER_NAME", PEER_NAME)
-    api = Api(env)
-    if api.read(missing_ok=True) is not None:
-        for peer in api.peers(name):
-            api.remove_peer(peer, sleep=sleep)
+    api = group_api(env, setting(env, "NETWORK_GROUP", NETWORK_GROUP))
+    group = api.read(missing_ok=True)
+    if group is not None:
+        for peer in [p for p in group.get("peers") or [] if p.get("label") == name]:
+            remove_peer(api, peer, sleep=sleep)
     with kubeconfig(env) as config:
-        kubectl_ok(config, ["-n", namespace, "delete", f"deployment/{DEPLOYMENT}", f"secret/{SECRET}",
+        kubectl_ok(config, ["-n", namespace, "delete", f"deployment/{GATEWAY}", f"secret/{GATEWAY}",
                             "--ignore-not-found"], "the gateway objects cannot be deleted")
-
-
-def gateway_address(query):
-    env = {"CLEVER_TOKEN": query.get("clever_token"), "CLEVER_SECRET": query.get("clever_secret"),
-           "ORGANISATION": query.get("organisation"),
-           "NETWORK_GROUP": query.get("network_group"), "CLEVER_API": os.environ.get("CLEVER_API")}
-    name = setting({"PEER_NAME": query.get("peer_name")}, "PEER_NAME", PEER_NAME)
-    api = Api(env)
-    peer = api.one_peer(name)
-    if peer is None:
-        return {"id": "", "ip": ""}
-    return {"id": peer["id"], "ip": interface_address(api.configuration(peer))}
 
 
 def main(argv):
@@ -505,21 +431,12 @@ def main(argv):
             apply(os.environ)
         elif action == ["delete-namespace"]:
             delete_namespace(os.environ)
-        elif action == ["gateway-wait"]:
-            gateway_wait(os.environ)
-        elif action == ["gateway-config"]:
-            print(gateway_config(os.environ))
-        elif action == ["new-key"]:
-            print(new_private_key())
-        elif action == ["public-key"]:
-            print(read_public_key(sys.stdin.read()))
+        elif action == ["network-group"]:
+            json.dump(network_group(json.load(sys.stdin)), sys.stdout)
         elif action == ["gateway-remove"]:
             gateway_remove(os.environ)
-        elif action == ["gateway-address"]:
-            json.dump(gateway_address(json.load(sys.stdin)), sys.stdout)
         else:
-            raise CkeError("usage: cke.py apply|delete-namespace|gateway-remove|gateway-address|gateway-wait|gateway-config|"
-                           "new-key|public-key")
+            raise CkeError("usage: cke.py apply|delete-namespace|network-group|gateway-remove")
     except CkeError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1

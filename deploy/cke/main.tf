@@ -1,5 +1,5 @@
 # GreyCat alone on Clever Kubernetes Engine: a GCL program of this repository, in one pod of a CKE cluster, its store
-# on a Ceph volume, reached from a Network Group through a WireGuard gateway (README.md).
+# on a Ceph volume, reached from the Network Group of the cluster on a NodePort (README.md).
 # The Kubernetes objects are the manifests of k8s/, rendered here and applied by kubectl (scripts/cke.py), never through
 # a Kubernetes provider: the cluster does not exist at plan time, and a module with a provider of its own could not
 # take count. standalone/ is the root configuration that deploys this module on its own.
@@ -15,10 +15,9 @@ locals {
   cluster_id     = local.create_cluster ? clevercloud_kubernetes.this[0].id : nonsensitive(var.cluster.id)
   kubeconfig     = local.create_cluster ? clevercloud_kubernetes.this[0].kubeconfig : var.cluster.kubeconfig
 
-  network_group_id = var.network_group == null ? null : (
-    try(var.network_group.id, null) == null ? module.network_group[0].id : var.network_group.id
-  )
-  peer_name = coalesce(var.gateway.peer_name, "${var.name}-gateway")
+  # The Network Group of the cluster: { id, network, domain } (data.external.network_group), or null without a
+  # NodePort.
+  network_group = var.node_port == null ? null : data.external.network_group[0].result
 
   # stack.py is the one of deploy/linux: both modules check the code the same way.
   stack = "${path.module}/../linux/scripts/stack.py"
@@ -109,12 +108,28 @@ resource "clevercloud_kubernetes_nodegroup" "this" {
 
 # --- Private network --------------------------------------------------------------------------------------------------
 
-# The same Network Group as deploy/linux creates; here the gateway peer joins it, not the cluster.
-module "network_group" {
-  source      = "../linux/modules/network-group"
-  count       = var.network_group != null && try(var.network_group.id, null) == null ? 1 : 0
-  name        = "${var.name}-network"
-  description = "Private network of GreyCat"
+# CKE gives each cluster, kubernetes_<ID>, a Network Group of its own, with one member, kubernetes-apiserver_<ID>,
+# whose peers are the nodes. An application that joins that group reaches GreyCat on its NodePort (k8s/greycat.yaml),
+# at the domain name of that member. The platform keeps the peers of the members of a group in sync when one restarts
+# or moves; an external peer, such as a WireGuard gateway pod, keeps the list of peers read when it was configured,
+# and loses a member that restarts. The provider does not expose the group of a cluster: scripts/cke.py reads it from
+# the API, with its range of addresses (for the NetworkPolicy) and the domain name of the member.
+#
+# The Service answers on the node that runs GreyCat only (externalTrafficPolicy Local, k8s/greycat.yaml), and the
+# domain name of the member points to its peers: a NodePort serves a cluster of one node only. The precondition refuses
+# the clusters of more than one node that the module creates (terraform_data.objects, kubernetes.tf). For any cluster,
+# the script refuses another topology than ALL_IN_ONE with a replication factor of 1 (the others list their workers
+# only in kubectl get nodes), then counts the nodes with kubectl.
+data "external" "network_group" {
+  count   = var.node_port == null ? 0 : 1
+  program = ["python3", local.cke, "network-group"]
+  query = {
+    clever_token  = var.clever_token
+    clever_secret = var.clever_secret
+    organisation  = var.organisation
+    cluster       = local.cluster_id
+    kubeconfig    = local.kubeconfig
+  }
 }
 
 # --- Data -------------------------------------------------------------------------------------------------------------
@@ -123,8 +138,8 @@ module "network_group" {
 # force_destroy_data was true at the last apply, and everything they come before is then kept.
 #
 # data_guard_early comes right after the namespace and before every other Kubernetes object: even when the first apply
-# fails after GreyCat has written to the volume (the wait for its start, the gateway), destroy stops at it, before the
-# namespace and the volume go.
+# fails after GreyCat has written to the volume (the wait for its start), destroy stops at it, before the namespace
+# and the volume go.
 resource "terraform_data" "data_guard_early" {
   triggers_replace = [local.cluster_id, var.namespace]
   input            = tostring(var.force_destroy_data)
@@ -140,8 +155,8 @@ resource "terraform_data" "data_guard_early" {
   }
 }
 
-# data_guard depends on the cluster, the Kubernetes objects, the gateway and the secrets: destroy, a change of
-# namespace, or a replacement of the cluster stops at it before anything goes, the gateway peer included.
+# data_guard depends on the cluster, the Kubernetes objects and the secrets: destroy, a change of namespace, or a
+# replacement of the cluster stops at it before anything goes.
 resource "terraform_data" "data_guard" {
   triggers_replace = [local.cluster_id, var.namespace]
   input            = tostring(var.force_destroy_data)
@@ -151,7 +166,6 @@ resource "terraform_data" "data_guard" {
     clevercloud_kubernetes_nodegroup.this,
     terraform_data.namespace,
     terraform_data.objects,
-    terraform_data.gateway_peer,
     random_password.admin,
     random_password.account,
   ]

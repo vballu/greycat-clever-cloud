@@ -1,10 +1,9 @@
-"""Tests of scripts/cke.py: kubectl steps against a fake kubectl, Network Group steps against a fake Network Group API
+"""Tests of scripts/cke.py: kubectl steps against a fake kubectl, Clever Cloud steps against a fake Clever Cloud API
 served on this machine (conftest.py). Nothing reaches a cluster or Clever Cloud.
 
 Every token, key and kubeconfig here is a fake test value, not a secret.
 """
 
-import base64
 import importlib.util
 import json
 import os
@@ -16,7 +15,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
-from conftest import CONFIG, KUBECONFIG, NG, ORG, SECRET, TOKEN
+from conftest import CLUSTER, DOMAIN, KUBECONFIG, MEMBER, NG, ORG, SECRET, TOKEN
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "cke.py"
@@ -32,26 +31,6 @@ def no_secret_on_command_lines(calls, *secrets):
     for call in calls:
         for secret in secrets:
             assert secret not in " ".join(call["argv"])
-
-
-PRIVATE = "UEcttzuR2WlmD5FUvq3A3UueCxolWNW++x/p65WgOEo="  # a WireGuard key: fake local test value (gitleaks:allow)
-
-
-# --- Keys -------------------------------------------------------------------------------------------------------------
-
-def test_x25519_matches_rfc_7748():
-    alice = bytes.fromhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
-    bob = bytes.fromhex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
-    assert cke.x25519(alice, (9).to_bytes(32, "little")).hex() == "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
-    shared = "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
-    assert cke.x25519(alice, cke.x25519(bob, (9).to_bytes(32, "little"))).hex() == shared
-    assert cke.x25519(bob, cke.x25519(alice, (9).to_bytes(32, "little"))).hex() == shared
-
-
-def test_a_new_private_key_is_a_clamped_wireguard_key():
-    key = base64.b64decode(cke.new_private_key())
-    assert len(key) == 32 and key[0] & 7 == 0 and key[31] & 128 == 0 and key[31] & 64
-    assert cke.new_private_key() != cke.new_private_key()
 
 
 # --- apply and delete-namespace ---------------------------------------------------------------------------------------
@@ -222,177 +201,173 @@ def test_a_smaller_volume_is_refused_before_anything_is_applied(kube, current, w
         assert [c["argv"][2] for c in kube.calls()][-1] == "apply"
 
 
-# --- gateway-config and gateway-wait (the steps of scripts/gateway_wireguard.sh) -------------------------------------
+# --- network-group ----------------------------------------------------------------------------------------------------
 
-def config_env(public=None, **changes):
-    env = {"CLEVER_TOKEN": TOKEN, "CLEVER_SECRET": SECRET, "ORGANISATION": ORG, "NETWORK_GROUP": NG,
-           "PEER_NAME": "test-gateway", "PUBLIC_KEY": public or cke.public_key(PRIVATE),
-           "CLEVER_API": os.environ.get("CLEVER_API", "http://127.0.0.1:9"), **changes}
-    return {k: v for k, v in env.items() if v is not None}
+QUERY = {"clever_token": TOKEN, "clever_secret": SECRET, "organisation": ORG, "cluster": CLUSTER, "kubeconfig": KUBECONFIG}
+# One reading, no wait: a test that expects a group already there fails at once when it does not find it.
+ONCE = {"sleep": lambda seconds: None, "seconds": 0, "say": lambda text: None}
 
 
-def test_a_missing_peer_is_created_with_its_parent_member_and_its_configuration_printed(api):
-    config = cke.gateway_config(config_env(), **NO_WAIT)
-    posts = [r for r in api.requests if r["method"] == "POST"]
-    assert [r["path"].rsplit("/", 1)[1] for r in posts] == ["members", "external-peers"]
-    member = posts[0]["body"]
-    assert member["kind"] == "EXTERNAL" and member["id"].startswith("external_")
-    assert member["domainName"] == f"{member['id']}.m.{NG}.cc-ng.cloud"
-    assert posts[1]["body"] == {"peerRole": "CLIENT", "publicKey": cke.public_key(PRIVATE), "label": "test-gateway",
-                                "parentMember": member["id"]}
+def test_the_group_of_the_cluster_its_range_and_the_domain_of_its_node_are_read(kube, api):
+    assert cke.network_group(QUERY, **ONCE) == {"id": NG, "network": "10.105.0.0/16", "domain": DOMAIN}
+    assert [r["path"] for r in api.requests] == [f"/v4/kubernetes/organisations/{ORG}/clusters/{CLUSTER}",
+                                                 f"/v4/networkgroups/organisations/{ORG}/networkgroups/{NG}"]
     signature = urllib.parse.quote(f"{cke.stack.CLEVER_TOOLS_CONSUMER[1]}&{SECRET}", safe="")
-    assert all(r["auth"].startswith("OAuth ") and f'oauth_token="{TOKEN}"' in r["auth"]
+    assert all(r["method"] == "GET" and r["auth"].startswith("OAuth ") and f'oauth_token="{TOKEN}"' in r["auth"]
                and f'oauth_signature="{signature}"' in r["auth"] for r in api.requests)
-    assert config == CONFIG.replace("ADDRESS", "10.105.0.1")
+    calls = kube.calls()
+    assert [c["argv"][2:] for c in calls][-1] == ["get", "nodes", "-o", "name"]
+    assert all(c["config"] == KUBECONFIG and c["mode"] == 0o600 for c in calls)
+    no_secret_on_command_lines(calls, "test-kubeconfig-4567", TOKEN, SECRET)
 
 
-def test_a_peer_with_the_key_is_kept(api):
-    cke.gateway_config(config_env(), **NO_WAIT)
-    api.requests.clear()
-    cke.gateway_config(config_env(), **NO_WAIT)
-    assert [r["method"] for r in api.requests if r["method"] != "GET"] == [] and len(api.peers) == 1
+def test_a_cluster_of_more_than_one_node_is_refused(kube, api):
+    (kube.dir / "nodes").write_text("node/a\nnode/b\n")
+    with pytest.raises(cke.CkeError, match="has 2 nodes: node_port serves a cluster of one node only"):
+        cke.network_group(QUERY, **ONCE)
 
 
-def test_a_peer_with_another_key_is_created_again(api):
-    cke.gateway_config(config_env(), **NO_WAIT)
-    old = dict(api.peers[0])
-    other = cke.public_key(cke.new_private_key())
-    cke.gateway_config(config_env(public=other), **NO_WAIT)
-    deletes = [r["path"] for r in api.requests if r["method"] == "DELETE"]
-    assert deletes[0].endswith(f"/external-peers/{old['id']}") and deletes[1].endswith(f"/members/{old['parentMember']}")
-    assert [(p["id"], p["publicKey"]) for p in api.peers] == [("peer-2", other)]
-    assert old["parentMember"] not in [m["id"] for m in api.members]
+@pytest.mark.parametrize("topology", [
+    {"topology": "DEDICATED_COMPUTE", "replicationFactor": 1}, {"topology": "DISTRIBUTED", "replicationFactor": 1},
+    {"topology": "ALL_IN_ONE", "replicationFactor": 3}, {"topology": "ALL_IN_ONE"}, None,
+])
+def test_a_cluster_of_another_topology_is_refused_before_its_group_is_asked(kube, api, topology):
+    """The other topologies list their workers only in kubectl get nodes: the count of nodes would miss the others."""
+    api.topology = topology
+    with pytest.raises(cke.CkeError, match="not ALL_IN_ONE with 1: node_port serves a cluster of one node only"):
+        cke.network_group(QUERY, **ONCE)
+    assert [r["path"] for r in api.requests] == [f"/v4/kubernetes/organisations/{ORG}/clusters/{CLUSTER}"]
+    assert kube.calls() == []
 
 
-def test_a_peer_that_cannot_be_created_leaves_no_parent_member(api):
-    api.peer_fails = True
-    with pytest.raises(cke.CkeError, match="HTTP 500"):
-        cke.gateway_config(config_env(), **NO_WAIT)
-    assert api.members == [] and api.peers == []
-    assert [r["method"] for r in api.requests if r["method"] != "GET"] == ["POST", "POST", "DELETE"]
+def test_a_new_cluster_is_waited_for_until_its_api_lists_its_node(kube, api):
+    (kube.dir / "nodes-fail").touch()
+    sleeps, said = [], []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        assert len(sleeps) <= 4, "still waiting once the node shows"
+        if len(sleeps) == 2:
+            (kube.dir / "nodes-fail").unlink()  # the API answers, with no node yet
+            (kube.dir / "nodes").write_text("")
+        if len(sleeps) == 4:
+            (kube.dir / "nodes").write_text("node/test-node\n")
+    assert cke.network_group(QUERY, sleep=sleep, seconds=60, say=said.append)["domain"] == DOMAIN
+    assert sleeps == [10] * 4
+    assert said[0] == (f"waiting for the cluster {CLUSTER} to show its Network Group with the member {MEMBER}, and its "
+                       "node, 60 s at most")
+    assert said[1].startswith(f"the Network Group {NG} shows {MEMBER}, and the cluster its node, after ")
 
 
-def test_two_peers_with_the_name_stop_before_any_change(api):
-    api.peers += [{"id": "a", "label": "test-gateway"}, {"id": "b", "label": "test-gateway"}]
-    with pytest.raises(cke.CkeError, match="2 peers"):
-        cke.gateway_config(config_env(), **NO_WAIT)
-    assert [r for r in api.requests if r["method"] != "GET"] == []
+def test_a_kubeconfig_that_kubectl_cannot_use_is_named_when_the_wait_ends(kube, api):
+    """The fake kubectl, with nodes-fail, writes the error of a server it cannot reach as its last line."""
+    (kube.dir / "nodes-fail").touch()
+    with pytest.raises(cke.CkeError, match="and its node after 0 s; kubectl said: error: the server is currently "
+                                           "unable to handle the request$"):
+        cke.network_group(QUERY, **ONCE)
 
 
-def test_a_redirect_is_refused_and_the_signature_stays_with_the_api(api):
+def test_a_cluster_whose_node_never_shows_stops_at_the_bound(kube, api):
+    (kube.dir / "nodes").write_text("")
+    with pytest.raises(cke.CkeError, match=f"shows no Network Group with its member {MEMBER} and its node after 0 s"):
+        cke.network_group(QUERY, **ONCE)
+
+
+def test_a_group_already_there_is_read_without_a_word(kube, api):
+    said = []
+    cke.network_group(QUERY, sleep=lambda seconds: None, seconds=0, say=said.append)
+    assert said == []
+
+
+def test_a_cluster_whose_group_never_shows_stops_at_the_bound(kube, api):
+    api.group = None
+    with pytest.raises(cke.CkeError, match=f"the cluster {CLUSTER} shows no Network Group with its member {MEMBER} "
+                                           "and its node after 0 s"):
+        cke.network_group(QUERY, **ONCE)
+
+
+@pytest.mark.parametrize("group", ["ng_1;x", "ng_../../x", "kubernetes_01"])
+def test_a_malformed_group_id_is_refused_before_the_group_is_asked(kube, api, group):
+    api.group = group
+    with pytest.raises(cke.CkeError, match="names a Network Group with unexpected characters"):
+        cke.network_group(QUERY, **ONCE)
+    assert [r["path"] for r in api.requests] == [f"/v4/kubernetes/organisations/{ORG}/clusters/{CLUSTER}"]
+
+
+@pytest.mark.parametrize("other", ["kubernetes-apiserver_01OTHER", f"kubernetes-apiserver_{CLUSTER}"])
+def test_the_member_of_another_cluster_is_not_taken(kube, api, other):
+    api.members = [{"id": other, "domainName": DOMAIN.replace(MEMBER, other)}]
+    with pytest.raises(cke.CkeError, match="shows no Network Group with its member"):
+        cke.network_group(QUERY, **ONCE)
+
+
+@pytest.mark.parametrize("network", ["192.0.2.0/24.1", "203.0.113.0/24", "10.0.0.0/4", "10.105.0.1/16", "10.104.0.0/15",
+                                     "10.0.0.0/8", "", None])
+def test_a_range_that_is_not_a_private_network_of_a_16_or_narrower_is_refused(kube, api, network):
+    api.network = network
+    with pytest.raises(cke.CkeError, match="not a private IPv4 network of /16 or narrower"):
+        cke.network_group(QUERY, **ONCE)
+
+
+@pytest.mark.parametrize("network", ["10.105.0.0/16", "172.16.4.0/24", "192.168.0.0/16"])
+def test_a_private_range_of_a_16_or_narrower_is_taken(kube, api, network):
+    api.network = network
+    assert cke.network_group(QUERY, **ONCE)["network"] == network
+
+
+@pytest.mark.parametrize("domain", [f"{DOMAIN} x", f"{DOMAIN}:1/", "localhost", f"{DOMAIN}#"])
+def test_a_domain_name_with_unexpected_characters_is_refused(kube, api, domain):
+    api.members[0]["domainName"] = domain
+    with pytest.raises(cke.CkeError, match="domain name with unexpected characters"):
+        cke.network_group(QUERY, **ONCE)
+
+
+@pytest.mark.parametrize("changes, name", [
+    ({"cluster": "kubernetes_01/../x"}, "CLUSTER"), ({"cluster": None}, "CLUSTER"),
+    ({"organisation": "app_1"}, "ORGANISATION"), ({"clever_token": None}, "CLEVER_TOKEN"),
+    ({"clever_secret": None}, "CLEVER_SECRET"), ({"kubeconfig": None}, "KUBECONFIG_CONTENT"),
+])
+def test_wrong_queries_stop_before_any_call(kube, api, changes, name):
+    with pytest.raises(cke.CkeError, match=name):
+        cke.network_group({**QUERY, **changes}, **ONCE)
+    assert api.requests == [] and kube.calls() == []
+
+
+def test_a_redirect_is_refused_and_the_signature_stays_with_the_api(kube, api):
     api.redirect = True
     with pytest.raises(cke.CkeError, match="HTTP 302"):
-        cke.gateway_config(config_env(), **NO_WAIT)
+        cke.network_group(QUERY, **ONCE)
     assert [r["path"] for r in api.requests if r["path"] == "/elsewhere"] == []
 
 
 @pytest.mark.parametrize("address", ["http://api.clever-cloud.com", "https://api.example.test/path", "ftp://x",
                                      "http://127.0.0.1.example.test", "https://user@api.example.test"])
-def test_an_api_address_that_is_not_https_is_refused_before_any_call(api, address):
+def test_an_api_address_that_is_not_https_is_refused_before_any_call(kube, api, monkeypatch, address):
+    monkeypatch.setenv("CLEVER_API", address)
     with pytest.raises(cke.CkeError, match="CLEVER_API"):
-        cke.gateway_config(config_env(CLEVER_API=address), **NO_WAIT)
+        cke.network_group(QUERY, **ONCE)
     assert api.requests == []
 
 
-@pytest.mark.parametrize("changes, name", [
-    ({"PEER_NAME": "a b"}, "PEER_NAME"), ({"PEER_NAME": "-x"}, "PEER_NAME"), ({"PEER_NAME": None}, "PEER_NAME"),
-    ({"PUBLIC_KEY": "not-a-key"}, "PUBLIC_KEY"), ({"ORGANISATION": "app_1"}, "ORGANISATION"),
-    ({"NETWORK_GROUP": "ng_1;x"}, "NETWORK_GROUP"), ({"CLEVER_TOKEN": None}, "CLEVER_TOKEN"),
-    ({"CLEVER_SECRET": None}, "CLEVER_SECRET"),
-])
-def test_wrong_settings_stop_before_any_call(api, changes, name):
-    with pytest.raises(cke.CkeError, match=name):
-        cke.gateway_config(config_env(**changes), **NO_WAIT)
-    assert api.requests == []
+def data_source(query):
+    return subprocess.run([sys.executable, str(SCRIPT), "network-group"], input=json.dumps(query),
+                          capture_output=True, text=True, timeout=30, env=os.environ)
 
 
-class Clock:
-    """The clock of a wait: each sleep moves it on at once, and is recorded. `then(n)` runs after the n-th sleep."""
-
-    def __init__(self, then=None):
-        self.now, self.sleeps, self.then = 0.0, [], then
-
-    def __call__(self):
-        return self.now
-
-    def sleep(self, seconds):
-        self.sleeps.append(seconds)
-        self.now += seconds
-        if self.then:
-            self.then(len(self.sleeps))
+def test_the_data_source_prints_the_group_as_json(kube, api):
+    run = data_source(QUERY)
+    assert run.returncode == 0, run.stderr
+    assert json.loads(run.stdout) == {"id": NG, "network": "10.105.0.0/16", "domain": DOMAIN}
 
 
-LOADER = "app_00000000-0000-0000-0000-000000000012"
+def test_an_unknown_cluster_stops_the_data_source_without_a_secret_in_its_message(kube, api):
+    api.missing = True
+    run = data_source(QUERY)
+    assert run.returncode == 1 and "HTTP 404" in run.stderr
+    assert all(secret not in run.stderr for secret in (TOKEN, SECRET, "test-kubeconfig-4567"))
 
 
-def instance_peer(member, key="test-public-key-of-the-loader"):
-    return {"id": f"peer-of-{member}", "label": "instance", "publicKey": key, "parentMember": member,
-            "type": "CleverPeer"}
-
-
-def test_the_wait_for_a_late_member_lasts_until_its_instance_has_a_peer(api, capsys):
-    api.members.append({"id": LOADER, "label": "loader", "kind": "application"})
-
-    def instance_starts(sleeps):
-        if sleeps == 3:
-            api.peers.append(instance_peer(LOADER))
-
-    clock = Clock(then=instance_starts)
-    cke.gateway_wait(config_env(LATE_MEMBERS=LOADER), sleep=clock.sleep, clock=clock)
-    assert clock.sleeps == [10, 10, 10]
-    out = capsys.readouterr().out
-    assert f"waiting for {LOADER} to have a peer in {NG}, 600 s at most" in out
-    assert f"{LOADER} has a peer in {NG} after 30 s" in out
-
-
-def test_a_late_member_already_in_the_group_is_not_waited_for(api):
-    api.peers.append(instance_peer(LOADER))
-    clock = Clock()
-    cke.gateway_wait(config_env(LATE_MEMBERS=f" {LOADER} ,"), sleep=clock.sleep, clock=clock)
-    assert clock.sleeps == []
-
-
-def test_a_peer_without_its_public_key_yet_is_waited_for(api):
-    api.peers.append(instance_peer(LOADER, key=None))
-    clock = Clock(then=lambda sleeps: api.peers[0].update(publicKey="test-key") if sleeps == 1 else None)
-    cke.gateway_wait(config_env(LATE_MEMBERS=LOADER), sleep=clock.sleep, clock=clock)
-    assert clock.sleeps == [10]
-
-
-@pytest.mark.parametrize("seconds, sleeps", [("120", {10}), ("25", {10, 5})])
-def test_a_late_member_that_never_joins_stops_at_the_bound(api, seconds, sleeps):
-    other = "app_00000000-0000-0000-0000-000000000013"
-    api.peers.append(instance_peer(other))
-    clock = Clock()
-    with pytest.raises(cke.CkeError,
-                       match=rf"{LOADER} still has no peer in {NG} after {seconds} s: .*run tofu apply again"):
-        cke.gateway_wait(config_env(LATE_MEMBERS=f"{other},{LOADER}", LATE_MEMBERS_WAIT_SECONDS=seconds),
-                         sleep=clock.sleep, clock=clock)
-    assert clock.now == int(seconds) and set(clock.sleeps) == sleeps
-    assert [r for r in api.requests if r["method"] != "GET"] == []
-
-
-@pytest.mark.parametrize("changes", [{"LATE_MEMBERS": "app_1;rm -rf"}, {"LATE_MEMBERS": LOADER,
-                                                                         "LATE_MEMBERS_WAIT_SECONDS": "0"}])
-def test_malformed_late_member_settings_stop_before_any_call(api, changes):
-    with pytest.raises(cke.CkeError, match="LATE_MEMBERS"):
-        cke.gateway_wait(config_env(**changes), **NO_WAIT)
-    assert api.requests == []
-
-
-def test_the_key_commands_never_take_the_key_on_their_command_line():
-    new = subprocess.run([sys.executable, str(SCRIPT), "new-key"], capture_output=True, text=True, timeout=30)
-    private = new.stdout.strip()
-    public = subprocess.run([sys.executable, str(SCRIPT), "public-key"], input=private, capture_output=True, text=True,
-                            timeout=30)
-    assert new.returncode == 0 and public.returncode == 0
-    assert public.stdout.strip() == cke.public_key(private)
-    wrong = subprocess.run([sys.executable, str(SCRIPT), "public-key"], input="not-a-key", capture_output=True,
-                           text=True, timeout=30)
-    assert wrong.returncode == 1 and "not a WireGuard key" in wrong.stderr and "not-a-key" not in wrong.stderr
-
-
-# --- gateway-remove and gateway-address -------------------------------------------------------------------------------
+# --- gateway-remove (upgrade.tf) --------------------------------------------------------------------------------------
 
 def remove_env(**changes):
     env = {"CLEVER_TOKEN": TOKEN, "CLEVER_SECRET": SECRET, "ORGANISATION": ORG, "NETWORK_GROUP": NG,
@@ -401,43 +376,64 @@ def remove_env(**changes):
     return {k: v for k, v in env.items() if v is not None}
 
 
-def test_remove_deletes_the_peer_its_member_and_the_gateway_objects(kube, api):
-    cke.gateway_config(config_env(), **NO_WAIT)
+def gateway(api):
+    """The external peer of a WireGuard gateway, and its parent member, in the group."""
+    api.members.append({"id": "external_test-parent", "kind": "EXTERNAL"})
+    api.peers.append({"id": "peer-of-the-gateway", "type": "ExternalPeer", "label": "test-gateway",
+                      "parentMember": "external_test-parent"})
+
+
+def test_remove_deletes_the_peer_its_member_and_the_gateway_objects_and_nothing_else(kube, api):
+    nodes = ([dict(m) for m in api.members], [dict(p) for p in api.peers])
+    gateway(api)
     cke.gateway_remove(remove_env(), **NO_WAIT)
-    assert api.peers == [] and api.members == []
+    assert (api.members, api.peers) == nodes
+    deletes = [r["path"].split(NG, 1)[1] for r in api.requests if r["method"] == "DELETE"]
+    assert deletes == ["/external-peers/peer-of-the-gateway", "/members/external_test-parent"]
     assert kube.calls()[-1]["argv"][2:] == ["-n", "greycat", "delete", "deployment/gateway-wireguard",
                                             "secret/gateway-wireguard", "--ignore-not-found"]
+    no_secret_on_command_lines(kube.calls(), "test-kubeconfig-4567", TOKEN, SECRET)
 
 
-def test_remove_without_group_deletes_the_gateway_objects_only(kube, api):
+def test_remove_waits_until_the_group_drops_the_peer_before_its_member(kube, api):
+    gateway(api)
+    api.linger = 2
+    sleeps = []
+    cke.gateway_remove(remove_env(), sleep=sleeps.append)
+    assert len(sleeps) == 2 and "peer-of-the-gateway" not in [p["id"] for p in api.peers]
+    assert [r["method"] for r in api.requests][-3:] == ["GET", "DELETE", "GET"]
+
+
+def test_a_peer_that_never_leaves_the_group_stops_the_removal_at_the_bound(kube, api, monkeypatch):
+    gateway(api)
+    api.linger = 10 ** 6
+    monkeypatch.setattr(cke, "PLATFORM_WAIT_SECONDS", 0)
+    with pytest.raises(cke.CkeError, match=f"the peer peer-of-the-gateway is still in {NG} after 0 s"):
+        cke.gateway_remove(remove_env(), **NO_WAIT)
+    assert kube.calls() == []
+
+
+def test_remove_without_its_group_deletes_the_gateway_objects_only(kube, api):
     api.missing = True
     cke.gateway_remove(remove_env(), **NO_WAIT)
     assert [r["method"] for r in api.requests] == ["GET"]
     assert kube.calls()[-1]["argv"][4] == "delete"
 
 
-def address(query):
-    run = subprocess.run([sys.executable, str(SCRIPT), "gateway-address"], input=json.dumps(query),
-                         capture_output=True, text=True, timeout=30, env=os.environ)
-    return run
+def test_remove_after_the_peer_is_gone_deletes_the_gateway_objects_only(kube, api):
+    cke.gateway_remove(remove_env(), **NO_WAIT)
+    assert [r["method"] for r in api.requests] == ["GET"]
+    assert kube.calls()[-1]["argv"][4] == "delete"
 
 
-def test_the_address_is_read_from_the_configuration_of_the_peer(kube, api):
-    query = {"clever_token": TOKEN, "clever_secret": SECRET, "organisation": ORG, "network_group": NG,
-             "peer_name": "test-gateway"}
-    run = address(query)
-    assert run.returncode == 0 and json.loads(run.stdout) == {"id": "", "ip": ""}
-    cke.gateway_config(config_env(), **NO_WAIT)
-    run = address(query)
-    assert run.returncode == 0, run.stderr
-    assert json.loads(run.stdout) == {"id": "peer-1", "ip": "10.105.0.1"}
-
-
-def test_an_unknown_group_stops_the_address(kube, api):
-    api.missing = True
-    run = address({"clever_token": TOKEN, "clever_secret": SECRET, "organisation": ORG, "network_group": NG,
-                   "peer_name": "test-gateway"})
-    assert run.returncode == 1 and "HTTP 404" in run.stderr and TOKEN not in run.stderr and SECRET not in run.stderr
+@pytest.mark.parametrize("changes, name", [
+    ({"PEER_NAME": "a b"}, "PEER_NAME"), ({"PEER_NAME": None}, "PEER_NAME"), ({"NETWORK_GROUP": "ng_1;x"}, "NETWORK_GROUP"),
+    ({"NAMESPACE": "a_b"}, "NAMESPACE"), ({"ORGANISATION": "app_1"}, "ORGANISATION"),
+])
+def test_wrong_removal_settings_stop_before_any_call(kube, api, changes, name):
+    with pytest.raises(cke.CkeError, match=name):
+        cke.gateway_remove(remove_env(**changes), **NO_WAIT)
+    assert api.requests == [] and kube.calls() == []
 
 
 def test_the_kubeconfig_file_is_private_and_removed():

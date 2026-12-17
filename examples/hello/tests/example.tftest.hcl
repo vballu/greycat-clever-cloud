@@ -22,9 +22,15 @@ mock_provider "random" {
     defaults = { result = "testgeneratedvalue0123456789abcdefghijklmnopqrstu" }
   }
 }
+# One result for every external data source: the commit of the code, and on cke the Network Group of the cluster.
 mock_provider "external" {
   mock_data "external" {
-    defaults = { result = { commit = "0123456789abcdef0123456789abcdef01234567" } }
+    defaults = { result = {
+      commit  = "0123456789abcdef0123456789abcdef01234567"
+      id      = "ng_00000000-0000-0000-0000-000000000008"
+      network = "10.105.0.0/16"
+      domain  = "kubernetes-apiserver_01TESTCLUSTER0000000000000000.m.ng_00000000-0000-0000-0000-000000000008.cc-ng.cloud"
+    } }
   }
 }
 
@@ -194,4 +200,29 @@ run "backup_on_cke_refused" {
     backup = { interval_hours = 6, keep_daily = 7, keep_weekly = 4, keep_monthly = 6, check_interval_hours = 24, max_age_hours = 18 }
   }
   expect_failures = [var.backup]
+}
+
+run "node_port_reaches_deploy_cke" {
+  command = plan
+  variables {
+    target    = "cke"
+    node_port = 30999
+  }
+  assert {
+    condition     = endswith(output.greycat_private_url, ".cc-ng.cloud:30999")
+    error_message = "node_port reaches deploy/cke, and the private address of GreyCat."
+  }
+}
+
+run "cke_without_node_port" {
+  command = plan
+  variables {
+    target           = "cke"
+    node_port        = null
+    cluster_topology = { type = "ALL_IN_ONE", flavor = "XL", replication_factor = 3 }
+  }
+  assert {
+    condition     = output.greycat_private_url == null && output.network_group == null
+    error_message = "With node_port = null, a cluster of several nodes is deployed, reached through kubectl port-forward only."
+  }
 }

@@ -186,6 +186,12 @@ variable "cluster_topology" {
   }
 }
 
+variable "node_port" {
+  description = "Port of GreyCat on the node of the CKE cluster (cke), from 30000 to 32767: members of the Network Group of the cluster reach it at greycat_private_url. Null: no NodePort, GreyCat through kubectl port-forward only; the way for a cluster of several nodes (a replication_factor above 1, or a cluster given in cluster with more nodes), where deploy/cke refuses a NodePort."
+  type        = number
+  default     = 30880
+}
+
 variable "force_destroy_data" {
   description = "Allows destroy to delete the stored data (FS Bucket on linux, volume on cke). Set it to true and run apply before destroy."
   type        = bool

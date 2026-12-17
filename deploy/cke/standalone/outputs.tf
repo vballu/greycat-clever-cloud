@@ -56,7 +56,3 @@ output "kubeconfig" {
 output "port_forward_command" {
   value = module.greycat.port_forward_command
 }
-
-output "gateway_peer_id" {
-  value = module.greycat.gateway_peer_id
-}
