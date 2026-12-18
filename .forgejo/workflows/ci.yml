@@ -124,8 +124,8 @@ jobs:
     needs: secrets
     if: needs.secrets.result == 'success' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && needs.secrets.outputs.open_pull_request != 'true'))
     runs-on: ${{ vars.CHECKS_RUNNER_TAG }}
-    # On GreyCat 8.4.666 and a 16-core Linux x86_64 runner, a group takes 2 to 5 minutes, the installation of the tools
-    # included.
+    # On GreyCat 8.4.666 and a 16-core Linux x86_64 runner, a group takes a few minutes, the installation of the tools
+    # included, far under this timeout.
     timeout-minutes: 60
     steps:
       - name: Check out the commit
