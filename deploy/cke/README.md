@@ -79,7 +79,8 @@ Checked on a cluster of one ALL_IN_ONE node, with an application of the cluster'
 | Another Clever Cloud instance, through the platform network of the node | `node_port` | No connection, with or without the NetworkPolicy | The platform. |
 | A member of the group | GreyCat on `node_port` | Answers | The NetworkPolicy lets the group's range in. |
 | A member of the group | Every other port the node listens on in the group: the kubelet (10250), Cilium (4240, 10256), every NodePort of every namespace | Answers; the kubelet with its own authentication (401 without credentials) | Nothing: the NetworkPolicy covers the GreyCat pod only. |
-| A pod of the cluster | GreyCat | Refused | The NetworkPolicy. |
+| A pod of the cluster | GreyCat at `greycat_private_url`: `node_port` on the node's address in the group, which the domain name resolves to inside the pod | No connection (the attempt times out) | The NetworkPolicy. |
+| A pod of the cluster | GreyCat at its pod address or through the Service `greycat` | No connection | The NetworkPolicy. No setting lets the pods of the cluster in. |
 | A pod on the host network, a process of the node, the probes of the kubelet | GreyCat | Answers | Cilium lets in the node itself, whatever the policy. |
 | A pod of the cluster | Any port that a member of the group listens on | Answers, from the node's address in the group | Nothing. |
 
@@ -90,7 +91,7 @@ So:
 
 ## Upgrade from a version with the WireGuard gateway
 
-On an installation that has a WireGuard gateway, the apply removes the gateway pod, its Secret, and its external peer `<name>-gateway` and parent member from the Network Groups of the organisation, with the current Clever Cloud credentials and kubeconfig. It leaves the group that the gateway joined in place: OpenTofu forgets it. A peer named with `gateway.peer_name` is not found: remove it by hand (`clever ng`).
+On an installation that has a WireGuard gateway, the apply removes the gateway pod, its Secret, and its external peer and parent member, with the current Clever Cloud credentials and kubeconfig. The peer removed is the one labelled `<name>-gateway` whose address and public key are those of the Secret `gateway-wireguard` of the namespace, in whichever Network Group of the organisation holds it. Without that Secret, no peer is removed, and a peer of the same label with another address or key stays. It leaves the group that the gateway joined in place: OpenTofu forgets it. A peer named with `gateway.peer_name` is not found: remove it by hand (`clever ng`).
 
 To upgrade with the shortest interruption, from the apply to the restart of each application, take these steps in this order:
 
@@ -111,6 +112,8 @@ To upgrade with the shortest interruption, from the apply to the restart of each
 3. Set the GreyCat address of each application to `greycat_private_url`, and restart it. GreyCat answers it again from that restart.
 4. Unlink the applications from the group that the gateway joined. If the module created that group (`<name>-network`), delete it: `clever ng delete <name>-network`.
 
+This order was checked from version 1.3.0, on a cluster of one ALL_IN_ONE node, with an application linked to the gateway's group: it answered 200 again from the restart of step 3. The removal of the gateway was checked with a second Network Group holding an external peer of the same label, `<name>-gateway`, at another address and with another key: the apply removed the gateway's peer and parent member from the gateway's group, and kept the other peer. The output of `tofu state rm` and of the apply was searched for the Clever Cloud token and its secret, the passwords of the accounts (as they are and in base64), the client key of the kubeconfig and the private key of the gateway: it held none.
+
 In another order, the interruption is longer:
 
 - An application that is not linked to the cluster's group at step 3 has no route to `greycat_private_url` until it is.
@@ -118,7 +121,7 @@ In another order, the interruption is longer:
 
 An application that a root module links through the `network_group` output, such as the loader of `examples/metrics`, moves to the cluster's group and to `greycat_private_url` in the same apply, and restarts with them. This move of the loader was not checked on a real installation.
 
-Without the `tofu state rm`, the plan shows what those resources kept: the Clever Cloud token and its secret, the kubeconfig, and the passwords of the accounts in the manifest. Do not keep that output: run the plan in a terminal, not in a job whose logs are kept. If it was kept, renew what it holds: log in again (`clever login`) and revoke the old token in the console, and give the accounts new passwords with `tofu apply -replace='<module>.random_password.admin' -replace='<module>.random_password.account["<account>"]'`.
+Without the `tofu state rm`, the plan shows what those resources kept: the Clever Cloud token and its secret, the kubeconfig, and the passwords of the accounts in the manifest. Do not keep that output: run the plan in a terminal, not in a job whose logs are kept. If it was kept, renew what it holds: log in again (`clever login`) and revoke the old token in the console, and give the accounts new passwords with `tofu apply -replace='<module>.random_password.admin' -replace='<module>.random_password.account["<account>"]'`. This was checked for `admin` once: the apply restarted GreyCat with the new password, GreyCat accepted it and refused the old one, and the output showed neither.
 
 Two kinds of installation need a setting of their own:
 
@@ -140,7 +143,7 @@ Never skip the apply. On a state made by version 1.3.0 and not yet applied with 
 | Limit or symptom | What to know |
 |---|---|
 | One pod, no public access. | The volume takes one pod at a time. Use the cluster's Network Group or `kubectl port-forward`. |
-| A client refuses `greycat_private_url`. | Its host name, `kubernetes-apiserver_<ID>.m.<group ID>.cc-ng.cloud`, holds underscores, which some clients refuse, such as Java's `java.net.URI` and the clients built on it. curl and Python accept it. For such a client, resolve the name first and use the node's address in the group, which stays the same as long as the node does. |
+| A client refuses `greycat_private_url`. | Its host name, `kubernetes-apiserver_<ID>.m.<group ID>.cc-ng.cloud`, holds underscores, which some clients refuse, such as Java's `java.net.URI` and the clients built on it. curl and Python accept it, but not curl built with c-ares, such as that of the `curlimages/curl` image. For such a client, resolve the name first and use the node's address in the group, which stays the same as long as the node does. |
 | `node_port` is refused with several nodes. | The Service answers only on the node that runs GreyCat (`externalTrafficPolicy: Local`, which keeps the caller's address for the NetworkPolicy), and the member's domain name points to its peers. Set `node_port = null` on such a cluster. |
 | A new cluster: the apply waits for its Network Group. | CKE makes the group, its member and the node some time after the cluster. For a cluster that is not ACTIVE yet, or was created less than 30 minutes ago, reading them waits 600 s at most, then applying the manifest waits 600 s at most for the API. Any other cluster is not waited for: the plan fails at once, with the cause that kubectl gives, such as a kubeconfig it cannot use. The wait is tested with a simulated API and kubectl only, not checked on a real cluster. |
 | A plan fails: the cluster has 2 nodes. | While the platform replaces the machine of the node, the old node and the new one can both show for a while. Plan again once the old node is gone (`kubectl get nodes`). |
