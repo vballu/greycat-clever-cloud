@@ -7,10 +7,10 @@ This page is for contributors who release the repository: it gives the versionin
 | Rule | Detail |
 |---|---|
 | Tag | `v<major>.<minor>.<patch>`, an annotated tag signed with an SSH key. A published tag never moves. |
-| Major, minor, patch | Major: a new capability or a breaking change. Minor: an addition that breaks nothing. Patch: fixes only. |
-| Scope | One version covers the whole repository. Deploy GreyCat's program, the bridge and the tools of the SPARQL extension from one commit, never while a sorted load runs. |
+| Major, minor, patch | Major: a new capability or a breaking change. Minor: an addition, or a "Changed" line, that breaks no deployment. Patch: fixes only. |
+| Scope | One version covers the whole repository but `tools/`, which holds operator tools outside the product: they carry no version. Deploy GreyCat's program, the bridge and the tools of the SPARQL extension from one commit, never while a sorted load runs. |
 | When | After a green full run of `scripts/verify.sh`, with everything committed and merged into `main`. |
-| Change log | Each batch of work adds a line under "Next version"; the section takes its title when the tag is created. |
+| Change log | Each batch of work adds a line under "Next version"; the section takes its title when the tag is created. A change in `tools/` has no line, unless it asks users of the product to act. |
 
 A version title is `Version <major>`, then the release date for later releases of the same major, then "second release" and so on when the dated title is taken. The full number is on the first line of the section, as the tag.
 
@@ -20,8 +20,10 @@ Newest first.
 
 ## Next version
 
-- Changed: the Warp 10 extraction of the metrics example (`examples/metrics/extract/`) moves to `tools/metrics-extract/`, outside the product. Move your `organisations.toml` there.
+- Changed: the Warp 10 extraction of the metrics example (`examples/metrics/extract/`) moves to `tools/metrics-extract/`, outside the product; [its README](../../../tools/metrics-extract/README.md) says what it does.
 - Changed, breaking (the next tag is a major version): on CKE (`deploy/cke`), applications reach GreyCat through the Network Group that CKE gives each cluster, which the platform keeps up to date when a member restarts. The WireGuard gateway is removed: after a member restarted, the gateway no longer reached that member until the next apply. A NodePort Service publishes GreyCat on `node_port` (new, also in `examples/hello` and `examples/metrics`: 30880 by default, from 30000 to 32767; `null` for no NodePort, GreyCat then reached through `kubectl port-forward`), and a NetworkPolicy lets in the group's range of addresses only. A NodePort serves a cluster of one node only: the module refuses it with a `node_group`, a `replication_factor` above 1, or a cluster given in `cluster` that is not ALL_IN_ONE with a replication factor of 1 or lists more than one node; several nodes with a NodePort is not supported and was not tested. In `examples/metrics`, the loader on `cke` needs a `node_port`. The output `network_group` is now the cluster's group, and `greycat_private_url` is `node_port` at the domain name of the group's member `kubernetes-apiserver_<ID>` (the cluster being `kubernetes_<ID>`); both are null with `node_port = null`. The settings `network_group`, `gateway` and `late_members` and the output `gateway_peer_id` are removed. Every member of the group reaches every port the node listens on in it (the kubelet, Cilium, the NodePorts of every installation of the cluster), and every pod of the cluster reaches every member ([deploy/cke/README.md](../../../deploy/cke/README.md#network-access)). To upgrade with the shortest interruption, from the apply to the restart of each application: link the applications that use GreyCat to the cluster's group as well, remove those settings and apply, switch the applications to `greycat_private_url` and restart them, then unlink them from the group the gateway joined and delete `<name>-network` if the module created it. An application switched before it is linked, or still on the gateway's address after the apply, stays without GreyCat longer. An installation with a `node_group` sets `node_port = null`, and its applications then have no path to GreyCat; one that had `network_group = null` keeps no network access with `node_port = null` only, and otherwise gets the default NodePort. The plan of that apply prints the Clever Cloud token, its secret and the kubeconfig that the gateway kept in the state: run it where its output stays private ([deploy/cke/README.md](../../../deploy/cke/README.md#upgrade-from-a-version-with-the-wireguard-gateway)).
+
+To keep extracting metrics, move your `organisations.toml` from `examples/metrics/extract/` to `tools/metrics-extract/`: left at the old place, git ignores it. Run the commands from `tools/metrics-extract`. The plans and the journal under `work/metrics-export` resume as they are, at the default rate of 60 points per series and hour: give their organisations no entry in `[points_per_series_hour]` until they end.
 
 ## Version 1, 9 December 2026, second release
 

@@ -1,6 +1,6 @@
 # metrics-extract: Warp 10 metrics of Clever Cloud organisations
 
-For an operator who wants real series in the [metrics example](../../examples/metrics/README.md). This tool is not part of the product: it has no version of its own, and its changes have no line in the change log. It reads the Warp 10 metrics of your Clever Cloud organisations and writes them, raw, to a Cellar bucket, where the loader of the example prepares and loads them.
+For an operator who wants real series in the [metrics example](../../examples/metrics/README.md). This tool is not part of the product: it has no version of its own, and its changes have no line in the change log unless they ask users of the product to act. It reads the Warp 10 metrics of your Clever Cloud organisations and writes them, raw, to a Cellar bucket, where the loader of the example prepares and loads them.
 
 It runs on a workstation logged in with Clever Tools: it reads the Warp 10 read token of each organisation and the keys of the Cellar add-on through `clever`, keeps them in memory and never prints them.
 
