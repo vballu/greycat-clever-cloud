@@ -248,9 +248,19 @@ def test_wrong_arguments_exit_on_the_usage(argv):
     assert e.value.code == export.USAGE
 
 
+@pytest.mark.parametrize("prefix", ["", "p'", "p|q", "p/../q", "p q", "\\E.*"])
+def test_a_prefix_outside_its_characters_exits_before_any_call(prefix):
+    """The prefix goes into the regular expression of the classes and into the name of the plan."""
+    with pytest.raises(SystemExit) as e:
+        export.parse_args(["--complement", "--prefix", prefix, "cellar_0", "b", "24", "1700000000"])
+    assert "--prefix takes letters, digits" in e.value.code
+
+
 def test_arguments_are_read():
     assert export.parse_args(["--complement", "--prefix", "p", "cellar_0", "b", "24", "1700000000", "orga_a"]) == (
         True, "p", "cellar_0", "b", 24, 1700000000, ["orga_a"])
+    assert export.parse_args(["--complement", "--prefix", "Prom.go_gc-9", "cellar_0", "b", "24", "1700000000"])[1] == (
+        "Prom.go_gc-9")
     assert export.parse_args(["cellar_0", "b", "24", "1700000000"]) == (
         False, "", "cellar_0", "b", 24, 1700000000, [])
 

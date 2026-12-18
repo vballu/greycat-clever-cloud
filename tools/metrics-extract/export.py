@@ -22,7 +22,7 @@ its points sorted, without duplicates; the loader loads the prepared folder.
 
 Usage: export.py [--complement [--prefix P]] CELLAR_ADDON BUCKET HOURS END_EPOCH_S [ORG...]
   --complement: reads the list of the series again and only extracts the pairs missing from the existing plan.
-  --complement --prefix P: the same, limited to the classes that start with P.
+  --complement --prefix P: the same, limited to the classes that start with P (letters, digits, '-', '_', '.').
 Settings: WARP10_URL (see inventory.py); EXPORT_DIR, the local folder of the plans and of the journal (by default
 work/metrics-export at the root of the repository, ignored by git).
 The Cellar credentials come from `clever addon env CELLAR_ADDON`, never from the disk or the screen.
@@ -574,11 +574,14 @@ def exec_with_timeout(script: str, limit: int = None) -> str:
 
 
 USAGE = "Usage: export.py [--complement [--prefix P]] CELLAR_ADDON BUCKET HOURS END_EPOCH_S [ORG...]"
+# a prefix of classes: it goes into the regular expression of the classes, the name of the plan and the identifiers
+PREFIX = re.compile(r"[A-Za-z0-9._-]+")
 
 
 def parse_args(args: list) -> tuple:
     """(complement, root, CELLAR_ADDON, BUCKET, HOURS, END_EPOCH_S, ORG list); exits on the usage otherwise.
-    --prefix alone would save the main plan of the scope limited to its classes, which later runs would resume."""
+    --prefix alone would save the main plan of the scope limited to its classes, which later runs would resume. A
+    prefix other than letters, digits, '-', '_' and '.' exits with a message."""
     complement = args[:1] == ["--complement"]
     args = args[complement:]
     root = ""
@@ -586,6 +589,8 @@ def parse_args(args: list) -> tuple:
         if not complement or len(args) < 2:
             sys.exit(USAGE)
         root, args = args[1], args[2:]
+        if not PREFIX.fullmatch(root):
+            sys.exit(f"Error: --prefix takes letters, digits, '-', '_' and '.' only, got {root!r}")
     if len(args) < 4 or not all(re.fullmatch(r"[0-9]+", a) for a in args[2:4]):
         # without its arguments, or with badly written numbers, the script would exit on a traceback
         sys.exit(USAGE)
