@@ -74,3 +74,6 @@ kubeconfig
 !/extensions/sparql/tools/test_integration_tokens.py
 # The organisations read by tools/metrics-extract, specific to the workstation (template: organisations.example.toml)
 /tools/metrics-extract/organisations.toml
+# Where operators kept that file up to v1.3.0: a copy left there stays out of every commit, and out of the untracked
+# files that stop `tofu plan` (deploy/linux/scripts/stack.py)
+/examples/metrics/extract/organisations.toml

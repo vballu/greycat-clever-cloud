@@ -395,6 +395,17 @@ def addresses_outside_examples(line):
     return [m.group(0) for m in EMAIL.finditer(line) if not EXAMPLE_DOMAIN.search(m.group(1))]
 
 
+@pytest.mark.parametrize("path", ["tools/metrics-extract/organisations.toml",
+                                  # where operators kept it up to v1.3.0: a copy left there stops every `tofu plan`
+                                  "examples/metrics/extract/organisations.toml"])
+def test_the_organisations_of_the_metrics_extraction_are_ignored_by_the_repository(path):
+    """The file holds the identifiers of real organisations. The repository's .gitignore ignores it, whatever the
+    global ignores of the workstation."""
+    done = subprocess.run(["git", "-C", str(ROOT), "-c", "core.excludesFile=/dev/null", "check-ignore", "-v", path],
+                          capture_output=True, text=True, timeout=20)
+    assert done.returncode == 0 and done.stdout.startswith(".gitignore:"), (path, done.stdout, done.stderr)
+
+
 def test_every_email_address_is_on_a_domain_kept_for_examples():
     for line in ("jane.doe" + "@" + "company.eu", "ops+ci" + "@" + "mail.provider.com", "x" + "@" + "examples.org",
                  "a" + "@" + "example.org.eu"):
