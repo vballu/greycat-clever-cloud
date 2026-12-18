@@ -18,7 +18,9 @@ A version title is `Version <major>`, then the release date for later releases o
 
 Newest first.
 
-## Next version
+## Version 2
+
+Tag `v2.0.0`.
 
 - Changed, breaking: on CKE (`deploy/cke`), applications reach GreyCat through the Network Group that CKE gives each cluster, which the platform keeps up to date when a member restarts. The WireGuard gateway is removed: after a member restarted, it no longer reached that member until the next apply.
 - Added: `node_port`, in `deploy/cke`, `examples/hello` and `examples/metrics`: the port of GreyCat on the node, 30880 by default, from 30000 to 32767. `null`: no NodePort, GreyCat reached through `kubectl port-forward` only.
