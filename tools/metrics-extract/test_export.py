@@ -213,26 +213,36 @@ def test_a_bucket_created_meanwhile_by_another_extraction_is_no_failure():
         export.ensure_bucket(TimedOut(), "metrics")
 
 
-def test_the_journal_header_is_checked_under_the_lock(tmp_path, monkeypatch):
-    """The size alone does not order two extractions: the check runs while this one holds the lock."""
+def test_the_journal_header_is_checked_and_written_under_the_lock(tmp_path, monkeypatch):
+    """The size alone does not order two extractions: the check and the header run while this one holds the lock."""
     import fcntl
     journal = tmp_path / "journal.csv"
     real_fstat = os.fstat
     held = []
 
-    def fstat(fd):
+    def probe(what):
         with open(journal, "a") as other:
             try:
                 fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.flock(other, fcntl.LOCK_UN)
+                held.append((what, False))
             except BlockingIOError:
-                held.append(True)
+                held.append((what, True))
+
+    def fstat(fd):
+        probe("size")
         return real_fstat(fd)
+
+    class Writer(csv.DictWriter):
+        def writeheader(self):
+            probe("header")
+            return super().writeheader()
 
     monkeypatch.setattr(export.os, "fstat", fstat)
     with open(journal, "a", newline="") as jf:
-        export.write_header_once(jf, csv.DictWriter(jf, export.JOURNAL_FIELDS))
-    assert held == [True]
+        export.write_header_once(jf, Writer(jf, export.JOURNAL_FIELDS))
+    assert held == [("size", True), ("header", True)]
+    assert journal.read_text().startswith("request,scope,")
 
 
 @pytest.mark.parametrize("argv", [
