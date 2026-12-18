@@ -66,8 +66,8 @@ SECRETS_SCRIPT = (ROOT / SECRETS_NAME).read_text()
 PULL_REQUEST_SCRIPT = ROOT / "scripts" / "ci" / "open_pull_request.py"
 PLATFORM_NAME = "scripts/platform/verify_on_platform.sh"
 PLATFORM = (ROOT / PLATFORM_NAME).read_text()
-# The runners a full-tier run asks for at once, as ci.yml and docs/verification.md state it: `secrets` and the eight
-# groups.
+# The runners a full-tier run asks for at once, as ci.yml and docs/verification.md state it: the eight groups and
+# `security checks`, which does not wait for `secrets`.
 RUNNERS_OF_A_FULL_RUN = 9
 # The two repository variables of the runner tags, set by each installation.
 RUNNER_TAGS = {"SECRETS_RUNNER_TAG", "CHECKS_RUNNER_TAG"}
@@ -350,11 +350,12 @@ def test_each_verification_job_has_its_group_fixed_in_the_file():
 
 
 def test_a_full_run_asks_for_the_runners_the_documents_state():
-    """An installation sizes its runners from the number the documents give: `secrets` and the groups of the full
-    tier."""
-    assert 1 + len(level_groups("full")) == RUNNERS_OF_A_FULL_RUN
-    assert "A full-tier run asks for nine runners at once" in CI_PATH.read_text()
-    assert "`secrets` and the eight groups ask for nine runners at once" in (ROOT / "docs" / "verification.md").read_text()
+    """An installation sizes its runners from the number the documents give: the groups of the full tier, which start
+    after `secrets`, and `security checks`, which does not wait for it."""
+    assert len(level_groups("full")) + 1 == RUNNERS_OF_A_FULL_RUN
+    assert "nine runners at once are the eight groups and\n# `security checks`" in CI_PATH.read_text()
+    assert "nine runners at once are the eight groups and `security checks`" in (
+        ROOT / "docs" / "verification.md").read_text()
 
 
 @pytest.mark.parametrize("ref", ["refs/heads/feature/x", "refs/heads/develop"])
@@ -485,7 +486,7 @@ def test_each_job_has_its_timeout():
         assert isinstance(job["timeout-minutes"], int), key
     for key in (("ci.yml", "secrets"), ("leak-scan-schedule.yml", "secrets")):
         assert ALL_JOBS[key]["timeout-minutes"] == 15
-    # a group, 2 to 4 minutes with the installation on GreyCat 8.4.666 and a 16-core Linux x86_64 runner, fits in its
+    # a group, 2 to 5 minutes with the installation on GreyCat 8.4.666 and a 16-core Linux x86_64 runner, fits in its
     # timeout of 60 minutes
     for job in VERIFICATIONS.values():
         assert job["timeout-minutes"] == 60

@@ -92,7 +92,7 @@ Three workflows live in `.forgejo/workflows/`:
 | Push to a branch with an open pull request | `secrets` only: the pull request run verifies the same commit. |
 | Tag push, scheduled run | `secrets` only. |
 
-The verification jobs start only once `secrets` has passed. At the full tier, `secrets` and the eight groups ask for nine runners at once, and `security checks`, which runs on the same events without waiting for `secrets`, a tenth; the quick tier asks for five.
+The verification jobs start only once `secrets` has passed. At the full tier, a run asks for `secrets`, then the eight groups: nine runners at once are the eight groups and `security checks`, which runs on the same events without waiting for `secrets`. The quick tier asks for `secrets`, then four groups.
 
 ### Runner tags
 
@@ -103,6 +103,8 @@ Each job asks for its runner through a repository variable, which each installat
 | `SECRETS_RUNNER_TAG` | `secrets` | Linux x86_64, host mode, no root, internet access, `git`, `curl` and `python3`. One core and 1 GB. |
 | `CHECKS_RUNNER_TAG` | `verify-...`, `security checks` | Linux x86_64, host mode, no root, internet access. 16 cores and 32 GB. |
 
+For one run at the full tier, an installation needs one runner with `SECRETS_RUNNER_TAG` and nine with `CHECKS_RUNNER_TAG`: the eight `verify-...` jobs and `security checks` run at once. With fewer, the jobs wait in the queue.
+
 Without either variable, Forgejo creates the runs of `ci.yml` and `security.yml` as failed, with `failure to evaluate strategy.matrix on job secrets` or `on job checks`. It also disables `leak-scan-schedule.yml`: set both variables, then enable the workflow again in the Actions tab.
 
 ### Settings of the forge
@@ -110,7 +112,7 @@ Without either variable, Forgejo creates the runs of `ci.yml` and `security.yml`
 | Setting | Value |
 |---|---|
 | Default branch | `develop`: Forgejo runs a schedule from the default branch only. |
-| Protected `main` and `develop` | No direct push. Merge by named maintainers only. Required checks: every job of `ci.yml` and `security checks`, for the pull request event. Block merge if the pull request is outdated. Merge style: rebase into `develop`, fast-forward from `develop` to `main`, never a merge commit. |
+| Protected `main` and `develop` | No direct push. Merge by named maintainers only. Required checks: every job of `ci.yml` and `security checks`, for the pull request event, written as the patterns `ci / * (pull_request)` and `security checks / * (pull_request)` so that a new job is required at once. A pattern passes when at least one check matches it and every matching check passes: it does not catch a job that a pull request removes or renames, so read the changes to `.forgejo/` before merging. The patterns need a Forgejo that matches one pattern against several checks (17.0.4 does). Block merge if the pull request is outdated. Merge style: rebase into `develop`, fast-forward from `develop` to `main`, never a merge commit. |
 | Actions secrets | None. The job token is enough. Put nothing sensitive in repository or organisation variables: forks receive them. |
 | Pull requests from forks | The forge holds the run until a maintainer approves it. Read the diff first, `.forgejo/` and the scripts the jobs run included: a fork's own `ci.yml` can set `if: false` on a job, and a check that is `skipped` does not block a merge. Never merge while a `(pull_request)` check is `skipped`. |
 | Runners that serve forks | Required: one machine per job, destroyed after it. A job user distinct from the user of the runner is not enough on its own: the jobs run on the host, so an approved fork can read the registration file of the runner (`.runner`) and take over later jobs. |

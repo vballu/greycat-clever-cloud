@@ -26,7 +26,9 @@
 # At the quick tier, only the groups with steps run (greycat, bridge, deploy, other). A branch with an open pull request
 # into develop or main gets its verification from the pull request run only. A tag push runs `secrets` alone. The daily
 # scheduled run is leak-scan-schedule.yml.
-# A full-tier run asks for nine runners at once: `secrets` and the eight groups.
+# A full-tier run asks for `secrets`, then the eight groups: nine runners at once are the eight groups and
+# `security checks` (security.yml), which runs on the same events without waiting for `secrets` (docs/verification.md,
+# "Runner tags").
 # No variable is passed when a run starts: the workflow has no workflow_dispatch and no inputs.
 # Details: docs/verification.md, section on the continuous integration. No value of an installation here.
 name: ci
@@ -122,7 +124,7 @@ jobs:
     needs: secrets
     if: needs.secrets.result == 'success' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && needs.secrets.outputs.open_pull_request != 'true'))
     runs-on: ${{ vars.CHECKS_RUNNER_TAG }}
-    # On GreyCat 8.4.666 and a 16-core Linux x86_64 runner, a group takes 2 to 4 minutes, the installation of the tools
+    # On GreyCat 8.4.666 and a 16-core Linux x86_64 runner, a group takes 2 to 5 minutes, the installation of the tools
     # included.
     timeout-minutes: 60
     steps:
