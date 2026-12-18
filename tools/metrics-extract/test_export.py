@@ -325,6 +325,81 @@ def test_run_requests_uploads_journals_and_resumes(tmp_path):
     assert len(calls) == 2
 
 
+def test_the_local_file_is_private_and_removed_when_its_upload_fails(tmp_path):
+    """It holds the points of a real organisation: its owner alone reads it, and none is left behind."""
+    reqs = [Request("o", ("a",), (), END - HOUR_US, END, 1, "000000")]
+    (tmp_path / "o-000000.ndjson.gz").write_text("left by a stopped run")
+    os.chmod(tmp_path / "o-000000.ndjson.gz", 0o644)
+    modes = []
+
+    def store(path, key):
+        modes.append(os.stat(path).st_mode & 0o777)
+        raise RuntimeError("Cellar refused the upload")
+
+    assert run_requests("T", reqs, lambda s: json.dumps([[gts("a", "x", 1)]]), store, tmp_path / "j.csv",
+                        tmp_path) == (0, 1)
+    assert modes == [0o600] and not list(tmp_path.glob("*.gz"))
+
+
+def test_the_size_cap_lets_a_planned_answer_through_and_cuts_one_far_beyond(monkeypatch):
+    """A planned request (BUDGET_POINTS points) passes whole. A rate set ten times too low gives answers ten times
+    larger: each one is cut at the cap, read from the Warp 10 shared by every customer, then halved."""
+    import io
+    import urllib.request
+    monkeypatch.delenv("WARP10_URL", raising=False)
+    sample = 10_000
+    points = [[1_765_000_000_000_000 + i * 60_000_000, 100 * ((i * 7919) % 10_007) / 10_007] for i in range(sample)]
+    answer = json.dumps([[{"c": "cpu.usage_idle", "l": {"app_id": "app_00000000-0000-0000-0000-000000000004"},
+                           "a": {}, "la": 0, "v": points}]], separators=(",", ":"))
+    planned = len(answer) * export.BUDGET_POINTS // sample
+    assert planned < export.MAX_FETCH_BYTES < 10 * planned
+    asked = []
+
+    class Answer(io.BytesIO):
+        def read(self, size=-1):
+            asked.append(size)
+            return super().read(size)
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout: Answer(b"[]"))
+    export.exec_with_timeout("script")
+    assert asked == [export.MAX_FETCH_BYTES + 1]
+
+
+def test_a_list_of_series_beyond_the_fetch_cap_is_read_whole(tmp_path, monkeypatch):
+    """The list of the series (FIND) has its own, larger cap: a list of 65 MiB, which a FETCH answer could not be,
+    is read in one request, without a split by class prefix."""
+    import io
+    import urllib.request
+    monkeypatch.delenv("WARP10_URL", raising=False)
+    monkeypatch.setenv("EXPORT_DIR", str(tmp_path))
+    monkeypatch.setattr(export, "cellar_env", lambda addon: {})
+    monkeypatch.setattr(export, "cellar_client", lambda env: Cellar(["b"]))
+    monkeypatch.setattr(inventory, "read_token", lambda org: "FAKETOKEN")
+    big = b'[[["cpu","a"]' + b" " * (65 * 1024 * 1024) + b"]]"
+    assert export.MAX_FETCH_BYTES < len(big) < export.MAX_FIND_BYTES
+    sent = []
+
+    def urlopen(req, timeout):
+        if sent:  # a second request: the list was cut, then split by class prefix
+            pytest.fail(f"request {len(sent) + 1} sent: {req.data.decode()[:80]}")
+        sent.append(req.data.decode())
+        return io.BytesIO(big)
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    with pytest.raises(inventory.LimitReached):
+        export.exec_with_timeout("FETCH")  # a FETCH answer of that size is cut
+    sent.clear()
+
+    def requests(token, requests, run, store, journal, tmp):
+        journal.write_text("request\n")
+        return len(requests), 0
+
+    monkeypatch.setattr(export, "run_requests", requests)
+    assert export.main("cellar_0", "b", 1, 1_700_000_000, ["orga_a"], {"orga_a": "A"}) == 0
+    assert len(sent) == 1 and "FIND" in sent[0]
+    assert export.load_plan(tmp_path / "export_1h_1700000000" / "plan_orga_a.json")[0].classes == ("cpu",)
+
+
 def test_timeout_splits_then_succeeds(tmp_path):
     reqs = [Request("o", ("a", "b"), (), END - HOUR_US, END, 2, "000000")]
 

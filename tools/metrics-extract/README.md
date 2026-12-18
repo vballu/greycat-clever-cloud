@@ -21,7 +21,11 @@ END=$(( $(date +%s) / 3600 * 3600 ))
 uv run --with boto3==1.44.9 python3 export.py cellar_00000000-0000-0000-0000-000000000000 metrics-export 24 "$END"
 ```
 
-It writes `raw-metrics/24h-<END>/<scope>/` in the bucket: gzip files of Warp 10 JSON, one series per line. Run it again after a failure: only failed requests run again. The plans and the journal stay in `EXPORT_DIR`, `work/metrics-export` of the repository by default (git ignores `work/`).
+It writes `raw-metrics/24h-<END>/<scope>/` in the bucket: gzip files of Warp 10 JSON, one series per line. Run it again after a failure: only failed requests run again.
+
+The plans and the journal stay in `EXPORT_DIR`, `work/metrics-export` of the repository by default (git ignores `work/`). Each answer goes through a local file that its owner alone can read, removed once sent or failed.
+
+A request is planned at 500,000 points, an answer of about 15 MB. An answer of points beyond 64 MiB is cut there and its request halved, then run again, like one that Warp 10 refuses for its limits. A rate set too low makes every request of the plan run this way: each extra halving reads up to 64 MiB more for each piece. When the journal shows many `split` lines for an organisation, measure its rate again, write it in `[points_per_series_hour]` and extract with another `END`. The list of the series, read before the plan, has a cap of its own, 256 MiB: beyond, it is split by class prefix.
 
 Then [prepare and load](../../examples/metrics/README.md#extract-prepare-load) with the loader of the example.
 

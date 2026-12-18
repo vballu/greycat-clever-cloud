@@ -7,9 +7,10 @@
    series of a short-lived application holds a few points over the whole window, and a default made for applications
    that run all the time would plan thousands of nearly empty requests. A plan is resumed only with the rate it was
    made with: another rate in the file stops the extraction before any request. A request that holds more than
-   planned fails on a Warp 10 limit, a timeout or an answer beyond MAX_RESPONSE_BYTES, and is halved (step 4).
-3. One FETCH request at a time, a pause between two; the result (Warp 10 JSON, one series per line) goes compressed to
-   the Cellar, under raw-metrics/<hours>h-<end>/<scope>/, then is removed from the local disk. <scope> is the
+   planned fails on a Warp 10 limit, a timeout or an answer beyond MAX_FETCH_BYTES, and is halved (step 4).
+3. One FETCH request at a time, a pause between two; the result (Warp 10 JSON, one series per line) is written
+   compressed to a local file that its owner alone can read, sent to the Cellar under
+   raw-metrics/<hours>h-<end>/<scope>/, and the file is removed, whether the request succeeded or not. <scope> is the
    organisation, followed by a digest of its applications when a list is given (inventory.scope_key).
 4. A request that fails on a limit or a timeout is halved and run again.
    The journal (journal.csv) lets an interrupted extraction resume.
@@ -47,10 +48,14 @@ from inventory import (any_of, child_selectors, class_selector, error_message, e
 BUDGET_POINTS = 500_000
 POINTS_PER_SERIES_HOUR = 60  # a series of an application that runs all the time holds 40 to 65 points per hour
 FETCH_TIMEOUT = 120
-# An answer of BUDGET_POINTS points takes about 15 MB. Beyond this size, the request held far more than planned (a rate
-# of [points_per_series_hour] set too low): reading it whole could exhaust the workstation's memory, so it is cut and
-# halved like a Warp 10 limit.
-MAX_RESPONSE_BYTES = 256 * 1024 * 1024
+# A FETCH answer of BUDGET_POINTS points takes about 15 MB. Beyond about four times that, the request held far more
+# than planned (a rate of [points_per_series_hour] set too low): reading it whole could exhaust the workstation's
+# memory, so it is cut there and halved like a Warp 10 limit. Each halving that still overflows reads this size again
+# for each piece from the Warp 10 shared by every customer: a low cap keeps that waste small.
+MAX_FETCH_BYTES = 64 * 1024 * 1024
+# The list of the series (FIND, step 1) has no budget: one [class, app_id] pair per series, and an organisation can
+# hold millions of series. Beyond this size the list is split by class prefix, as for a Warp 10 limit.
+MAX_FIND_BYTES = 256 * 1024 * 1024
 MAX_CLASSES = 100  # beyond, the regular expression of the classes slows the search down a lot
 HOUR_US = 3_600_000_000
 RAW_ROOT = "raw-metrics"
@@ -278,10 +283,13 @@ def fetch_script(token: str, r: Request) -> str:
 
 
 def write_ndjson_gz(body: str, path: Path) -> tuple:
-    """One series per line; returns (series, points)."""
+    """One series per line, in a file that its owner alone can read: it holds the points of a real organisation.
+    Returns (series, points)."""
     gts_list = inventory.parse_exec_response(body)
     points = 0
-    with gzip.open(path, "wt", encoding="utf-8") as f:
+    path.unlink(missing_ok=True)  # a file left by a stopped run would keep its mode: the file is created anew
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as raw, \
+            gzip.open(raw, "wt", encoding="utf-8") as f:
         for g in gts_list:
             points += len(g.get("v", []))
             f.write(json.dumps(g, separators=(",", ":")) + "\n")
@@ -371,13 +379,12 @@ def run_requests(token, requests, run, store, journal: Path, tmp: Path, log=prin
             row = {"request": r.ident, "scope": r.org, "classes": len(r.classes),
                    "apps": len(r.apps), "start_us": r.start_us, "end_us": r.end_us}
             t = time.time()
+            # identifiers restart at 000000 for each scope: the scope keeps the files of two extractions apart
+            path = tmp / f"{r.org}-{r.ident}.ndjson.gz"
             try:
                 body = run(fetch_script(token, r))
-                # identifiers restart at 000000 for each scope: the scope keeps the files of two extractions apart
-                path = tmp / f"{r.org}-{r.ident}.ndjson.gz"
                 series, points = write_ndjson_gz(body, path)
                 store(path, f"{r.org}/{r.ident}.ndjson.gz")
-                path.unlink()
                 row.update(series=series, points=points, status="ok")
                 ok += 1
                 waits = 0
@@ -395,6 +402,8 @@ def run_requests(token, requests, run, store, journal: Path, tmp: Path, log=prin
                 if not parts:
                     failed += 1
                     log(f"  failed {r.ident}: {msg}")
+            finally:
+                path.unlink(missing_ok=True)
             row["seconds"] = f"{time.time() - t:.1f}"
             w.writerow(row)
             jf.flush()
@@ -499,6 +508,7 @@ def main(addon, bucket, hours, end_s, orgs, names, complement=False, root="", ap
         scope = inventory.scope_key(org, list(listed))
         token = inventory.read_token(org)
         run = inventory.with_network_retry(exec_with_timeout)
+        run_find = inventory.with_network_retry(read_series_list)
         plan_path = plan_file(out, scope, complement, root)
         missed_path = plan_path.with_name(plan_path.stem + "_missed.json")
         if plan_path.exists():
@@ -507,7 +517,7 @@ def main(addon, bucket, hours, end_s, orgs, names, complement=False, root="", ap
             print(f"{name}: plan resumed, {len(requests)} requests", flush=True)
         else:
             t = time.time()
-            pairs, missed = active_pairs(token, run, start_us, root=root, apps=list(listed))
+            pairs, missed = active_pairs(token, run_find, start_us, root=root, apps=list(listed))
             if complement:
                 existing = load_plan(out / f"plan_{scope}.json")
                 for earlier in sorted(out.glob(f"plan_complement*_{scope}.json")):
@@ -560,17 +570,21 @@ def rate_changes(out, orgs, names, apps, rates, complement, root) -> list:
     return changed
 
 
-def exec_with_timeout(script: str, limit: int = None) -> str:
-    """The answer of Warp 10, read up to `limit` bytes (MAX_RESPONSE_BYTES by default): a longer one raises
+def exec_with_timeout(script: str, limit: int = MAX_FETCH_BYTES) -> str:
+    """The answer of Warp 10, read up to `limit` bytes (MAX_FETCH_BYTES by default, for a FETCH): a longer one raises
     LimitReached. A FETCH request is then halved, a FIND of the series split by prefix."""
     import urllib.request
-    limit = MAX_RESPONSE_BYTES if limit is None else limit
     req = urllib.request.Request(inventory.warp10_exec(), data=script.encode(), method="POST")
     with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as resp:  # nosec B310  # the https Warp 10 endpoint
         body = resp.read(limit + 1)
     if len(body) > limit:
         raise inventory.LimitReached(f"answer beyond {limit} bytes")
     return body.decode()
+
+
+def read_series_list(script: str) -> str:
+    """The answer of a FIND of the series, read up to MAX_FIND_BYTES."""
+    return exec_with_timeout(script, MAX_FIND_BYTES)
 
 
 USAGE = "Usage: export.py [--complement [--prefix P]] CELLAR_ADDON BUCKET HOURS END_EPOCH_S [ORG...]"
