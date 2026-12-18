@@ -11,13 +11,24 @@ List them in `organisations.toml` beside the scripts (copy `organisations.exampl
 - `[organisations]`: the organisations to read, with a name for the logs.
 - `[ignore]`: class prefixes that `inventory.py` leaves out.
 - `[applications]`: read only these applications of an organisation.
-- `[points_per_series_hour]`: the points a series holds per hour on average, by organisation, 60 without an entry. An organisation of short-lived applications (jobs, trials, continuous integration tasks) holds far fewer: give its rate, or the plan holds thousands of nearly empty requests. The template says how to measure it. A plan is resumed only with the rate it was made with: another rate in the file stops the extraction before any request. Extract with another `END` to use it.
+- `[points_per_series_hour]`: the points a series holds per hour on average, by organisation, 60 without an entry, a number above 0 and at most 3600. An organisation of short-lived applications (jobs, trials, continuous integration tasks) holds far fewer: give its rate, or the plan holds thousands of nearly empty requests. A plan is resumed only with the rate it was made with: another rate in the file stops the extraction before any request. Extract with another `END` to use it.
 
-## Extract
+Measure the rate of an organisation with `rate.py`, on one class, with the `HOURS` and `END` of the extraction. From the root of the repository:
 
 ```bash
 cd tools/metrics-extract
 END=$(( $(date +%s) / 3600 * 3600 ))
+uv run python3 rate.py 24 "$END" orga_00000000-0000-0000-0000-000000000001 cpu.usage_idle
+# Example organisation: 50 series of cpu.usage_idle, 36000 points in 24 h: 30 points per series and hour
+```
+
+Warp 10 counts the series and their points; only the two numbers come back, and the read token stays in memory. An organisation with an entry in `[applications]` is measured on those applications. Write a rate two or three times higher than the one measured, at most 3600: a request that holds more than planned is halved, and many halvings cost time.
+
+## Extract
+
+In the same terminal, in `tools/metrics-extract` and with the same `END`:
+
+```bash
 uv run --with boto3==1.44.9 python3 export.py cellar_00000000-0000-0000-0000-000000000000 metrics-export 24 "$END"
 ```
 
@@ -33,7 +44,8 @@ Then [prepare and load](../../examples/metrics/README.md#extract-prepare-load) w
 |---|---|
 | `inventory.py OUT_DIR [ORG...]` | Counts series by class. |
 | `active.py CSV_FILE` | Counts series active in the last day. |
-| `export.py [--complement [--prefix P]] CELLAR_ADDON BUCKET HOURS END_EPOCH_S [ORG...]` | Exports `HOURS` hours of points to the bucket. `--complement` fetches what a first run missed; `--prefix P` limits it to the classes that start with `P`. |
+| `rate.py HOURS END_EPOCH_S ORG CLASS` | Measures the points per series and hour of an organisation on one class (letters, digits, `-`, `_` and `.`). |
+| `export.py [--complement [--prefix P]] CELLAR_ADDON BUCKET HOURS END_EPOCH_S [ORG...]` | Exports `HOURS` hours of points to the bucket. `--complement` fetches what a first run missed; `--prefix P` limits it to the classes that start with `P` (letters, digits, `-`, `_` and `.`). |
 
 Write `OUT_DIR` and `CSV_FILE` under `work/` at the root of the repository (`../../work/` from here) or outside the repository: a file left in the checkout stops every `tofu plan` of the examples, which want a clean checkout.
 
@@ -41,7 +53,10 @@ The Warp 10 endpoint is `WARP10_URL`, the public endpoint of Clever Cloud by def
 
 ## Tests
 
+From the root of the repository:
+
 ```bash
+cd tools/metrics-extract
 uv run --with pytest==9.2.0 --with pytest-xdist==3.8.0 --with pytest-timeout==2.4.0 pytest -n 4 -x --timeout=30
 ```
 

@@ -88,7 +88,7 @@ def test_the_scripts_without_their_arguments_stop_with_the_usage():
     import subprocess
     import sys
     here = os.path.dirname(os.path.abspath(__file__))
-    for script in ("active.py", "export.py", "inventory.py"):
+    for script in ("active.py", "export.py", "inventory.py", "rate.py"):
         done = subprocess.run([sys.executable, os.path.join(here, script)], capture_output=True, text=True, cwd=here,
                               timeout=20)
         assert done.returncode != 0 and "Usage" in done.stderr and "Traceback" not in done.stderr, (script, done.stderr)

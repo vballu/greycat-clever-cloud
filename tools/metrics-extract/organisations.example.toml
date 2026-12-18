@@ -17,13 +17,11 @@
 p = "more than 1 million series, list of the classes too slow"
 
 # Optional: points a series holds per hour on average over the window, by organisation, which export.py plans its
-# requests with. Without an entry: 60, an application that runs all the time. An organisation of short-lived
-# applications (jobs, trials) holds far fewer. The rate depends on the length of the window: measure it on one class
-# with the window of the extraction (HOURS) and its margin of one day, ending now:
-#   { 'token' '<read token>' 'class' 'cpu.usage_idle' 'labels' {} 'end' NOW 'timespan' <HOURS> h
-#     'active.after' NOW <HOURS + 24> h - } FETCH DUP SIZE SWAP 0 SWAP <% SIZE + %> FOREACH
-# The answer gives the points, then the series: the rate is points / series / HOURS. Set it two or three times higher: a
-# request that holds more than planned is halved, and too many halvings cost time. The rate counts when the plan is
-# made: to extract with another one, take another END.
+# requests with: a number above 0 and at most 3600. Without an entry: 60, an application that runs all the time. An
+# organisation of short-lived applications (jobs, trials) holds far fewer. The rate depends on the length of the
+# window: measure it on one class with the HOURS and END of the extraction, the read token kept in memory:
+#   uv run python3 rate.py HOURS END ORG cpu.usage_idle
+# Set it two or three times higher than measured: a request that holds more than planned is halved, and too many
+# halvings cost time. The rate counts when the plan is made: to extract with another one, take another END.
 [points_per_series_hour]
 "user_00000000-0000-0000-0000-000000000003" = 0.05
