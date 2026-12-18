@@ -116,7 +116,7 @@ In another order, the interruption is longer:
 - An application that is not linked to the cluster's group at step 3 has no route to `greycat_private_url` until it is.
 - An application that still uses the gateway's address after step 2 loses GreyCat until step 3.
 
-An application that a root module links through the `network_group` output, such as the loader of `examples/metrics`, moves to the cluster's group and to `greycat_private_url` in the same apply, and restarts with them.
+An application that a root module links through the `network_group` output, such as the loader of `examples/metrics`, moves to the cluster's group and to `greycat_private_url` in the same apply, and restarts with them. This move of the loader was not checked on a real installation.
 
 Without the `tofu state rm`, the plan shows what those resources kept: the Clever Cloud token and its secret, the kubeconfig, and the passwords of the accounts in the manifest. Do not keep that output: run the plan in a terminal, not in a job whose logs are kept. If it was kept, renew what it holds: log in again (`clever login`) and revoke the old token in the console, and give the accounts new passwords with `tofu apply -replace='<module>.random_password.admin' -replace='<module>.random_password.account["<account>"]'`.
 
@@ -124,6 +124,7 @@ Two kinds of installation need a setting of their own:
 
 - With a `node_group` (or a `replication_factor` above 1), set `node_port = null`: the module refuses a NodePort there, and applications then have no path to GreyCat, which stays reachable through `kubectl port-forward` only.
 - An installation that had `network_group = null` keeps no network access with `node_port = null` only. Without it, it gets the default NodePort, 30880.
+- With `deploy/cke/standalone`, a `network_group`, `gateway` or `late_members` left in `terraform.tfvars` only brings a warning of OpenTofu about an undeclared variable: the installation gets the default NodePort all the same. Remove them.
 
 ## Destroy
 
@@ -139,6 +140,7 @@ Never skip the apply. On a state made by version 1.3.0 and not yet applied with 
 | Limit or symptom | What to know |
 |---|---|
 | One pod, no public access. | The volume takes one pod at a time. Use the cluster's Network Group or `kubectl port-forward`. |
+| A client refuses `greycat_private_url`. | Its host name, `kubernetes-apiserver_<ID>.m.<group ID>.cc-ng.cloud`, holds underscores, which some clients refuse, such as Java's `java.net.URI` and the clients built on it. curl and Python accept it. For such a client, resolve the name first and use the node's address in the group, which stays the same as long as the node does. |
 | `node_port` is refused with several nodes. | The Service answers only on the node that runs GreyCat (`externalTrafficPolicy: Local`, which keeps the caller's address for the NetworkPolicy), and the member's domain name points to its peers. Set `node_port = null` on such a cluster. |
 | A new cluster: the apply waits for its Network Group. | CKE makes the group, its member and the node some time after the cluster. For a cluster that is not ACTIVE yet, or was created less than 30 minutes ago, reading them waits 600 s at most, then applying the manifest waits 600 s at most for the API. Any other cluster is not waited for: the plan fails at once, with the cause that kubectl gives, such as a kubeconfig it cannot use. The wait is tested with a simulated API and kubectl only, not checked on a real cluster. |
 | A plan fails: the cluster has 2 nodes. | While the platform replaces the machine of the node, the old node and the new one can both show for a while. Plan again once the old node is gone (`kubectl get nodes`). |
