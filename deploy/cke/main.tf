@@ -144,7 +144,7 @@ resource "terraform_data" "data_guard_early" {
   triggers_replace = [local.cluster_id, var.namespace]
   input            = tostring(var.force_destroy_data)
 
-  depends_on = [terraform_data.namespace]
+  depends_on = [terraform_data.namespace_deletion]
 
   provisioner "local-exec" {
     when    = destroy
@@ -164,7 +164,7 @@ resource "terraform_data" "data_guard" {
   depends_on = [
     clevercloud_kubernetes.this,
     clevercloud_kubernetes_nodegroup.this,
-    terraform_data.namespace,
+    terraform_data.namespace_deletion,
     terraform_data.objects,
     random_password.admin,
     random_password.account,

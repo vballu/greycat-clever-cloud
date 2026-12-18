@@ -425,6 +425,9 @@ plan() {
   # OpenTofu computes them (tofu console, providers of the roots and modules above), run.sh reads them. In parallel:
   # each test copies the launcher into its tmp_path.
   step default-settings pytest . "$in_parallel" deploy "tests/test_default_settings.py"
+  # The steps of the modules that keep a secret for their destroy step, run by OpenTofu with fake secrets: no plan and no
+  # apply shows the secret.
+  step values-in-plans pytest . "$in_parallel" deploy "tests/test_values_in_plans.py"
   if [ "$level" = full ]; then
     # The tools tests, in two groups, each on its own machine, without the build step. Tools tests that start the
     # optimised bridge binary are skipped when it is missing (bridge_binary.py): both steps build it first, so that a
@@ -810,8 +813,9 @@ done
 
 # --- prerequisites --------------------------------------------------------------------------------------------------
 needs_conformance=0 needs_tofu=0
-# The pytest steps whose tests run tofu themselves: deploy/cke/tests/test_upgrade.py, tests/test_default_settings.py.
-tofu_pytest_steps=" cke default-settings "
+# The pytest steps whose tests run tofu themselves: deploy/cke/tests/test_upgrade.py, tests/test_default_settings.py,
+# tests/test_values_in_plans.py.
+tofu_pytest_steps=" cke default-settings values-in-plans "
 # The folders of the programs whose GreyCat the steps use: the triple store (the builds, the integration tests, the
 # smoke test, the conformance suite), and that of each greycat step.
 programs=("extensions/sparql/server")

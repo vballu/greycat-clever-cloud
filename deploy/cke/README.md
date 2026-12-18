@@ -25,7 +25,7 @@ tofu apply
 
 Without `program`, it runs `examples/hello`. To use the module from your own root, copy `module "cke"` from `examples/hello/main.tf`. You need OpenTofu 1.10 or later, Python 3.13 or later, git, ssh-keygen, kubectl, curl, and `sha256sum` or `shasum`.
 
-The state holds the cluster's administrator credentials: keep it encrypted, never in a repository.
+The state holds the cluster's administrator credentials, the passwords of the accounts, and the Clever Cloud token and secret (in the query that reads the cluster's Network Group): keep it encrypted, never in a repository.
 
 ## Settings
 
@@ -90,12 +90,24 @@ So:
 
 ## Upgrade from a version with the WireGuard gateway
 
-On an installation that has a WireGuard gateway, the apply removes the gateway pod, its Secret, and its external peer and parent member from the Network Group that the gateway joined. It leaves that group in place: OpenTofu forgets it.
+On an installation that has a WireGuard gateway, the apply removes the gateway pod, its Secret, and its external peer `<name>-gateway` and parent member from the Network Groups of the organisation, with the current Clever Cloud credentials and kubeconfig. It leaves the group that the gateway joined in place: OpenTofu forgets it. A peer named with `gateway.peer_name` is not found: remove it by hand (`clever ng`).
 
 To upgrade with the shortest interruption, from the apply to the restart of each application, take these steps in this order:
 
 1. Link each application that reaches GreyCat to the cluster's Network Group as well (`clever ng link <application> <group>`; the group of the cluster is `networkGroupId` of `clever k8s get <cluster ID> -F json`). An application can be a member of several groups, so it still reaches the gateway.
-2. Remove `network_group`, `gateway` and `late_members` from the module block, and stop reading the output `gateway_peer_id`. Then apply. The plan shows the values that the gateway removal kept in the state, among them the Clever Cloud token, its secret and the kubeconfig: run it where its output stays private. From this apply, the gateway is gone.
+2. Remove `network_group`, `gateway` and `late_members` from the module block, and stop reading the output `gateway_peer_id`. Drop from the state the resources that kept secrets in clear. First list them, `<module>` being the address of the module, such as `module.cke[0]`:
+
+   ```bash
+   tofu state list | grep -E '\.terraform_data\.(gateway_peer\[0\]|namespace|objects)$'
+   ```
+
+   Then drop those it lists, and only those: `gateway_peer[0]` is missing when the installation had `network_group = null`.
+
+   ```bash
+   tofu state rm '<module>.terraform_data.gateway_peer[0]' '<module>.terraform_data.namespace' '<module>.terraform_data.objects'
+   ```
+
+   Then apply: it applies the manifest again, keeps the kubeconfig of the namespace as a secret, removes the gateway, and shows no secret. From this apply, the gateway is gone.
 3. Set the GreyCat address of each application to `greycat_private_url`, and restart it. GreyCat answers it again from that restart.
 4. Unlink the applications from the group that the gateway joined. If the module created that group (`<name>-network`), delete it: `clever ng delete <name>-network`.
 
@@ -105,6 +117,8 @@ In another order, the interruption is longer:
 - An application that still uses the gateway's address after step 2 loses GreyCat until step 3.
 
 An application that a root module links through the `network_group` output, such as the loader of `examples/metrics`, moves to the cluster's group and to `greycat_private_url` in the same apply, and restarts with them.
+
+Without the `tofu state rm`, the plan shows what those resources kept: the Clever Cloud token and its secret, the kubeconfig, and the passwords of the accounts in the manifest. Do not keep that output: run the plan in a terminal, not in a job whose logs are kept. If it was kept, renew what it holds: log in again (`clever login`) and revoke the old token in the console, and give the accounts new passwords with `tofu apply -replace='<module>.random_password.admin' -replace='<module>.random_password.account["<account>"]'`.
 
 Two kinds of installation need a setting of their own:
 
@@ -118,6 +132,8 @@ tofu apply -var force_destroy_data=true
 tofu destroy -var force_destroy_data=true
 ```
 
+Never skip the apply. On a state made by version 1.3.0 and not yet applied with this version, a destroy alone removes the namespace step of that state without running its deletion, which this version no longer holds: it reports success, and the namespace and its volume stay.
+
 ## Limits and troubleshooting
 
 | Limit or symptom | What to know |
@@ -128,6 +144,7 @@ tofu destroy -var force_destroy_data=true
 | A plan fails: the cluster has 2 nodes. | While the platform replaces the machine of the node, the old node and the new one can both show for a while. Plan again once the old node is gone (`kubectl get nodes`). |
 | Switching an installation from a NodePort to `node_port = null`. | The apply turns the Service into a ClusterIP and removes the ingress of the NetworkPolicy, without restarting GreyCat; `kubectl port-forward` keeps working. Checked once on a cluster of one ALL_IN_ONE node. |
 | Destroy stops on HTTP 404 after the cluster was deleted by hand. | Every plan reads the cluster's Network Group, and the deletion of the namespace waits for its API. First check that the cluster is really gone: `clever k8s get <cluster ID> -o <organisation>` must answer that it is not found. A 404 from a wrong organisation or token would otherwise leave a running cluster, still billed, out of the state. Then, since the cluster took the volume and every object of the module with it, drop the module from the state, `tofu state rm 'module.<name>'`, and destroy the rest of your root with `tofu destroy -refresh=false`. This recipe was checked with OpenTofu against a simulated module, not on a real cluster. |
-| The upgrade apply fails on `gateway-remove`. | The removal uses the Clever Cloud token and the kubeconfig kept in the state. If they no longer work, remove the peer and its parent member with `clever ng`, delete the Deployment and the Secret `gateway-wireguard` of the namespace, run `tofu state rm` on the `gateway_peer` resource of the module, then apply again. |
+| Destroy cannot delete the namespace: its kubeconfig was revoked or rotated. | The deletion step keeps the kubeconfig it was made with, as a secret. Drop it from the state, `tofu state rm '<module>.terraform_data.namespace_deletion'`, then apply: the new step keeps the current kubeconfig, and nothing runs. Never `-replace` this step: its replacement runs the deletion of the namespace and its volume when `force_destroy_data` is true. |
+| The apply fails on `gateway-cleanup`. | The removal of the gateway uses the current Clever Cloud credentials and kubeconfig. Fix the cause it gives, then apply again: the step runs again until it succeeds once. To remove the gateway by hand instead, remove the peer and its parent member with `clever ng`, and delete the Deployment and the Secret `gateway-wireguard` of the namespace. |
 | Starts take minutes. | Each start installs GreyCat and runs the tests. It needs Internet access. |
 | A change made by hand in the cluster stays. | OpenTofu does not track the Kubernetes objects. |

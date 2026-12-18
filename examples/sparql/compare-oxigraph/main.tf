@@ -200,7 +200,7 @@ resource "terraform_data" "data_guard" {
     module.network_group,
     random_password.gate,
     random_password.restic,
-    terraform_data.cellar_emptying,
+    terraform_data.cellar_bucket_emptying,
   ]
 
   provisioner "local-exec" {
@@ -231,15 +231,25 @@ resource "terraform_data" "application_guard" {
 # On destroy, with cellar_keys and force_destroy_data, empties the Cellar bucket, every version included: Cellar refuses
 # to delete a bucket that holds data. It runs after the application is deleted, so that no backup is written while the
 # bucket is emptied, and after data_guard has let destroy through.
-resource "terraform_data" "cellar_emptying" {
-  count = var.cellar_keys == null ? 0 : 1
+#
+# No secret goes in input: OpenTofu copies input to output, which it never marks sensitive, so that a plan that
+# replaces, removes or changes the resource would show it. The destroy step reads its own values only (self): the key
+# secret waits there in triggers_replace, which OpenTofu keeps marked sensitive. A new secret alone changes nothing
+# (ignore_changes); after a new key, the step is dropped from the state, then applied again (docs/operations.md), never
+# replaced: its replacement runs the emptying.
+resource "terraform_data" "cellar_bucket_emptying" {
+  count            = var.cellar_keys == null ? 0 : 1
+  triggers_replace = { key_secret = sensitive(var.cellar_keys.key_secret) }
   input = {
     host          = var.cellar_keys.host
     key_id        = var.cellar_keys.key_id
-    key_secret    = var.cellar_keys.key_secret
     bucket        = var.cellar.bucket
     force_destroy = tostring(var.force_destroy_data)
     stack         = local.stack
+  }
+
+  lifecycle {
+    ignore_changes = [triggers_replace.key_secret]
   }
 
   provisioner "local-exec" {
@@ -249,10 +259,21 @@ resource "terraform_data" "cellar_emptying" {
       STACK             = self.input.stack
       CELLAR_HOST       = self.input.host
       CELLAR_KEY_ID     = self.input.key_id
-      CELLAR_KEY_SECRET = self.input.key_secret
+      CELLAR_KEY_SECRET = self.triggers_replace.key_secret
       BUCKET            = self.input.bucket
       FORCE_DESTROY     = self.input.force_destroy
     }
+  }
+}
+
+# A state may hold cellar_emptying, the same step with the key secret in input: forgotten, never destroyed, so that its
+# emptying never runs. docs/operations.md tells how to drop it from the state before the apply, so that no plan shows
+# it.
+removed {
+  from = terraform_data.cellar_emptying
+
+  lifecycle {
+    destroy = false
   }
 }
 

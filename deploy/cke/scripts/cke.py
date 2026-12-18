@@ -6,15 +6,17 @@
                              below VOLUME_SIZE; then waits ROLLOUT_SECONDS at most (0: no wait) for the GreyCat pod to
                              be ready, and fails with its last log lines otherwise, or as soon as one of its containers
                              stopped with an error and restarts.
-    cke.py delete-namespace  deletes the namespace NAMESPACE, and with it every object and the volume of the store.
+    cke.py delete-namespace  deletes the namespace NAMESPACE, and with it every object and the volume of the store, when
+                             FORCE_DESTROY is true; nothing otherwise.
     cke.py network-group     prints {"id": ..., "network": ..., "domain": ...}: the Network Group of the cluster, its
                              range of addresses and the domain name of the member of its node, for a cluster that is
                              ALL_IN_ONE with a replication factor of 1 and where kubectl finds one node only (OpenTofu
                              external data source; query: clever_token, clever_secret, organisation, cluster,
                              kubeconfig).
-    cke.py gateway-remove    removes the WireGuard gateway of an installation that has one (upgrade.tf): the external
-                             peer PEER_NAME and its parent member from NETWORK_GROUP, then the objects
-                             gateway-wireguard of NAMESPACE.
+    cke.py gateway-cleanup   removes the WireGuard gateway of an installation that has one (upgrade.tf): the external
+                             peer PEER_NAME with the address and the public key of the Secret gateway-wireguard of
+                             NAMESPACE, and its parent member, from the Network Group of ORGANISATION that holds it, then
+                             the objects gateway-wireguard of NAMESPACE. Without that Secret, no peer is removed.
 
 kubectl reads the kubeconfig KUBECONFIG_CONTENT from a temporary file of mode 0600, removed afterwards. The Clever Cloud
 API (CLEVER_API, https://api.clever-cloud.com by default) gets ORGANISATION, and requests signed with CLEVER_TOKEN and
@@ -22,6 +24,7 @@ CLEVER_SECRET by oauth_header of deploy/linux/scripts/stack.py. Secrets go throu
 0600 and standard input, never a command line. Every wait is bounded. Errors name what failed, never a secret.
 """
 
+import base64
 import contextlib
 import datetime
 import ipaddress
@@ -60,10 +63,12 @@ DOMAIN = re.compile(r"[A-Za-z0-9_-]{1,63}(\.[A-Za-z0-9_-]{1,63}){1,8}")
 APISERVER_MEMBER = "kubernetes-apiserver_"
 KUBECTL_SECONDS = 300  # longest time of one kubectl command
 API_WAIT_SECONDS = 600  # longest wait for the API, or the Network Group, of a new cluster
-# A cluster created this long ago, and ACTIVE, is no longer new: what it does not show then, it will not show by waiting.
+# A cluster created this long ago, and ACTIVE, is no longer new: what it does not show then, waiting will not show.
 NEW_CLUSTER_SECONDS = 1800
 PLATFORM_WAIT_SECONDS = 60  # longest wait for the Network Group to drop a peer or a member removed
 GATEWAY = "gateway-wireguard"  # the Deployment and the Secret of a WireGuard gateway
+# A WireGuard key: 32 bytes in base64.
+WIREGUARD_KEY = re.compile(r"[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]=")
 CLAIM = "greycat-store"
 STATEFULSET = "greycat"
 
@@ -239,7 +244,12 @@ def apply(env, sleep=time.sleep, clock=time.monotonic):
 
 
 def delete_namespace(env, sleep=time.sleep):
+    """Deletes NAMESPACE, and the volume with it, only when FORCE_DESTROY is true: force_destroy_data at the last
+    apply. Otherwise deletes nothing."""
     namespace = setting(env, "NAMESPACE", NAMESPACE)
+    if env.get("FORCE_DESTROY") != "true":
+        print(f"the namespace {namespace} kept: force_destroy_data was not true at the last apply")
+        return
     with kubeconfig(env) as config:
         wait_api(config, seconds=120, sleep=sleep)
         print(kubectl_ok(config, ["delete", "namespace", namespace, "--ignore-not-found", "--wait=true", "--timeout=600s"],
@@ -435,15 +445,101 @@ def remove_peer(api, peer, sleep=time.sleep):
                    PLATFORM_WAIT_SECONDS, f"the member {parent} is still in {api.name}", sleep=sleep)
 
 
-def gateway_remove(env, sleep=time.sleep):
+# --- WireGuard keys (X25519, RFC 7748), to know the peer of the gateway by its public key ---------------------------
+
+P = 2 ** 255 - 19
+
+
+def x25519(scalar, point):
+    """The X25519 function of RFC 7748, on 32-byte strings."""
+    k = bytearray(scalar)
+    k[0] &= 248
+    k[31] &= 127
+    k[31] |= 64
+    n = int.from_bytes(k, "little")
+    x1 = int.from_bytes(point, "little") & ((1 << 255) - 1)
+    x2, z2, x3, z3, swap = 1, 0, x1, 1, 0
+    for t in reversed(range(255)):
+        bit = (n >> t) & 1
+        swap ^= bit
+        if swap:
+            x2, x3, z2, z3 = x3, x2, z3, z2
+        swap = bit
+        a, b = (x2 + z2) % P, (x2 - z2) % P
+        aa, bb = a * a % P, b * b % P
+        e = (aa - bb) % P
+        c, d = (x3 + z3) % P, (x3 - z3) % P
+        da, cb = d * a % P, c * b % P
+        x3, z3 = (da + cb) ** 2 % P, x1 * (da - cb) ** 2 % P
+        x2, z2 = aa * bb % P, e * (aa + 121665 * e) % P
+    if swap:
+        x2, z2 = x3, z3
+    return (x2 * pow(z2, P - 2, P) % P).to_bytes(32, "little")
+
+
+def public_key(private):
+    return base64.b64encode(x25519(base64.b64decode(private), (9).to_bytes(32, "little"))).decode()
+
+
+def interface_address(config):
+    """The address of the peer in its group: Address of [Interface]."""
+    section = ""
+    for line in config.splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            section = line
+        elif section == "[Interface]" and re.match(r"Address\s*=", line):
+            address = line.split("=", 1)[1].strip().split(",")[0].split("/")[0].strip()
+            if re.fullmatch(r"[0-9]{1,3}(\.[0-9]{1,3}){3}", address):
+                return address
+    raise CkeError(f"the Secret {GATEWAY} holds a configuration without an IPv4 Address under [Interface]")
+
+
+def own_gateway(config, namespace):
+    """(address, public key) of the gateway of the namespace, read from its Secret gateway-wireguard: the Address of
+    [Interface] in wg0.conf, and the public key of private-key. None without the Secret."""
+    out = kubectl_ok(config, ["-n", namespace, "get", "secret", GATEWAY, "--ignore-not-found", "-o", "json"],
+                     f"the Secret {GATEWAY} of {namespace} cannot be read")
+    if not out.strip():
+        return None
+    data = json.loads(out).get("data") or {}
+    try:
+        conf = base64.b64decode(data.get("wg0.conf") or "", validate=True).decode()
+        private = base64.b64decode(data.get("private-key") or "", validate=True).decode().strip()
+    except (ValueError, UnicodeDecodeError):
+        raise CkeError(f"the Secret {GATEWAY} of {namespace} holds no readable WireGuard configuration") from None
+    if not WIREGUARD_KEY.fullmatch(private):
+        raise CkeError(f"the Secret {GATEWAY} of {namespace} holds no WireGuard private key")
+    return interface_address(conf), public_key(private)
+
+
+def gateway_cleanup(env, sleep=time.sleep):
+    """Removes the gateway of NAMESPACE, if it has one: the peer PEER_NAME whose address and public key are those of
+    the Secret gateway-wireguard of NAMESPACE, from whichever Network Group of ORGANISATION holds it, with its
+    parent member; then the objects gateway-wireguard of NAMESPACE. Without that Secret, no peer is removed: another
+    installation of the same name, or another peer of the same label, is never touched."""
     namespace = setting(env, "NAMESPACE", NAMESPACE)
     name = setting(env, "PEER_NAME", PEER_NAME)
-    api = group_api(env, setting(env, "NETWORK_GROUP", NETWORK_GROUP))
-    group = api.read(missing_ok=True)
-    if group is not None:
-        for peer in [p for p in group.get("peers") or [] if p.get("label") == name]:
-            remove_peer(api, peer, sleep=sleep)
+    organisation = setting(env, "ORGANISATION", ORGANISATION)
+    listing = Api(env, f"/v4/networkgroups/organisations/{organisation}/networkgroups",
+                  f"the Network Groups of {organisation}")
     with kubeconfig(env) as config:
+        gateway = own_gateway(config, namespace)
+        if gateway is None:
+            print(f"no Secret {GATEWAY} in {namespace}: no gateway, no peer removed")
+        else:
+            address, key = gateway
+            groups = [group.get("id") or "" for group in listing.read()]
+            if not all(NETWORK_GROUP.fullmatch(group) for group in groups):
+                raise CkeError(f"{organisation} lists a Network Group with unexpected characters")
+            # each group read by itself: its peers as they are now
+            for group in groups:
+                api = group_api(env, group)
+                for peer in (api.read(missing_ok=True) or {}).get("peers") or []:
+                    if (peer.get("label") == name and peer.get("publicKey") == key
+                            and (peer.get("endpoint") or {}).get("ngIp") == address):
+                        print(f"removing the gateway peer {name} ({address}) from {group}")
+                        remove_peer(api, peer, sleep=sleep)
         kubectl_ok(config, ["-n", namespace, "delete", f"deployment/{GATEWAY}", f"secret/{GATEWAY}",
                             "--ignore-not-found"], "the gateway objects cannot be deleted")
 
@@ -457,10 +553,10 @@ def main(argv):
             delete_namespace(os.environ)
         elif action == ["network-group"]:
             json.dump(network_group(json.load(sys.stdin)), sys.stdout)
-        elif action == ["gateway-remove"]:
-            gateway_remove(os.environ)
+        elif action == ["gateway-cleanup"]:
+            gateway_cleanup(os.environ)
         else:
-            raise CkeError("usage: cke.py apply|delete-namespace|network-group|gateway-remove")
+            raise CkeError("usage: cke.py apply|delete-namespace|network-group|gateway-cleanup")
     except CkeError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1

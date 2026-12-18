@@ -82,5 +82,7 @@ Without `force_destroy_data` at the last apply, destroy deletes nothing.
 | A failed start takes a long time to show. | Read the log, run `clever cancel-deploy --app <ID>`, then cancel any deployment the platform restarts (`clever activity --app <ID>`). |
 | Apply fails after a change of `name`. | The provider cannot rename a Network Group. Keep the original name. |
 | A setting set by hand disappears. | Each apply resets them. Use `greycat_settings`. |
+| A plan shows the Cellar key secret of the backups. | The state was made with `terraform_data.backup_emptying`, which kept it in clear. Before the next apply, drop it from the state: `tofu state rm '<module>.terraform_data.backup_emptying[0]'`, `<module>` being the address of this module, such as `module.linux[0]`. If an output that holds it was kept, such as the log of a job, renew the key in the Cellar add-on, then replace the step as below. |
+| Destroy cannot empty the backup bucket: Cellar refuses the key. | The emptying step keeps the Cellar key it was made with. After a new key, drop it from the state, `tofu state rm '<module>.terraform_data.backup_bucket_emptying[0]'`, then run `tofu apply`: no step runs, and the new step keeps the new key. |
 
 More: [How it works](docs/how-it-works.md), [Operations](docs/operations.md), [Backups](docs/backups.md), [Restore](docs/restore.md).

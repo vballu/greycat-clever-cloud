@@ -135,12 +135,12 @@ def test_the_guards_exist_before_any_application_and_refuse_destroy_before_anyth
     # The backup Cellar add-on: its guard comes before the backup application, and its emptying after the guard.
     assert "terraform_data.backup_guard" in needs(edges, "clevercloud_linux.backup")
     assert "clevercloud_linux.backup" not in needs(edges, "terraform_data.backup_guard")
-    assert {"terraform_data.backup_emptying", "clevercloud_cellar_bucket.backup", "random_password.restic"} <= needs(
+    assert {"terraform_data.backup_bucket_emptying", "clevercloud_cellar_bucket.backup", "random_password.restic"} <= needs(
         edges, "terraform_data.backup_guard")
     # The guards that destroy reaches first: nothing depends on them, and they depend on every application, so on
     # everything that the applications need.
     holders = {"clevercloud_fsbucket.store", "module.network_group", "random_password.admin", "random_password.account",
-               "clevercloud_cellar.backup", "clevercloud_cellar_bucket.backup", "terraform_data.backup_emptying",
+               "clevercloud_cellar.backup", "clevercloud_cellar_bucket.backup", "terraform_data.backup_bucket_emptying",
                "terraform_data.data_guard", "terraform_data.backup_guard", *applications}
     assert holders <= needs(edges, "terraform_data.applications_guard")
     assert "clevercloud_linux.backup" in needs(edges, "terraform_data.backup_application_guard")

@@ -4,6 +4,7 @@ this machine. Nothing reaches a cluster or Clever Cloud.
 Every token, key and kubeconfig here is a fake test value, not a secret.
 """
 
+import base64
 import json
 import os
 import threading
@@ -17,6 +18,7 @@ KUBECONFIG = "apiVersion: v1\nkind: Config\n# test-kubeconfig-4567\n"  # fake te
 ORG = "orga_00000000-0000-0000-0000-000000000001"
 NG = "ng_00000000-0000-0000-0000-000000000002"
 CLUSTER = "kubernetes_01TESTCLUSTER0000000000000000"
+OTHER_NG = "ng_00000000-0000-0000-0000-000000000003"
 # The member of the nodes in the group of the cluster: the cluster ID without its prefix kubernetes_.
 MEMBER = "kubernetes-apiserver_01TESTCLUSTER0000000000000000"
 DOMAIN = f"{MEMBER}.m.{NG}.cc-ng.cloud"
@@ -42,6 +44,11 @@ if rest[:2] == ["get", "nodes"]:
         print("error: the server is currently unable to handle the request", file=sys.stderr)
         sys.exit(1)
     sys.stdout.write(open(os.path.join(here, "nodes")).read() if exists("nodes") else "node/test-node\n")
+    sys.exit(0)
+if rest[2:4] == ["get", "secret"]:
+    # the Secret of a gateway, as kubectl prints it in JSON, when the file gateway-secret.json holds it
+    if exists("gateway-secret.json"):
+        sys.stdout.write(open(os.path.join(here, "gateway-secret.json")).read())
     sys.exit(0)
 if rest[2:4] == ["get", "persistentvolumeclaim"]:
     if exists("volume-size"):
@@ -119,6 +126,14 @@ class FakeApi(BaseHTTPRequestHandler):
             return
         cluster = f"/v4/kubernetes/organisations/{ORG}/clusters/{CLUSTER}"
         group = f"/v4/networkgroups/organisations/{ORG}/networkgroups/{NG}"
+        groups = f"/v4/networkgroups/organisations/{ORG}/networkgroups"
+        if method == "GET" and self.path == groups:
+            # the group of the cluster, and another one of the organisation, without their peers: each group tells its
+            # peers by itself
+            return self.answer(200, [{"id": NG, "label": "cluster"}, {"id": api.other_id, "label": "other"}])
+        if method == "GET" and self.path == f"{groups}/{OTHER_NG}":
+            return self.answer(200, {"id": OTHER_NG, "networkIp": "10.106.0.0/16", "peers": api.other_peers,
+                                     "members": []})
         if method == "GET" and self.path == cluster and not api.missing:
             return self.answer(200, {"id": CLUSTER, "networkGroupId": api.group, "topologyConfig": api.topology,
                                      "status": api.status, "creationDate": api.created})
@@ -156,6 +171,8 @@ def api(monkeypatch):
                          "parentMember": MEMBER}]
     server.api.missing, server.api.redirect, server.api.dropped, server.api.linger = False, False, {}, 0
     server.api.group_missing = False  # the group answers 404, as a group just made may
+    server.api.other_peers = []  # the peers of the other group of the organisation, which this fake never changes
+    server.api.other_id = OTHER_NG
     server.api.topology = {"topology": "ALL_IN_ONE", "replicationFactor": 1, "flavor": "XL"}
     # a cluster made long ago (see NOW in test_cke.py); a new one is not ACTIVE yet, or was created a moment ago
     server.api.status, server.api.created = "ACTIVE", "2026-01-01T00:00:00.000000Z"
@@ -164,3 +181,23 @@ def api(monkeypatch):
     monkeypatch.setenv("CLEVER_API", f"http://127.0.0.1:{server.server_address[1]}")
     yield server.api
     server.shutdown()
+
+
+# The private key of the gateway of the tests, as its Secret holds it
+GATEWAY_PRIVATE_KEY = "UEcttzuR2WlmD5FUvq3A3UueCxolWNW++x/p65WgOEo="  # fake local test value (gitleaks:allow)
+GATEWAY_PUBLIC_KEY = "FLdoC3pnG45cSx2Sd9KLdVG+1CwWKC3AQ0BG4SnJIBI="  # its public key, checked by test_cke.py
+GATEWAY_ADDRESS = "10.105.0.5"
+
+
+def gateway_secret(kube, address=GATEWAY_ADDRESS, private=GATEWAY_PRIVATE_KEY):
+    """The Secret gateway-wireguard of the namespace, as the gateway of an earlier version of the module left it."""
+    config = f"[Interface]\nPrivateKey = {private}\nAddress = {address}/16\nMTU = 1280\nListenPort = 50500\n"
+    data = {"wg0.conf": base64.b64encode(config.encode()).decode(), "private-key": base64.b64encode(private.encode()).decode()}
+    (kube.dir / "gateway-secret.json").write_text(json.dumps({"kind": "Secret", "data": data}))
+
+
+def gateway_peer(peers, address=GATEWAY_ADDRESS, key=GATEWAY_PUBLIC_KEY, label="test-gateway", number=1):
+    """The external peer of a gateway, as the group shows it."""
+    peers.append({"id": f"peer-of-the-gateway-{number}", "type": "ExternalPeer", "label": label, "publicKey": key,
+                  "endpoint": {"type": "ClientEndpoint", "ngIp": address},
+                  "parentMember": f"external_test-parent-{number}"})

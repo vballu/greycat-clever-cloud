@@ -53,7 +53,7 @@ resource "clevercloud_cellar" "oxigraph" {
 }
 
 # Cellar deletes a bucket only when it is empty: with force_destroy_data, destroy empties it first, once the
-# application is deleted (module.oxigraph, terraform_data.cellar_emptying; docs/operations.md, Destroy).
+# application is deleted (module.oxigraph, terraform_data.cellar_bucket_emptying; docs/operations.md, Destroy).
 resource "clevercloud_cellar_bucket" "oxigraph" {
   count     = var.dedicated_cellar ? 1 : 0
   id        = "${var.name}-${random_id.cellar_bucket[0].hex}"

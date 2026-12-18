@@ -298,7 +298,7 @@ def test_a_missing_tool_stops_before_any_step(repo, tmp_path, missing):
     assert not (tmp_path / "one").exists()
 
 
-@pytest.mark.parametrize("name", ["cke", "default-settings"])
+@pytest.mark.parametrize("name", ["cke", "default-settings", "values-in-plans"])
 def test_a_pytest_step_that_runs_tofu_needs_tofu(repo, tmp_path, name):
     """The tests of these steps run tofu themselves: without it, the run stops before any step. Another pytest step runs
     without tofu."""
@@ -518,7 +518,7 @@ def test_the_real_plans_list_their_steps_in_order():
                             "sparql-deploy-tofu", "hello-tofu",
                             "metrics-data", "metrics-extract", "metrics-loader", "metrics-tofu", "sparql-example",
                             "sparql-example-tofu", "compare-oxigraph", "compare-oxigraph-tofu", "compare-oxigraph-examples-tofu",
-                            "default-settings"]
+                            "default-settings", "values-in-plans"]
     full = out["full"]
     assert set(out["quick"]) <= set(full)
     for user in ("integration", "smoke-test", "conformance-greycat", "conformance-bridge", "tools"):

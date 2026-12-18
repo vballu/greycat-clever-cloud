@@ -144,3 +144,5 @@ tofu destroy -var force_destroy_data=true
 
 Without `force_destroy_data` at the last apply, destroy stops before deleting anything.
 With `dedicated_cellar`, destroy empties its bucket, datasets and backups included. A bucket given as `cellar` or `backup.repository` is never emptied.
+
+The emptying step keeps the Cellar key it was made with, as a secret. After a new key, drop it from the state, `tofu state rm 'module.oxigraph.terraform_data.cellar_bucket_emptying[0]'`, then run `tofu apply`: no step runs, and the new step keeps the new key. A state made with `terraform_data.cellar_emptying` kept the key secret in clear, and a plan shows it: before the next apply, drop it, `tofu state rm 'module.oxigraph.terraform_data.cellar_emptying[0]'`.

@@ -86,7 +86,7 @@ resource "terraform_data" "backup_guard" {
 
   # Created before the backup application, which depends on it, so it exists before any snapshot is written. Destroyed
   # after that application and before the emptying step: nothing is emptied when the guard refuses.
-  depends_on = [random_password.restic, terraform_data.backup_emptying]
+  depends_on = [random_password.restic, terraform_data.backup_bucket_emptying]
 
   provisioner "local-exec" {
     when    = destroy
@@ -116,16 +116,29 @@ resource "terraform_data" "backup_application_guard" {
 
 # On destroy, empties the backup bucket, only when force_destroy_data is true: Cellar refuses to delete a bucket that
 # holds data. The backup application depends on this step, so it is deleted first and stops writing before the bucket
-# is emptied.
-resource "terraform_data" "backup_emptying" {
+# is emptied. Replaced with the Cellar add-on or its bucket, as backup_guard.
+#
+# No secret goes in input: OpenTofu copies input to output, which it never marks sensitive, so that a plan that
+# replaces, removes or changes the resource would show it. The destroy step reads its own values only (self): the key
+# secret waits there in triggers_replace, which OpenTofu keeps marked sensitive. A new secret alone changes nothing
+# (ignore_changes); after a new key of the same add-on, the step is dropped from the state, then applied again
+# (README.md), never replaced: its replacement runs the emptying.
+resource "terraform_data" "backup_bucket_emptying" {
   count = local.backup_cellar ? 1 : 0
+  triggers_replace = {
+    key        = [clevercloud_cellar.backup[0].id, clevercloud_cellar_bucket.backup[0].id]
+    key_secret = sensitive(clevercloud_cellar.backup[0].key_secret)
+  }
   input = {
     host          = clevercloud_cellar.backup[0].host
     key_id        = clevercloud_cellar.backup[0].key_id
-    key_secret    = clevercloud_cellar.backup[0].key_secret
     bucket        = clevercloud_cellar_bucket.backup[0].id
     force_destroy = tostring(var.force_destroy_data)
     scripts       = "${path.module}/scripts"
+  }
+
+  lifecycle {
+    ignore_changes = [triggers_replace.key_secret]
   }
 
   provisioner "local-exec" {
@@ -135,10 +148,20 @@ resource "terraform_data" "backup_emptying" {
       SCRIPTS           = self.input.scripts
       CELLAR_HOST       = self.input.host
       CELLAR_KEY_ID     = self.input.key_id
-      CELLAR_KEY_SECRET = self.input.key_secret
+      CELLAR_KEY_SECRET = self.triggers_replace.key_secret
       BUCKET            = self.input.bucket
       FORCE_DESTROY     = self.input.force_destroy
     }
+  }
+}
+
+# A state may hold backup_emptying, the same step with the key secret in input: forgotten, never destroyed, so that its
+# emptying never runs. The README tells how to drop it from the state before the apply, so that no plan shows it.
+removed {
+  from = terraform_data.backup_emptying
+
+  lifecycle {
+    destroy = false
   }
 }
 
@@ -162,7 +185,7 @@ resource "clevercloud_linux" "backup" {
 
   environment = local.backup_environment
 
-  depends_on = [terraform_data.backup_emptying, terraform_data.backup_guard, terraform_data.data_guard]
+  depends_on = [terraform_data.backup_bucket_emptying, terraform_data.backup_guard, terraform_data.data_guard]
 
   deployment {
     repository           = local.code.repository

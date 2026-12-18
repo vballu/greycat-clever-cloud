@@ -28,7 +28,7 @@ variable "organisation" {
 }
 
 variable "clever_token" {
-  description = "OAuth token of the Clever Cloud account (clever login). The module signs its Clever Cloud API requests with it: to read the Network Group of the cluster, and to remove the WireGuard gateway of an installation that has one (upgrade.tf)."
+  description = "OAuth token of the Clever Cloud account (clever login). The module signs its Clever Cloud API requests with it, the value given at each apply: to read the Network Group of the cluster, and to remove the WireGuard gateway of an installation that has one (upgrade.tf). The state keeps it, with clever_secret, in the query of the Network Group (data.external.network_group): keep the state encrypted."
   type        = string
   sensitive   = true
 }

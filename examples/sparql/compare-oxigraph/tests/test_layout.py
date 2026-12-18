@@ -180,7 +180,7 @@ def test_the_guards_exist_before_the_application_writes_and_refuse_destroy_befor
     assert "terraform_data.data_guard" in needs(edges, application)
     assert application not in data
     assert {"clevercloud_fsbucket.oxigraph", "random_password.gate", "random_password.restic", "module.network_group",
-            "terraform_data.cellar_emptying"} <= data
+            "terraform_data.cellar_bucket_emptying"} <= data
     assert application in needs(edges, "terraform_data.application_guard")
     # nothing depends on application_guard: destroy deletes it before everything else
     assert [address for address, others in edges.items() if "terraform_data.application_guard" in others] == []
@@ -197,10 +197,10 @@ def test_the_dedicated_bucket_is_emptied_after_the_application_and_only_past_the
     the bucket emptied first. The emptying step runs once the application is deleted, and once the data guard has
     let destroy through."""
     edges = graph()
-    assert "terraform_data.cellar_emptying" in needs(edges, "terraform_data.data_guard")
+    assert "terraform_data.cellar_bucket_emptying" in needs(edges, "terraform_data.data_guard")
     assert "terraform_data.data_guard" in needs(edges, "clevercloud_linux.oxigraph")
     main = (ROOT / "main.tf").read_text()
-    emptying = main.split('resource "terraform_data" "cellar_emptying" {', 1)[1].split("\n}\n")[0]
+    emptying = main.split('resource "terraform_data" "cellar_bucket_emptying" {', 1)[1].split("\n}\n")[0]
     assert "when    = destroy" in emptying and '\\"$STACK\\" empty-bucket' in emptying
     assert "FORCE_DESTROY     = self.input.force_destroy" in emptying
 

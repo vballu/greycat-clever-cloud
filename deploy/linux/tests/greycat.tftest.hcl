@@ -548,8 +548,14 @@ run "backups" {
     error_message = "force_destroy_data reaches every guard."
   }
   assert {
-    condition     = terraform_data.backup_emptying[0].input.force_destroy == "true" && terraform_data.backup_emptying[0].input.bucket == "greycat-backup-a1b2c3"
+    condition     = terraform_data.backup_bucket_emptying[0].input.force_destroy == "true" && terraform_data.backup_bucket_emptying[0].input.bucket == "greycat-backup-a1b2c3"
     error_message = "On destroy, the backup bucket is emptied when force_destroy_data is true: Cellar refuses to delete a bucket that holds data."
+  }
+  # OpenTofu copies input to output and shows output in clear: the key secret waits in triggers_replace, kept sensitive
+  # (tests/test_values_in_plans.py runs the step).
+  assert {
+    condition     = !contains(keys(terraform_data.backup_bucket_emptying[0].input), "key_secret") && contains(keys(terraform_data.backup_bucket_emptying[0].triggers_replace), "key_secret")
+    error_message = "The key secret of the backup bucket is never in the input of the emptying step."
   }
   assert {
     condition     = clevercloud_linux.backup[0].environment["BACKUP_DESTINATION"] == "cellar" && clevercloud_linux.backup[0].environment["BACKUP_COMPRESSION"] == "auto"
@@ -580,7 +586,7 @@ run "backups_to_an_s3_bucket_of_the_installation" {
     error_message = "With backup.repository, the module creates no Cellar add-on and no bucket."
   }
   assert {
-    condition     = length(terraform_data.backup_guard) == 0 && length(terraform_data.backup_application_guard) == 0 && length(terraform_data.backup_emptying) == 0
+    condition     = length(terraform_data.backup_guard) == 0 && length(terraform_data.backup_application_guard) == 0 && length(terraform_data.backup_bucket_emptying) == 0
     error_message = "A bucket of the installation is never emptied, and no guard of a Cellar add-on applies."
   }
   assert {

@@ -4,6 +4,7 @@ served on this machine (conftest.py). Nothing reaches a cluster or Clever Cloud.
 Every token, key and kubeconfig here is a fake test value, not a secret.
 """
 
+import base64
 import datetime
 import importlib.util
 import json
@@ -16,7 +17,8 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
-from conftest import CLUSTER, DOMAIN, KUBECONFIG, MEMBER, NG, ORG, SECRET, TOKEN
+from conftest import (CLUSTER, DOMAIN, GATEWAY_PRIVATE_KEY, GATEWAY_PUBLIC_KEY, KUBECONFIG, MEMBER, NG, ORG, OTHER_NG, SECRET,
+                      TOKEN, gateway_peer, gateway_secret)
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "cke.py"
@@ -81,15 +83,24 @@ def test_wrong_apply_settings_stop_before_kubectl(kube, changes, name):
 
 
 def test_delete_namespace_waits_for_the_deletion(kube):
-    cke.delete_namespace({"KUBECONFIG_CONTENT": KUBECONFIG, "NAMESPACE": "greycat"}, **NO_WAIT)
+    cke.delete_namespace({"KUBECONFIG_CONTENT": KUBECONFIG, "NAMESPACE": "greycat", "FORCE_DESTROY": "true"}, **NO_WAIT)
     assert kube.calls()[-1]["argv"][2:] == ["delete", "namespace", "greycat", "--ignore-not-found", "--wait=true",
                                             "--timeout=600s"]
+
+
+@pytest.mark.parametrize("force", ["false", "", None, "True"])
+def test_without_force_destroy_data_the_namespace_is_kept(kube, capsys, force):
+    env = {"KUBECONFIG_CONTENT": KUBECONFIG, "NAMESPACE": "greycat", "FORCE_DESTROY": force}
+    cke.delete_namespace({k: v for k, v in env.items() if v is not None}, **NO_WAIT)
+    assert kube.calls() == []
+    assert "the namespace greycat kept: force_destroy_data was not true" in capsys.readouterr().out
 
 
 def test_a_wrong_namespace_is_refused_before_kubectl(kube):
     for value in ("Greycat", "-n", "a b", ""):
         with pytest.raises(cke.CkeError, match="NAMESPACE"):
-            cke.delete_namespace({"KUBECONFIG_CONTENT": KUBECONFIG, "NAMESPACE": value}, **NO_WAIT)
+            cke.delete_namespace({"KUBECONFIG_CONTENT": KUBECONFIG, "NAMESPACE": value, "FORCE_DESTROY": "true"},
+                                 **NO_WAIT)
     assert kube.calls() == []
 
 
@@ -413,72 +424,123 @@ def test_an_unknown_cluster_stops_the_data_source_without_a_secret_in_its_messag
     assert all(secret not in run.stderr for secret in (TOKEN, SECRET, "test-kubeconfig-4567"))
 
 
-# --- gateway-remove (upgrade.tf) --------------------------------------------------------------------------------------
+# --- gateway-cleanup (upgrade.tf) -------------------------------------------------------------------------------------
 
 def remove_env(**changes):
-    env = {"CLEVER_TOKEN": TOKEN, "CLEVER_SECRET": SECRET, "ORGANISATION": ORG, "NETWORK_GROUP": NG,
-           "PEER_NAME": "test-gateway", "NAMESPACE": "greycat", "KUBECONFIG_CONTENT": KUBECONFIG,
+    env = {"CLEVER_TOKEN": TOKEN, "CLEVER_SECRET": SECRET, "ORGANISATION": ORG, "PEER_NAME": "test-gateway",
+           "NAMESPACE": "greycat", "KUBECONFIG_CONTENT": KUBECONFIG,
            "CLEVER_API": os.environ.get("CLEVER_API", "http://127.0.0.1:9"), **changes}
     return {k: v for k, v in env.items() if v is not None}
 
 
-def gateway(api):
-    """The external peer of a WireGuard gateway, and its parent member, in the group."""
-    api.members.append({"id": "external_test-parent", "kind": "EXTERNAL"})
-    api.peers.append({"id": "peer-of-the-gateway", "type": "ExternalPeer", "label": "test-gateway",
-                      "parentMember": "external_test-parent"})
+def test_x25519_matches_rfc_7748():
+    alice = bytes.fromhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+    bob = bytes.fromhex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+    base = (9).to_bytes(32, "little")
+    assert cke.x25519(alice, base).hex() == "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+    shared = "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+    assert cke.x25519(alice, cke.x25519(bob, base)).hex() == shared
+    assert cke.x25519(bob, cke.x25519(alice, base)).hex() == shared
+    assert cke.public_key(GATEWAY_PRIVATE_KEY) == GATEWAY_PUBLIC_KEY
 
 
-def test_remove_deletes_the_peer_its_member_and_the_gateway_objects_and_nothing_else(kube, api):
+def own_gateway(api, kube):
+    """The gateway of this installation: its Secret, and its peer and parent member in the group of the cluster."""
+    gateway_secret(kube)
+    gateway_peer(api.peers)
+    api.members.append({"id": "external_test-parent-1", "kind": "EXTERNAL"})
+
+
+def test_the_cleanup_removes_the_peer_of_the_secret_its_member_and_the_gateway_objects_and_nothing_else(kube, api):
     nodes = ([dict(m) for m in api.members], [dict(p) for p in api.peers])
-    gateway(api)
-    cke.gateway_remove(remove_env(), **NO_WAIT)
-    assert (api.members, api.peers) == nodes
+    own_gateway(api, kube)
+    # in the same group: an application's peer of that name, and two peers of that label with another address or key
+    api.peers.append({"id": "peer-of-an-application", "type": "CleverPeer", "label": "test-gateway",
+                      "parentMember": "app_00000000-0000-0000-0000-000000000012"})
+    gateway_peer(api.peers, address="10.105.0.9", number=2)
+    gateway_peer(api.peers, key=cke.public_key("YLdoC3pnG45cSx2Sd9KLdVG+1CwWKC3AQ0BG4SnJIBI="), number=3)
+    # in another group: the gateway of another installation of the same name, at the same address
+    gateway_peer(api.other_peers, number=4, key=cke.public_key("aLdoC3pnG45cSx2Sd9KLdVG+1CwWKC3AQ0BG4SnJIBI="))
+    other = [dict(p) for p in api.other_peers]
+    cke.gateway_cleanup(remove_env(), **NO_WAIT)
+    assert api.members == nodes[0]
+    assert [p["id"] for p in api.peers] == [p["id"] for p in nodes[1]] + [
+        "peer-of-an-application", "peer-of-the-gateway-2", "peer-of-the-gateway-3"]
+    assert api.other_peers == other
     deletes = [r["path"].split(NG, 1)[1] for r in api.requests if r["method"] == "DELETE"]
-    assert deletes == ["/external-peers/peer-of-the-gateway", "/members/external_test-parent"]
-    assert kube.calls()[-1]["argv"][2:] == ["-n", "greycat", "delete", "deployment/gateway-wireguard",
-                                            "secret/gateway-wireguard", "--ignore-not-found"]
-    no_secret_on_command_lines(kube.calls(), "test-kubeconfig-4567", TOKEN, SECRET)
+    assert deletes == ["/external-peers/peer-of-the-gateway-1", "/members/external_test-parent-1"]
+    # the list of the groups, then each group by itself
+    groups = f"/v4/networkgroups/organisations/{ORG}/networkgroups"
+    assert api.requests[0]["path"] == groups
+    assert {f"{groups}/{NG}", f"{groups}/{OTHER_NG}"} <= {r["path"] for r in api.requests if r["method"] == "GET"}
+    assert [c["argv"][2:] for c in kube.calls()] == [
+        ["-n", "greycat", "get", "secret", "gateway-wireguard", "--ignore-not-found", "-o", "json"],
+        ["-n", "greycat", "delete", "deployment/gateway-wireguard", "secret/gateway-wireguard", "--ignore-not-found"]]
+    no_secret_on_command_lines(kube.calls(), "test-kubeconfig-4567", TOKEN, SECRET, GATEWAY_PRIVATE_KEY)
 
 
-def test_remove_waits_until_the_group_drops_the_peer_before_its_member(kube, api):
-    gateway(api)
+def test_without_the_secret_of_a_gateway_no_peer_is_removed(kube, api, capsys):
+    """A fresh installation, or one whose gateway left no Secret: the peers of that label stay, wherever they are."""
+    gateway_peer(api.peers)
+    gateway_peer(api.other_peers, number=2)
+    cke.gateway_cleanup(remove_env(), **NO_WAIT)
+    assert [p["id"] for p in api.peers][-1] == "peer-of-the-gateway-1" and len(api.other_peers) == 1
+    assert api.requests == []
+    assert "no Secret gateway-wireguard in greycat: no gateway, no peer removed" in capsys.readouterr().out
+    assert kube.calls()[-1]["argv"][2:5] == ["-n", "greycat", "delete"]
+
+
+@pytest.mark.parametrize("data, cause", [
+    ({"wg0.conf": "!!", "private-key": "!!"}, "no readable WireGuard configuration"),
+    ({"wg0.conf": base64.b64encode(b"[Interface]\nAddress = 10.105.0.5/16\n").decode(),
+      "private-key": base64.b64encode(b"not-a-key").decode()}, "no WireGuard private key"),
+    ({"wg0.conf": base64.b64encode(b"[Peer]\nAddress = 10.105.0.5/16\n").decode(),
+      "private-key": base64.b64encode(GATEWAY_PRIVATE_KEY.encode()).decode()}, "without an IPv4 Address"),
+])
+def test_an_unreadable_secret_stops_the_cleanup_before_any_change(kube, api, data, cause):
+    (kube.dir / "gateway-secret.json").write_text(json.dumps({"kind": "Secret", "data": data}))
+    gateway_peer(api.peers)
+    with pytest.raises(cke.CkeError, match=cause) as failure:
+        cke.gateway_cleanup(remove_env(), **NO_WAIT)
+    assert GATEWAY_PRIVATE_KEY not in str(failure.value)
+    assert [r for r in api.requests if r["method"] == "DELETE"] == [] and len(kube.calls()) == 1
+
+
+def test_the_cleanup_waits_until_the_group_drops_the_peer_before_its_member(kube, api):
+    own_gateway(api, kube)
     api.linger = 2
     sleeps = []
-    cke.gateway_remove(remove_env(), sleep=sleeps.append)
-    assert len(sleeps) == 2 and "peer-of-the-gateway" not in [p["id"] for p in api.peers]
-    assert [r["method"] for r in api.requests][-3:] == ["GET", "DELETE", "GET"]
+    cke.gateway_cleanup(remove_env(), sleep=sleeps.append)
+    assert len(sleeps) == 2 and "peer-of-the-gateway-1" not in [p["id"] for p in api.peers]
+    # on the group: read, peer deleted, read until it is gone (twice more), member deleted, read
+    assert [r["method"] for r in api.requests if NG in r["path"]] == ["GET", "DELETE", "GET", "GET", "GET", "DELETE",
+                                                                      "GET"]
 
 
-def test_a_peer_that_never_leaves_the_group_stops_the_removal_at_the_bound(kube, api, monkeypatch):
-    gateway(api)
+def test_a_peer_that_never_leaves_the_group_stops_the_cleanup_at_the_bound(kube, api, monkeypatch):
+    own_gateway(api, kube)
     api.linger = 10 ** 6
     monkeypatch.setattr(cke, "PLATFORM_WAIT_SECONDS", 0)
-    with pytest.raises(cke.CkeError, match=f"the peer peer-of-the-gateway is still in {NG} after 0 s"):
-        cke.gateway_remove(remove_env(), **NO_WAIT)
-    assert kube.calls() == []
+    with pytest.raises(cke.CkeError, match=f"the peer peer-of-the-gateway-1 is still in {NG} after 0 s"):
+        cke.gateway_cleanup(remove_env(), **NO_WAIT)
+    assert [c["argv"][4] for c in kube.calls()] == ["get"]
 
 
-def test_remove_without_its_group_deletes_the_gateway_objects_only(kube, api):
-    api.missing = True
-    cke.gateway_remove(remove_env(), **NO_WAIT)
-    assert [r["method"] for r in api.requests] == ["GET"]
-    assert kube.calls()[-1]["argv"][4] == "delete"
-
-
-def test_remove_after_the_peer_is_gone_deletes_the_gateway_objects_only(kube, api):
-    cke.gateway_remove(remove_env(), **NO_WAIT)
-    assert [r["method"] for r in api.requests] == ["GET"]
-    assert kube.calls()[-1]["argv"][4] == "delete"
+def test_a_listed_group_id_with_unexpected_characters_stops_the_cleanup_before_any_change(kube, api):
+    own_gateway(api, kube)
+    api.other_id = "ng_../../x"
+    with pytest.raises(cke.CkeError, match="lists a Network Group with unexpected characters"):
+        cke.gateway_cleanup(remove_env(), **NO_WAIT)
+    assert [r["method"] for r in api.requests] == ["GET"] and [c["argv"][4] for c in kube.calls()] == ["get"]
 
 
 @pytest.mark.parametrize("changes, name", [
-    ({"PEER_NAME": "a b"}, "PEER_NAME"), ({"PEER_NAME": None}, "PEER_NAME"), ({"NETWORK_GROUP": "ng_1;x"}, "NETWORK_GROUP"),
-    ({"NAMESPACE": "a_b"}, "NAMESPACE"), ({"ORGANISATION": "app_1"}, "ORGANISATION"),
+    ({"PEER_NAME": "a b"}, "PEER_NAME"), ({"PEER_NAME": None}, "PEER_NAME"), ({"NAMESPACE": "a_b"}, "NAMESPACE"),
+    ({"ORGANISATION": "app_1"}, "ORGANISATION"), ({"CLEVER_TOKEN": None}, "CLEVER_TOKEN"),
 ])
-def test_wrong_removal_settings_stop_before_any_call(kube, api, changes, name):
+def test_wrong_cleanup_settings_stop_before_any_call(kube, api, changes, name):
     with pytest.raises(cke.CkeError, match=name):
-        cke.gateway_remove(remove_env(**changes), **NO_WAIT)
+        cke.gateway_cleanup(remove_env(**changes), **NO_WAIT)
     assert api.requests == [] and kube.calls() == []
 
 

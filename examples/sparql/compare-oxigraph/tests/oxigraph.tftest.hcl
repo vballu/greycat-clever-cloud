@@ -697,7 +697,7 @@ run "force_destroy_data_reaches_the_guard" {
     error_message = "force_destroy_data reaches both guards, and lets destroy delete the application and the store."
   }
   assert {
-    condition     = length(terraform_data.cellar_emptying) == 0
+    condition     = length(terraform_data.cellar_bucket_emptying) == 0
     error_message = "Without cellar_keys, destroy never touches a bucket."
   }
 }
@@ -711,8 +711,13 @@ run "an_installation_bucket_is_emptied_on_destroy_with_the_option" {
     force_destroy_data = true
   }
   assert {
-    condition     = terraform_data.cellar_emptying[0].input.bucket == "oxigraph-a1b2c3" && terraform_data.cellar_emptying[0].input.force_destroy == "true" && terraform_data.cellar_emptying[0].input.host == "cellar-c2.services.clever-cloud.com"
+    condition     = terraform_data.cellar_bucket_emptying[0].input.bucket == "oxigraph-a1b2c3" && terraform_data.cellar_bucket_emptying[0].input.force_destroy == "true" && terraform_data.cellar_bucket_emptying[0].input.host == "cellar-c2.services.clever-cloud.com"
     error_message = "On destroy, the bucket of the installation is emptied when force_destroy_data is true: Cellar refuses to delete a bucket that holds data."
+  }
+  # OpenTofu copies input to output and shows output in clear: the key secret waits in triggers_replace, kept sensitive.
+  assert {
+    condition     = !contains(keys(terraform_data.cellar_bucket_emptying[0].input), "key_secret") && terraform_data.cellar_bucket_emptying[0].triggers_replace.key_secret == "test-key-secret"
+    error_message = "The key secret of the bucket is never in the input of the emptying step."
   }
 }
 
@@ -723,7 +728,7 @@ run "an_installation_bucket_is_kept_without_the_option" {
     cellar_keys = { host = "cellar-c2.services.clever-cloud.com", key_id = "TESTKEYID", key_secret = "test-key-secret" }
   }
   assert {
-    condition     = terraform_data.cellar_emptying[0].input.force_destroy == "false"
+    condition     = terraform_data.cellar_bucket_emptying[0].input.force_destroy == "false"
     error_message = "Without force_destroy_data, the emptying step deletes nothing."
   }
 }

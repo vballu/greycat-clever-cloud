@@ -101,31 +101,45 @@ locals {
 
 # Deletes the namespace on destroy, the volume with it, once data_guard has let destroy go on. Replaced only when the
 # cluster or the namespace changes, which data_guard guards as well.
-resource "terraform_data" "namespace" {
-  triggers_replace = [local.cluster_id, var.namespace]
+#
+# No secret goes in input: OpenTofu copies input to output, which it never marks sensitive, so that a plan that
+# replaces, removes or changes the resource would show it. The destroy step reads its own values only (self): the
+# kubeconfig waits there in triggers_replace, which OpenTofu keeps marked sensitive. A new kubeconfig alone changes
+# nothing (ignore_changes): the one kept holds a client certificate of the cluster, which stays valid, and a replacement
+# takes the new one. A kubeconfig that no longer works is renewed by dropping this step from the state, then an apply
+# (README.md), never by a replacement, which would run the deletion. Like the guards, the step deletes nothing unless
+# force_destroy_data was true at the last apply.
+resource "terraform_data" "namespace_deletion" {
+  triggers_replace = { key = [local.cluster_id, var.namespace], kubeconfig = sensitive(local.kubeconfig) }
   input = {
-    script     = local.cke
-    kubeconfig = local.kubeconfig
-    namespace  = var.namespace
+    script        = local.cke
+    namespace     = var.namespace
+    force_destroy = tostring(var.force_destroy_data)
   }
 
   depends_on = [clevercloud_kubernetes_nodegroup.this]
+
+  lifecycle {
+    ignore_changes = [triggers_replace.kubeconfig]
+  }
 
   provisioner "local-exec" {
     when    = destroy
     command = "python3 \"$SCRIPT\" delete-namespace"
     environment = {
       SCRIPT             = self.input.script
-      KUBECONFIG_CONTENT = self.input.kubeconfig
+      KUBECONFIG_CONTENT = self.triggers_replace.kubeconfig
       NAMESPACE          = self.input.namespace
+      FORCE_DESTROY      = self.input.force_destroy
     }
   }
 }
 
-# Applies the manifest again whenever it changes. No destroy step: the namespace above holds every object.
+# Applies the manifest again whenever it changes. No destroy step: the namespace above holds every object. The manifest
+# holds the passwords and the read tokens: it reaches the step through its environment, never input (namespace_deletion
+# above), and the replacement follows its digest.
 resource "terraform_data" "objects" {
   triggers_replace = [local.cluster_id, sha256(local.manifest)]
-  input            = local.manifest
 
   # After the early guard: destroy then reaches it before the namespace and its volume (main.tf).
   depends_on = [terraform_data.data_guard_early]
@@ -154,7 +168,7 @@ resource "terraform_data" "objects" {
     environment = {
       SCRIPT             = local.cke
       KUBECONFIG_CONTENT = local.kubeconfig
-      MANIFEST           = self.input
+      MANIFEST           = local.manifest
       NAMESPACE          = var.namespace
       VOLUME_SIZE        = local.volume_size
       ROLLOUT_SECONDS    = local.maintenance ? "0" : tostring(var.greycat_start_seconds)
