@@ -70,6 +70,17 @@ def test_an_organisation_in_error_makes_the_count_end_in_failure(tmp_path, monke
     assert active.main(out, {"orga_a": "A"}) == 1
 
 
+def test_the_folder_of_the_file_exists_before_the_first_request(tmp_path, monkeypatch):
+    """A missing folder would fail the run at its end, after every request."""
+    monkeypatch.setattr(inventory, "read_token", lambda org: "FAKETOKEN")
+    out = tmp_path / "work" / "count" / "active.csv"
+    seen = []
+    monkeypatch.setattr(active, "count_active",
+                        lambda token, run, since, apps=None: seen.append(out.parent.is_dir()) or (5, []))
+    assert active.main(out, {"orga_a": "A"}) == 0
+    assert seen == [True] and "orga_a,A,5" in out.read_text()
+
+
 def test_the_scripts_without_their_arguments_stop_with_the_usage():
     """Without arguments, the scripts would exit on a traceback (IndexError, ValueError), after reading the
     configuration."""

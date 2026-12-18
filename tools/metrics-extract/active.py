@@ -53,7 +53,9 @@ def count_active(token: str, run, since: str = "1 d", log=print, apps: list = No
 
 
 def main(out: Path, orgs: dict, since: str = "1 d", apps: dict = None) -> int:
-    """Writes the count of each organisation. Returns 1 if an organisation failed or is counted in part."""
+    """Writes the count of each organisation. Returns 1 if an organisation failed or is counted in part. The folder
+    of the file is made first: a missing one would fail the run after all its requests."""
+    out.parent.mkdir(parents=True, exist_ok=True)
     rows = []
     for org, name in orgs.items():
         token = inventory.read_token(org)
