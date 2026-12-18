@@ -4,6 +4,7 @@ served on this machine (conftest.py). Nothing reaches a cluster or Clever Cloud.
 Every token, key and kubeconfig here is a fake test value, not a secret.
 """
 
+import datetime
 import importlib.util
 import json
 import os
@@ -204,8 +205,11 @@ def test_a_smaller_volume_is_refused_before_anything_is_applied(kube, current, w
 # --- network-group ----------------------------------------------------------------------------------------------------
 
 QUERY = {"clever_token": TOKEN, "clever_secret": SECRET, "organisation": ORG, "cluster": CLUSTER, "kubeconfig": KUBECONFIG}
+# The time of the tests: the fake cluster was created long before, unless a test makes it new (NEW).
+NOW = datetime.datetime(2026, 12, 18, 12, 0, tzinfo=datetime.timezone.utc)
+NEW = "2026-12-18T11:50:00.000000Z"
 # One reading, no wait: a test that expects a group already there fails at once when it does not find it.
-ONCE = {"sleep": lambda seconds: None, "seconds": 0, "say": lambda text: None}
+ONCE = {"sleep": lambda seconds: None, "seconds": 0, "say": lambda text: None, "now": NOW}
 
 
 def test_the_group_of_the_cluster_its_range_and_the_domain_of_its_node_are_read(kube, api):
@@ -240,49 +244,91 @@ def test_a_cluster_of_another_topology_is_refused_before_its_group_is_asked(kube
     assert kube.calls() == []
 
 
-def test_a_new_cluster_is_waited_for_until_its_api_lists_its_node(kube, api):
-    (kube.dir / "nodes-fail").touch()
-    sleeps, said = [], []
+def waiting(api, kube, changes):
+    """A sleep that applies changes[n] after the n-th sleep, and refuses to sleep past the last change."""
+    sleeps = []
 
     def sleep(seconds):
         sleeps.append(seconds)
-        assert len(sleeps) <= 4, "still waiting once the node shows"
-        if len(sleeps) == 2:
-            (kube.dir / "nodes-fail").unlink()  # the API answers, with no node yet
-            (kube.dir / "nodes").write_text("")
-        if len(sleeps) == 4:
-            (kube.dir / "nodes").write_text("node/test-node\n")
-    assert cke.network_group(QUERY, sleep=sleep, seconds=60, say=said.append)["domain"] == DOMAIN
-    assert sleeps == [10] * 4
+        assert len(sleeps) <= len(changes), "still waiting once everything shows"
+        changes[len(sleeps) - 1]()
+    return sleep, sleeps
+
+
+def test_a_new_cluster_is_waited_for_until_its_group_shows_the_member_of_its_node(kube, api):
+    members, api.members, api.group, api.group_missing, api.created = api.members, [], None, True, NEW
+    steps = [lambda: None, lambda: setattr(api, "group", NG),  # named by the cluster, still 404
+             lambda: None, lambda: setattr(api, "group_missing", False),  # the group answers, without the member
+             lambda: None, lambda: setattr(api, "members", members)]
+    sleep, sleeps = waiting(api, kube, steps)
+    said = []
+    assert cke.network_group(QUERY, sleep=sleep, seconds=60, say=said.append, now=NOW)["domain"] == DOMAIN
+    assert sleeps == [10] * 6
     assert said[0] == (f"waiting for the cluster {CLUSTER} to show its Network Group with the member {MEMBER}, and its "
                        "node, 60 s at most")
     assert said[1].startswith(f"the Network Group {NG} shows {MEMBER}, and the cluster its node, after ")
+    assert len(said) == 2
+
+
+@pytest.mark.parametrize("status, created", [("ACTIVE", NEW), ("DEPLOYING", "2026-01-01T00:00:00.000000Z"),
+                                             ("DEPLOYING", None)])
+def test_a_new_cluster_is_waited_for_until_its_api_lists_its_node(kube, api, status, created):
+    """New: created less than 30 minutes ago, or not ACTIVE yet."""
+    api.status, api.created = status, created
+    (kube.dir / "nodes-fail").touch()
+    steps = [lambda: None, lambda: ((kube.dir / "nodes-fail").unlink(), (kube.dir / "nodes").write_text("")),
+             lambda: None, lambda: (kube.dir / "nodes").write_text("node/test-node\n")]
+    sleep, sleeps = waiting(api, kube, steps)
+    assert cke.network_group(QUERY, sleep=sleep, seconds=60, say=lambda text: None, now=NOW)["domain"] == DOMAIN
+    assert sleeps == [10] * 4
+
+
+@pytest.mark.parametrize("created", ["2026-12-18T11:29:59.000000Z", "not a date", "2026-12-18T11:50:00", None, 1797000000,
+                                     ["2026-12-18T11:50:00Z"]])
+def test_a_cluster_that_is_no_longer_new_fails_at_once_with_the_cause_of_kubectl(kube, api, created):
+    """ACTIVE and created 30 minutes ago or more, or at a time that cannot be read: no wait, and the last line that
+    kubectl wrote, about a server it cannot reach, names the cause."""
+    api.created = created
+    (kube.dir / "nodes-fail").touch()
+    with pytest.raises(cke.CkeError, match=f"shows no Network Group with its member {MEMBER} and its node, and the "
+                                           "cluster is no longer new: nothing is waited for; kubectl said: error: the "
+                                           "server is currently unable to handle the request$"):
+        cke.network_group(QUERY, sleep=lambda seconds: pytest.fail("an old cluster is not waited for"), seconds=600,
+                          say=lambda text: pytest.fail("nothing is waited for"), now=NOW)
 
 
 def test_a_kubeconfig_that_kubectl_cannot_use_is_named_when_the_wait_ends(kube, api):
     """The fake kubectl, with nodes-fail, writes the error of a server it cannot reach as its last line."""
+    api.created = NEW
     (kube.dir / "nodes-fail").touch()
     with pytest.raises(cke.CkeError, match="and its node after 0 s; kubectl said: error: the server is currently "
                                            "unable to handle the request$"):
         cke.network_group(QUERY, **ONCE)
 
 
-def test_a_cluster_whose_node_never_shows_stops_at_the_bound(kube, api):
+def test_a_new_cluster_whose_node_never_shows_stops_at_the_bound(kube, api):
+    api.created = NEW
     (kube.dir / "nodes").write_text("")
-    with pytest.raises(cke.CkeError, match=f"shows no Network Group with its member {MEMBER} and its node after 0 s"):
+    with pytest.raises(cke.CkeError, match=f"shows no Network Group with its member {MEMBER} and its node after 0 s$"):
         cke.network_group(QUERY, **ONCE)
 
 
 def test_a_group_already_there_is_read_without_a_word(kube, api):
     said = []
-    cke.network_group(QUERY, sleep=lambda seconds: None, seconds=0, say=said.append)
+    cke.network_group(QUERY, sleep=lambda seconds: None, seconds=0, say=said.append, now=NOW)
     assert said == []
 
 
-def test_a_cluster_whose_group_never_shows_stops_at_the_bound(kube, api):
-    api.group = None
+def test_a_new_cluster_whose_group_never_shows_stops_at_the_bound(kube, api):
+    api.group, api.created = None, NEW
     with pytest.raises(cke.CkeError, match=f"the cluster {CLUSTER} shows no Network Group with its member {MEMBER} "
-                                           "and its node after 0 s"):
+                                           "and its node after 0 s$"):
+        cke.network_group(QUERY, **ONCE)
+
+
+def test_an_old_cluster_without_its_group_fails_at_once(kube, api):
+    api.group = None
+    with pytest.raises(cke.CkeError, match="and the cluster is no longer new: nothing is waited for$"):
         cke.network_group(QUERY, **ONCE)
 
 

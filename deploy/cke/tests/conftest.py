@@ -120,7 +120,8 @@ class FakeApi(BaseHTTPRequestHandler):
         cluster = f"/v4/kubernetes/organisations/{ORG}/clusters/{CLUSTER}"
         group = f"/v4/networkgroups/organisations/{ORG}/networkgroups/{NG}"
         if method == "GET" and self.path == cluster and not api.missing:
-            return self.answer(200, {"id": CLUSTER, "networkGroupId": api.group, "topologyConfig": api.topology})
+            return self.answer(200, {"id": CLUSTER, "networkGroupId": api.group, "topologyConfig": api.topology,
+                                     "status": api.status, "creationDate": api.created})
         if not self.path.startswith(group) or api.missing or api.group != NG or api.group_missing:
             return self.answer(404)
         path = self.path[len(group):]
@@ -156,6 +157,8 @@ def api(monkeypatch):
     server.api.missing, server.api.redirect, server.api.dropped, server.api.linger = False, False, {}, 0
     server.api.group_missing = False  # the group answers 404, as a group just made may
     server.api.topology = {"topology": "ALL_IN_ONE", "replicationFactor": 1, "flavor": "XL"}
+    # a cluster made long ago (see NOW in test_cke.py); a new one is not ACTIVE yet, or was created a moment ago
+    server.api.status, server.api.created = "ACTIVE", "2026-01-01T00:00:00.000000Z"
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     monkeypatch.setenv("CLEVER_API", f"http://127.0.0.1:{server.server_address[1]}")

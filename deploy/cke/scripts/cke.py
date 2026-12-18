@@ -23,6 +23,7 @@ CLEVER_SECRET by oauth_header of deploy/linux/scripts/stack.py. Secrets go throu
 """
 
 import contextlib
+import datetime
 import ipaddress
 import json
 import os
@@ -59,6 +60,8 @@ DOMAIN = re.compile(r"[A-Za-z0-9_-]{1,63}(\.[A-Za-z0-9_-]{1,63}){1,8}")
 APISERVER_MEMBER = "kubernetes-apiserver_"
 KUBECTL_SECONDS = 300  # longest time of one kubectl command
 API_WAIT_SECONDS = 600  # longest wait for the API, or the Network Group, of a new cluster
+# A cluster created this long ago, and ACTIVE, is no longer new: what it does not show then, it will not show by waiting.
+NEW_CLUSTER_SECONDS = 1800
 PLATFORM_WAIT_SECONDS = 60  # longest wait for the Network Group to drop a peer or a member removed
 GATEWAY = "gateway-wireguard"  # the Deployment and the Secret of a WireGuard gateway
 CLAIM = "greycat-store"
@@ -326,17 +329,33 @@ def count_nodes(config):
     return len([line for line in run.stdout.splitlines() if line.strip()]), errors[-1] if errors else ""
 
 
-def network_group(query, sleep=time.sleep, seconds=API_WAIT_SECONDS, say=None):
+def cluster_is_new(read, now):
+    """Whether the cluster object read from the API is that of a cluster still being made, which may not show its
+    group, its member and its node yet: not ACTIVE, or created less than NEW_CLUSTER_SECONDS ago."""
+    if read.get("status") != "ACTIVE":
+        return True
+    try:
+        created = datetime.datetime.fromisoformat(read.get("creationDate") or "")
+    except (TypeError, ValueError):
+        return False
+    if created.tzinfo is None:
+        return False
+    return (now - created).total_seconds() < NEW_CLUSTER_SECONDS
+
+
+def network_group(query, sleep=time.sleep, seconds=API_WAIT_SECONDS, say=None, now=None):
     """{"id": ..., "network": ..., "domain": ...}: the Network Group that CKE made for the cluster, its range of
     addresses, and the domain name of its member kubernetes-apiserver_<ID> (the cluster kubernetes_<ID>), whose peer is
     the node. Refuses a cluster that may have more than one node, since the Service answers on the node that runs
     GreyCat only: another topology than ALL_IN_ONE with a replication factor of 1 (the other topologies list their
-    workers only), or more than one node listed. A cluster just created may show none of the group, its member and its
-    node yet, and its group may answer 404 for a while: waits for all three, seconds at most.
+    workers only), or more than one node listed. A new cluster (cluster_is_new) may show none of the group, its member
+    and its node yet, and its group may answer 404 for a while: waits for all three, seconds at most. Any other cluster
+    fails at once, with the cause that kubectl gives when it lists no node.
 
     say writes on standard error, which OpenTofu shows only when the data source fails: there, the error of a wait that
     ran out comes after the line that says what it waited for."""
     say = say or (lambda text: print(text, file=sys.stderr))
+    now = now or datetime.datetime.now(datetime.timezone.utc)
     env = {"CLEVER_TOKEN": query.get("clever_token"), "CLEVER_SECRET": query.get("clever_secret"),
            "ORGANISATION": query.get("organisation"), "CLUSTER": query.get("cluster"),
            "KUBECONFIG_CONTENT": query.get("kubeconfig"), "CLEVER_API": os.environ.get("CLEVER_API")}
@@ -354,6 +373,7 @@ def network_group(query, sleep=time.sleep, seconds=API_WAIT_SECONDS, say=None):
         if topology.get("topology") != "ALL_IN_ONE" or topology.get("replicationFactor") != 1:
             raise CkeError(f"the cluster {cluster} is {topology.get('topology')} with a replication factor of "
                            f"{topology.get('replicationFactor')}, not ALL_IN_ONE with 1: {one_node}")
+        new[0] = cluster_is_new(read, now)
         group = read.get("networkGroupId")
         if not group:
             return None
@@ -367,33 +387,37 @@ def network_group(query, sleep=time.sleep, seconds=API_WAIT_SECONDS, say=None):
             raise CkeError(f"the member {member} has a domain name with unexpected characters")
         return {"id": group, "network": check_network(read.get("networkIp")), "domain": domain}
 
-    began, cause = [], [""]
+    new, cause = [False], [""]
+    what = f"the cluster {cluster} shows no Network Group with its member {member} and its node"
 
     def check(config):
         result = found()
         nodes, cause[0] = (0, "") if result is None else count_nodes(config)
         if nodes > 1:
             raise CkeError(f"the cluster {cluster} has {nodes} nodes: {one_node}")
-        if not nodes:
-            if not began:
-                began.append(time.monotonic())
-                say(f"waiting for the cluster {cluster} to show its Network Group with the member {member}, and its "
-                    f"node, {seconds} s at most")
-            return None
-        return result
+        return result if nodes else None
 
-    what = f"the cluster {cluster} shows no Network Group with its member {member} and its node"
+    def because():
+        # the last word of kubectl names why it listed no node, such as a kubeconfig it cannot use
+        return f"; kubectl said: {cause[0]}" if cause[0] else ""
+
     with kubeconfig(env) as config:
+        result = check(config)
+        if result is not None:
+            return result
+        if not new[0]:
+            raise CkeError(f"{what}, and the cluster is no longer new: nothing is waited for{because()}")
+        began = time.monotonic()
+        say(f"waiting for the cluster {cluster} to show its Network Group with the member {member}, and its node, "
+            f"{seconds} s at most")
         try:
             result = wait_until(lambda: check(config), seconds, what, sleep=sleep, every=10)
         except CkeError as error:
-            # the wait ran out: the last word of kubectl names why it listed no node (a kubeconfig it cannot use)
-            if str(error).startswith(what) and cause[0]:
-                raise CkeError(f"{error}; kubectl said: {cause[0]}") from None
+            if str(error).startswith(what):
+                raise CkeError(f"{error}{because()}") from None
             raise
-    if began:
-        say(f"the Network Group {result['id']} shows {member}, and the cluster its node, after "
-            f"{time.monotonic() - began[0]:.0f} s")
+    say(f"the Network Group {result['id']} shows {member}, and the cluster its node, after "
+        f"{time.monotonic() - began:.0f} s")
     return result
 
 
